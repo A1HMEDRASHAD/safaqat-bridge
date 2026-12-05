@@ -1,0 +1,7 @@
+name = "safaqat-bridge"
+main = "_worker.js"
+compatibility_date = "2025-01-01"
+
+[[r2_buckets]]
+binding = "SAFAQAT_BUCKET"
+bucket_name = "safaqat-files"
