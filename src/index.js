@@ -1,16 +1,20 @@
 /* ==========================================================================
-   دار صفقات كتابية — الجسر السحابي السيادي (safaqat-bridge)
+   دار صفقات كتابية — الجسر السحابي السيادي المحدّث (safaqat-bridge)
    Cloudflare Worker + R2 + Firebase Auth & Firestore REST
-   - رفع وحذف ملفات المتجر واللوحة (تلقائياً للمطور، المالك، وأي موظف نشط)
-   - بوابة القراءة المحمية (/read) لتطبيق القراءة السحابية (safaqat-app)
-   - منع الوصول المباشر لملفات الكتب الرقمية (books/) من الروابط العامة
+   - دعم كامل لقراء تطبيق «ص» (saad-app01) وقراء «صفقات كتابية» (safaqat-kitabiya)
+   - معالجة ذكية لمسار القراءة (/read) سواء ورد معرّف الكتاب أو مسار R2 (books/...)
+   - التحقق الآلي من اشتراكات «ص» الموحدة أو اشتراكات دار صفقات كتابية
+   - دعم مجلدات الباقات (bundles) والمخطوطات (manuscripts) مع منع أرشفتها في محركات البحث
    - توليد خريطة الموقع الحية (sitemap.xml) لمحركات بحث جوجل
-   - دعم CORS مرن بالكامل (GitHub Pages + Cloudflare Pages + الدومين الرسمي)
    ========================================================================== */
 
 const DEFAULT_PROJECT_ID = "safaqat-kitabiya";
 const DEFAULT_API_KEY = "AIzaSyAI6_5EC1Z5dRZ0TKAhOv038KrvmjQyogI";
 const DEFAULT_SITE_URL = "https://safaqatkitabiya.com";
+
+// بيانات مشروع تطبيق القراءة «ص» للتحقق من هوية واشتراكات القراء القادمين منه
+const DEFAULT_SAAD_PROJECT_ID = "saad-app01";
+const DEFAULT_SAAD_API_KEY = "AIzaSyDb6xRfUCCyU5fsV-_uKrZF6Xnxsaw7dSg";
 
 const FALLBACK_SYSADMINS = [
   "a1hmedrashad@gmail.com",
@@ -24,8 +28,10 @@ const ALLOWED_FOLDERS = new Set([
   "events",
   "bookstores",
   "branding",
+  "bundles",
   "previews",
   "books",
+  "manuscripts",
   "receipts",
   "general"
 ]);
@@ -40,7 +46,7 @@ function getCorsHeaders(request) {
     "Access-Control-Allow-Origin": origin,
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
     "Access-Control-Allow-Headers": "Authorization, Content-Type",
-    "Access-Control-Expose-Headers": "Content-Type, Content-Length, X-Book-Format, X-Book-Title",
+    "Access-Control-Expose-Headers": "Content-Type, Content-Length, X-Book-Format",
     "Access-Control-Max-Age": "86400",
     "Vary": "Origin"
   };
@@ -71,6 +77,13 @@ function getFirebaseConfig(env) {
   };
 }
 
+function getSaadFirebaseConfig(env) {
+  return {
+    projectId: env.SAAD_PROJECT_ID || DEFAULT_SAAD_PROJECT_ID,
+    apiKey: env.SAAD_API_KEY || DEFAULT_SAAD_API_KEY
+  };
+}
+
 function sanitizeFileName(name) {
   const raw = String(name || "file").trim();
   const dotIdx = raw.lastIndexOf(".");
@@ -88,6 +101,8 @@ function guessContentType(key, fallback = "application/octet-stream") {
   const lower = String(key || "").toLowerCase();
   if (lower.endsWith(".epub")) return "application/epub+zip";
   if (lower.endsWith(".pdf")) return "application/pdf";
+  if (lower.endsWith(".doc")) return "application/msword";
+  if (lower.endsWith(".docx")) return "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
   if (lower.endsWith(".png")) return "image/png";
   if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
   if (lower.endsWith(".webp")) return "image/webp";
@@ -125,14 +140,12 @@ function parseFirestoreFields(fields = {}) {
   return out;
 }
 
-async function fetchFirestoreDoc(env, docPath, idToken = "") {
-  const { projectId } = getFirebaseConfig(env);
+async function fetchFirestoreDocByProject(projectId, docPath, idToken = "") {
   const url = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents/${docPath}`;
   const headers = {};
   if (idToken) headers["Authorization"] = `Bearer ${idToken}`;
 
   const res = await fetch(url, { headers });
-  if (res.status === 404 || res.status === 403) return null;
   if (!res.ok) return null;
 
   const json = await res.json().catch(() => null);
@@ -141,10 +154,17 @@ async function fetchFirestoreDoc(env, docPath, idToken = "") {
   return { id, ...parseFirestoreFields(json.fields) };
 }
 
-async function fetchFirestoreCollection(env, collectionName) {
+async function fetchFirestoreDoc(env, docPath, idToken = "") {
   const { projectId } = getFirebaseConfig(env);
+  return fetchFirestoreDocByProject(projectId, docPath, idToken);
+}
+
+async function fetchFirestoreCollectionByProject(projectId, collectionName, idToken = "") {
   const url = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents/${collectionName}?pageSize=300`;
-  const res = await fetch(url);
+  const headers = {};
+  if (idToken) headers["Authorization"] = `Bearer ${idToken}`;
+
+  const res = await fetch(url, { headers });
   if (!res.ok) return [];
   const json = await res.json().catch(() => ({}));
   return (json.documents || []).map((doc) => ({
@@ -153,8 +173,47 @@ async function fetchFirestoreCollection(env, collectionName) {
   }));
 }
 
+async function fetchFirestoreCollection(env, collectionName) {
+  const { projectId } = getFirebaseConfig(env);
+  return fetchFirestoreCollectionByProject(projectId, collectionName);
+}
+
+async function queryFirestoreByField(projectId, collectionName, fieldPath, stringValue, idToken = "") {
+  const url = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents:runQuery`;
+  const headers = { "Content-Type": "application/json" };
+  if (idToken) headers["Authorization"] = `Bearer ${idToken}`;
+
+  const res = await fetch(url, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      structuredQuery: {
+        from: [{ collectionId: collectionName }],
+        where: {
+          fieldFilter: {
+            field: { fieldPath },
+            op: "EQUAL",
+            value: { stringValue }
+          }
+        }
+      }
+    })
+  });
+
+  if (!res.ok) return [];
+  const rows = await res.json().catch(() => []);
+  if (!Array.isArray(rows)) return [];
+
+  return rows
+    .filter((row) => row && row.document && row.document.fields)
+    .map((row) => ({
+      id: String(row.document.name || "").split("/").pop(),
+      ...parseFirestoreFields(row.document.fields)
+    }));
+}
+
 /* ==========================================================================
-   3. التحقق من هوية المستخدم وصلاحياته عبر Firebase Auth و Firestore
+   3. التحقق من هوية المستخدم وصلاحياته (صفقات كتابية + تطبيق «ص»)
    ========================================================================== */
 
 function extractBearerToken(request) {
@@ -163,9 +222,8 @@ function extractBearerToken(request) {
   return "";
 }
 
-async function verifyFirebaseUser(env, idToken) {
-  if (!idToken) return null;
-  const { apiKey } = getFirebaseConfig(env);
+async function lookupFirebaseToken(apiKey, idToken, source) {
+  if (!idToken || !apiKey) return null;
   const res = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${apiKey}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -180,8 +238,23 @@ async function verifyFirebaseUser(env, idToken) {
     uid: user.localId,
     email: normalizeEmail(user.email),
     emailVerified: Boolean(user.emailVerified),
-    displayName: user.displayName || ""
+    displayName: user.displayName || "",
+    source
   };
+}
+
+async function verifyFirebaseUser(env, idToken) {
+  const { apiKey } = getFirebaseConfig(env);
+  return lookupFirebaseToken(apiKey, idToken, "safaqat");
+}
+
+async function verifyAnyReaderUser(env, idToken) {
+  if (!idToken) return null;
+  const safaqatUser = await verifyFirebaseUser(env, idToken);
+  if (safaqatUser) return safaqatUser;
+
+  const { apiKey: saadApiKey } = getSaadFirebaseConfig(env);
+  return lookupFirebaseToken(saadApiKey, idToken, "saad");
 }
 
 async function resolveAdminOrStaff(env, user, idToken) {
@@ -194,39 +267,49 @@ async function resolveAdminOrStaff(env, user, idToken) {
     .filter(Boolean);
 
   const envOwner = normalizeEmail(env.OWNER_EMAIL || FALLBACK_OWNER_EMAIL);
-
-  // فحص سريع لقائمة المطورين الافتراضية أو المتغيرات
   const staticSysadmins = new Set([...FALLBACK_SYSADMINS, ...envSysadmins]);
+
   if (staticSysadmins.has(email)) {
     return { role: "sysadmin", perms: ["all"] };
   }
 
-  // فحص مستند الصلاحيات المركزي settings/access
-  const accessDoc = await fetchFirestoreDoc(env, "settings/access", idToken);
-  if (accessDoc) {
-    const dbSysadmins = [
-      ...(Array.isArray(accessDoc.sysadminEmails) ? accessDoc.sysadminEmails : []),
-      ...(Array.isArray(accessDoc.sysadmins) ? accessDoc.sysadmins : [])
-    ].map(normalizeEmail);
+  // إذا كان الرمز صادراً من مشروع صفقات كتابية نفحص صلاحيات الدار والموظفين
+  if (user.source === "safaqat") {
+    const accessDoc = await fetchFirestoreDoc(env, "settings/access", idToken);
+    if (accessDoc) {
+      const dbSysadmins = [
+        ...(Array.isArray(accessDoc.sysadminEmails) ? accessDoc.sysadminEmails : []),
+        ...(Array.isArray(accessDoc.sysadmins) ? accessDoc.sysadmins : [])
+      ].map(normalizeEmail);
 
-    if (dbSysadmins.includes(email)) {
-      return { role: "sysadmin", perms: ["all"] };
-    }
-    const dbOwner = normalizeEmail(accessDoc.ownerEmail || envOwner);
-    if (email === dbOwner) {
+      if (dbSysadmins.includes(email)) {
+        return { role: "sysadmin", perms: ["all"] };
+      }
+      const dbOwner = normalizeEmail(accessDoc.ownerEmail || envOwner);
+      if (email === dbOwner) {
+        return { role: "owner", perms: ["owner"] };
+      }
+    } else if (email === envOwner) {
       return { role: "owner", perms: ["owner"] };
     }
-  } else if (email === envOwner) {
-    return { role: "owner", perms: ["owner"] };
-  }
 
-  // فحص تلقائي لأي موظف مضاف من لوحة التحكم في مجموعة staff
-  const staffDoc = await fetchFirestoreDoc(env, `staff/${encodeURIComponent(email)}`, idToken);
-  if (staffDoc && staffDoc.active !== false) {
-    return {
-      role: "staff",
-      perms: Array.isArray(staffDoc.perms) ? staffDoc.perms : []
-    };
+    const staffDoc = await fetchFirestoreDoc(env, `staff/${encodeURIComponent(email)}`, idToken);
+    if (staffDoc && staffDoc.active !== false) {
+      return {
+        role: "staff",
+        perms: Array.isArray(staffDoc.perms) ? staffDoc.perms : []
+      };
+    }
+  } else if (user.source === "saad") {
+    if (email === envOwner) return { role: "owner", perms: ["owner"] };
+    const { projectId: saadProjectId } = getSaadFirebaseConfig(env);
+    const saadAccess = await fetchFirestoreDocByProject(saadProjectId, "settings/access", idToken);
+    const backups = Array.isArray(saadAccess?.backupAdmins)
+      ? saadAccess.backupAdmins.map(normalizeEmail)
+      : [];
+    if (backups.includes(email)) {
+      return { role: "sysadmin", perms: ["all"] };
+    }
   }
 
   return { role: "reader", perms: [] };
@@ -238,8 +321,8 @@ function canUploadToFolder(roleInfo, folder) {
     if (folder === "branding") return false;
     return true;
   }
-  // القراء المسجلون يحق لهم فقط رفع صور الإيصالات عند الطلب
-  return roleInfo.role === "reader" && folder === "receipts";
+  // القراء والكتّاب المسجلون يحق لهم رفع صور الإيصالات أو ملفات المخطوطات فقط
+  return roleInfo.role === "reader" && (folder === "receipts" || folder === "manuscripts");
 }
 
 function isSubscriptionActive(sub) {
@@ -279,8 +362,10 @@ async function handleUpload(request, env) {
     return jsonResponse(request, { ok: false, error: "لا تملك صلاحية الرفع في هذا المجلد." }, 403);
   }
 
-  // حد أقصى 80 ميجابايت للكتب الرقمية و 12 ميجابايت للصور والإيصالات
-  const maxBytes = folder === "books" || folder === "previews" ? 80 * 1024 * 1024 : 12 * 1024 * 1024;
+  // حد أقصى 80 ميجابايت للكتب والعينات والمخطوطات و 12 ميجابايت للصور والإيصالات
+  const maxBytes = (folder === "books" || folder === "previews" || folder === "manuscripts")
+    ? 80 * 1024 * 1024
+    : 12 * 1024 * 1024;
   if (file.size > maxBytes) {
     return jsonResponse(request, { ok: false, error: "حجم الملف يتجاوز الحد المسموح به." }, 413);
   }
@@ -349,28 +434,99 @@ async function handlePublicFile(request, env, pathname) {
   const headers = new Headers(getCorsHeaders(request));
   obj.writeHttpMetadata(headers);
   if (!headers.get("Content-Type")) headers.set("Content-Type", guessContentType(key));
-  headers.set("Cache-Control", "public, max-age=31536000, immutable");
+
+  // المخطوطات والإيصالات لا تُفهرس في محركات البحث ولا تُخزن مؤقتاً بشكل عام
+  if (key.startsWith("manuscripts/") || key.startsWith("receipts/")) {
+    headers.set("Cache-Control", "private, no-store");
+    headers.set("X-Robots-Tag", "noindex, nofollow");
+  } else {
+    headers.set("Cache-Control", "public, max-age=31536000, immutable");
+  }
   headers.set("ETag", obj.httpEtag);
 
   return new Response(obj.body, { status: 200, headers });
 }
 
 /* ==========================================================================
-   5. بوابة القراءة المحمية لتطبيق القراءة السحابية (/read)
+   5. بوابة القراءة المحمية (/read) — متوافقة مع «ص» و«صفقات كتابية»
    ========================================================================== */
+
+async function resolveProductForRead(env, rawBookId) {
+  const cleanId = String(rawBookId || "").trim();
+  if (!cleanId) return null;
+
+  // 1) إذا كان المعرّف هو مسار ملف في R2 مثل books/... (المزامَن حالياً)
+  if (cleanId.startsWith("books/")) {
+    const { projectId } = getFirebaseConfig(env);
+    const matched = await queryFirestoreByField(projectId, "products", "epubKey", cleanId);
+    if (matched.length > 0) return matched[0];
+
+    const allProducts = await fetchFirestoreCollection(env, "products");
+    return allProducts.find((p) => String(p.epubKey || "").trim() === cleanId) || null;
+  }
+
+  // 2) البحث المباشر بمعرّف المستند في مجموعة products
+  const direct = await fetchFirestoreDoc(env, `products/${encodeURIComponent(cleanId)}`);
+  if (direct) return direct;
+
+  // 3) في حال ورد المعرّف مسبوقاً ببادئة الشريك (partnerId_productId)
+  const underscoreIdx = cleanId.indexOf("_");
+  if (underscoreIdx > 0 && underscoreIdx < cleanId.length - 1) {
+    const strippedId = cleanId.slice(underscoreIdx + 1);
+    const byStripped = await fetchFirestoreDoc(env, `products/${encodeURIComponent(strippedId)}`);
+    if (byStripped) return byStripped;
+  }
+
+  return null;
+}
+
+async function hasActiveSaadSubscription(env, user, idToken, workerOrigin, product) {
+  const { projectId: saadProjectId } = getSaadFirebaseConfig(env);
+
+  // جلب اشتراكات هذا القارئ من مشروع «ص» باستخدام بطاقة هويته
+  const [userSubs, partners] = await Promise.all([
+    queryFirestoreByField(saadProjectId, "subscriptions", "email", user.email, idToken),
+    fetchFirestoreCollectionByProject(saadProjectId, "partners")
+  ]);
+
+  if (!userSubs.length) return false;
+
+  // تحديد معرّف (أو معرّفات) دار صفقات كتابية في تطبيق «ص» عبر تطابق رابط الجسر
+  const normOrigin = workerOrigin.replace(/\/+$/, "").toLowerCase();
+  const matchedPartnerIds = new Set();
+  if (env.SAAD_PARTNER_ID) matchedPartnerIds.add(String(env.SAAD_PARTNER_ID).trim());
+
+  partners.forEach((p) => {
+    const bUrl = String(p.bridgeUrl || "").replace(/\/+$/, "").toLowerCase();
+    if (bUrl && bUrl === normOrigin) matchedPartnerIds.add(p.id);
+  });
+
+  const targetBookIds = new Set([product.id]);
+  matchedPartnerIds.forEach((pid) => targetBookIds.add(`${pid}_${product.id}`));
+
+  return userSubs.some((sub) => {
+    if (!isSubscriptionActive(sub)) return false;
+    if (sub.scope === "all") return true;
+    if (sub.partnerId && matchedPartnerIds.has(sub.partnerId)) return true;
+    if (Array.isArray(sub.ownedBookIds) && sub.ownedBookIds.some((bid) => targetBookIds.has(bid))) {
+      return true;
+    }
+    return false;
+  });
+}
 
 async function handleProtectedRead(request, env, url) {
   const bucket = getBucket(env);
   if (!bucket) return jsonResponse(request, { ok: false, error: "حاوية التخزين R2 غير مربوطة." }, 500);
 
   const pathPart = url.pathname.replace(/^\/read\/?/, "").trim();
-  const bookId = decodeURIComponent(url.searchParams.get("bookId") || pathPart || "").trim();
-  if (!bookId) {
+  const rawBookId = decodeURIComponent(url.searchParams.get("bookId") || pathPart || "").trim();
+  if (!rawBookId) {
     return jsonResponse(request, { ok: false, error: "معرّف الكتاب مطلوب." }, 400);
   }
 
-  // 1. جلب بيانات الكتاب من Firestore
-  const product = await fetchFirestoreDoc(env, `products/${encodeURIComponent(bookId)}`);
+  // 1. جلب بيانات الكتاب من Firestore (يدعم معرّف الكتاب أو مسار books/... مباشرة)
+  const product = await resolveProductForRead(env, rawBookId);
   if (!product || product.trashed === true || product.published === false) {
     return jsonResponse(request, { ok: false, error: "هذا الكتاب غير متوفر حالياً." }, 404);
   }
@@ -380,12 +536,12 @@ async function handleProtectedRead(request, env, url) {
     return jsonResponse(request, { ok: false, error: "لم يُرفع ملف رقمي لهذا الكتاب بعد." }, 404);
   }
 
-  // 2. التحقق من صلاحية الوصول (مجاني للجميع | الإدارة | المؤلف | اشتراك نشط)
+  // 2. التحقق من صلاحية الوصول (مجاني للجميع | الإدارة | المؤلف | اشتراك نشط في صفقات أو ص)
   let authorized = product.freeRead === true;
 
   if (!authorized) {
     const idToken = extractBearerToken(request);
-    const user = await verifyFirebaseUser(env, idToken);
+    const user = await verifyAnyReaderUser(env, idToken);
     if (!user) {
       return jsonResponse(request, {
         ok: false,
@@ -406,12 +562,14 @@ async function handleProtectedRead(request, env, url) {
       }
     }
 
-    // التحقق من الاشتراك الرقمي النشط
-    if (!authorized) {
+    // التحقق من الاشتراك النشط حسب مصدر تسجيل دخول القارئ
+    if (!authorized && user.source === "safaqat") {
       const subDoc = await fetchFirestoreDoc(env, `subscriptions/${encodeURIComponent(user.email)}`, idToken);
       if (isSubscriptionActive(subDoc)) {
         authorized = true;
       }
+    } else if (!authorized && user.source === "saad") {
+      authorized = await hasActiveSaadSubscription(env, user, idToken, url.origin, product);
     }
   }
 
@@ -547,6 +705,7 @@ export default {
           r2Connected: Boolean(bucket),
           bucketBound: Boolean(bucket),
           readerGateway: true,
+          saadCompatible: true,
           timestamp: new Date().toISOString()
         });
       }
