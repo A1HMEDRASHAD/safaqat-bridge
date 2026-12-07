@@ -1,6 +1,9 @@
 name = "safaqat-bridge"
 main = "_worker.js"
-compatibility_date = "2025-01-01"
+compatibility_date = "2026-01-01"
+
+[vars]
+FIREBASE_PROJECT_ID = "safaqat-kitabiya"
 
 [[r2_buckets]]
 binding = "SAFAQAT_BUCKET"
