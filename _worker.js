@@ -1,0 +1,918 @@
+/**
+ * ============================================================================
+ * Safaqat Bridge v3.0 — الجسر السحابي الموحّد لدار صفقات كتابية ومنصة «ص»
+ * Cloudflare Workers + R2 Storage + Firebase Auth RS256 + Podcast Gateway
+ * ============================================================================
+ */
+
+const DEFAULT_FIREBASE_PROJECT_ID = "safaqat-kitabiya";
+const PRIMARY_DEV_EMAIL = "rawialshamal@gmail.com";
+const PRIMARY_ADMIN_EMAIL = "safaqatkitabiya@gmail.com";
+const GOOGLE_JWKS_URL =
+  "https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com";
+
+const ALLOWED_PUBLIC_FOLDERS = new Set([
+  "public/covers",
+  "public/avatars",
+  "public/accessories",
+  "public/bundles",
+  "public/events",
+  "public/brand",
+  "public/apk",
+  "public/receipts",
+  "public/misc"
+]);
+
+// مجلدات يُسمح للمستخدمين المسجّلين (قرّاء ومؤلفين) برفع الصور إليها
+const USER_UPLOAD_FOLDERS = new Set(["public/receipts", "public/avatars"]);
+
+// ذاكرة مؤقتة لمفاتيح جوجل العامة (RS256)
+let cachedJwks = { keys: null, expiresAt: 0 };
+
+export default {
+  async fetch(request, env, ctx) {
+    const corsHeaders = buildCorsHeaders(request);
+
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: corsHeaders });
+    }
+
+    const url = new URL(request.url);
+    const pathname = url.pathname.replace(/\/+$/, "") || "/";
+    const projectId = String(env?.FIREBASE_PROJECT_ID || DEFAULT_FIREBASE_PROJECT_ID).trim();
+    const bucket = resolveR2Bucket(env);
+
+    try {
+      /* =====================================================================
+       * 1. فحص الجاهزية والصحة (GET / أو /health)
+       * =================================================================== */
+      if ((pathname === "/" || pathname === "/health") && (request.method === "GET" || request.method === "HEAD")) {
+        let r2Connected = false;
+        if (bucket) {
+          try {
+            await bucket.list({ limit: 1 });
+            r2Connected = true;
+          } catch (_) {
+            r2Connected = false;
+          }
+        }
+
+        const connected = Boolean(bucket && r2Connected);
+        if (request.method === "HEAD") {
+          return new Response(null, { status: connected ? 200 : 503, headers: corsHeaders });
+        }
+
+        return jsonResponse(
+          {
+            ok: true,
+            service: "safaqat-bridge",
+            version: "3.0",
+            r2Connected,
+            bucketBound: Boolean(bucket),
+            bucketConnected: connected,
+            readerGateway: true,
+            podcastProxy: true,
+            saadCompatible: true,
+            timestamp: new Date().toISOString()
+          },
+          200,
+          corsHeaders
+        );
+      }
+
+      /* =====================================================================
+       * 2. خدمة الملفات العامة مباشرة من خزنة R2 (مجلد public/ فقط)
+       * =================================================================== */
+      if (
+        (request.method === "GET" || request.method === "HEAD") &&
+        (pathname.startsWith("/public/") || pathname.startsWith("/file/public/"))
+      ) {
+        if (!bucket) return jsonResponse({ ok: false, message: "خزنة R2 غير مربوطة." }, 500, corsHeaders);
+
+        const rawKey = pathname.startsWith("/file/") ? pathname.slice(6) : pathname.slice(1);
+        const key = safeDecodePath(rawKey).replace(/^\/+/, "");
+
+        if (!key.startsWith("public/") || key.includes("..")) {
+          return jsonResponse({ ok: false, message: "مسار غير مصرح به." }, 403, corsHeaders);
+        }
+
+        return await serveR2Object(bucket, key, request, corsHeaders, { isPublic: true });
+      }
+
+      /* =====================================================================
+       * 3. رفع الملفات إلى خزنة R2 (POST /upload)
+       * =================================================================== */
+      if (pathname === "/upload" && request.method === "POST") {
+        if (!bucket) return jsonResponse({ ok: false, message: "خزنة R2 غير مربوطة." }, 500, corsHeaders);
+
+        const user = await requireFirebaseUser(request, projectId);
+        if (!user) return jsonResponse({ ok: false, message: "يرجى تسجيل الدخول أولاً." }, 401, corsHeaders);
+
+        const roleInfo = await resolveUserRole(user, projectId);
+        const formData = await request.formData();
+        const file = formData.get("file");
+        const rawFolder = String(formData.get("folder") || "public/misc")
+          .trim()
+          .replace(/^\/+|\/+$/g, "");
+        const bookId = String(formData.get("bookId") || "").trim();
+
+        if (!file || typeof file.arrayBuffer !== "function") {
+          return jsonResponse({ ok: false, message: "لم يتم إرفاق أي ملف." }, 400, corsHeaders);
+        }
+        if (rawFolder.includes("..")) {
+          return jsonResponse({ ok: false, message: "اسم المجلد غير صالح." }, 400, corsHeaders);
+        }
+
+        const isAdminLevel = roleInfo.isDeveloper || roleInfo.isAdmin || roleInfo.isStaff;
+
+        if (rawFolder === "books") {
+          if (!isAdminLevel) {
+            return jsonResponse({ ok: false, message: "رفع ملفات الكتب مقصور على الإدارة والموظفين." }, 403, corsHeaders);
+          }
+        } else if (ALLOWED_PUBLIC_FOLDERS.has(rawFolder)) {
+          if (!isAdminLevel && !USER_UPLOAD_FOLDERS.has(rawFolder)) {
+            return jsonResponse({ ok: false, message: "ليس لديك صلاحية الرفع لهذا المجلد." }, 403, corsHeaders);
+          }
+          if (!isAdminLevel) {
+            const mime = (file.type || "").toLowerCase();
+            if (!mime.startsWith("image/")) {
+              return jsonResponse({ ok: false, message: "يُسمح برفع الصور فقط." }, 400, corsHeaders);
+            }
+            if (file.size > 12 * 1024 * 1024) {
+              return jsonResponse({ ok: false, message: "حجم الصورة يتجاوز الحد المسموح (12MB)." }, 400, corsHeaders);
+            }
+          }
+        } else {
+          return jsonResponse({ ok: false, message: `المجلد (${rawFolder}) غير مدعوم.` }, 400, corsHeaders);
+        }
+
+        const cleanName = sanitizeFileName(file.name || "file.bin");
+        const rand = crypto.randomUUID().slice(0, 8);
+        const key =
+          rawFolder === "books"
+            ? `books/${sanitizeSegment(bookId) || Date.now()}_${rand}_${cleanName}`
+            : `${rawFolder}/${Date.now()}_${rand}_${cleanName}`;
+
+        const contentType = file.type || guessContentType(cleanName);
+
+        await bucket.put(key, file.stream(), {
+          httpMetadata: { contentType },
+          customMetadata: {
+            uploadedBy: user.email,
+            originalName: cleanName
+          }
+        });
+
+        const publicBase = (env?.PUBLIC_R2_URL || "").replace(/\/+$/, "");
+        const fileUrl = key.startsWith("public/")
+          ? publicBase
+            ? `${publicBase}/${key}`
+            : `${url.origin}/${key}`
+          : `${url.origin}/read?key=${encodeURIComponent(key)}`;
+
+        return jsonResponse(
+          {
+            ok: true,
+            key,
+            url: fileUrl,
+            size: file.size,
+            contentType
+          },
+          200,
+          corsHeaders
+        );
+      }
+
+      /* =====================================================================
+       * 4. إحصائيات خزنة R2 لاستوديو المطور ولوحة التحكم
+       * =================================================================== */
+      if (
+        request.method === "GET" &&
+        (pathname === "/admin/stats" || pathname === "/stats" || pathname === "/storage/stats")
+      ) {
+        if (!bucket) return jsonResponse({ ok: false, message: "خزنة R2 غير مربوطة." }, 500, corsHeaders);
+
+        const user = await requireFirebaseUser(request, projectId);
+        if (!user) return jsonResponse({ ok: false, message: "غير مصرح." }, 401, corsHeaders);
+
+        const roleInfo = await resolveUserRole(user, projectId);
+        if (!roleInfo.isDeveloper && !roleInfo.isAdmin) {
+          return jsonResponse({ ok: false, message: "هذه الإحصائيات خاصة بالمطور والإدارة." }, 403, corsHeaders);
+        }
+
+        const stats = await computeBucketStats(bucket);
+        return jsonResponse(
+          {
+            ok: true,
+            stats,
+            totalFiles: stats.totalFiles,
+            totalBytes: stats.totalBytes,
+            breakdown: stats.breakdown
+          },
+          200,
+          corsHeaders
+        );
+      }
+
+      /* =====================================================================
+       * 5. مستعرض ملفات خزنة R2 (مع دعم cursor للتصفح)
+       * =================================================================== */
+      if (
+        request.method === "GET" &&
+        (pathname === "/admin/files" ||
+          pathname === "/files" ||
+          pathname === "/list" ||
+          pathname === "/storage/files")
+      ) {
+        if (!bucket) return jsonResponse({ ok: false, message: "خزنة R2 غير مربوطة." }, 500, corsHeaders);
+
+        const user = await requireFirebaseUser(request, projectId);
+        if (!user) return jsonResponse({ ok: false, message: "غير مصرح." }, 401, corsHeaders);
+
+        const roleInfo = await resolveUserRole(user, projectId);
+        if (!roleInfo.isDeveloper && !roleInfo.isAdmin) {
+          return jsonResponse({ ok: false, message: "استعراض الخزنة خاص بالمطور والإدارة." }, 403, corsHeaders);
+        }
+
+        const prefix = (url.searchParams.get("prefix") || "").replace(/^\/+/, "");
+        const cursor = (url.searchParams.get("cursor") || "").trim() || undefined;
+        const maxLimit = Math.min(500, Math.max(1, Number(url.searchParams.get("limit") || 200)));
+        const listed = await bucket.list({ prefix, limit: maxLimit, cursor });
+        const publicBase = (env?.PUBLIC_R2_URL || "").replace(/\/+$/, "");
+
+        const files = (listed.objects || [])
+          .map((obj) => ({
+            key: obj.key,
+            size: obj.size || 0,
+            etag: obj.etag || "",
+            uploaded: obj.uploaded ? obj.uploaded.toISOString() : null,
+            url: obj.key.startsWith("public/")
+              ? publicBase
+                ? `${publicBase}/${obj.key}`
+                : `${url.origin}/${obj.key}`
+              : null
+          }))
+          .sort((a, b) => Date.parse(b.uploaded || 0) - Date.parse(a.uploaded || 0));
+
+        return jsonResponse(
+          {
+            ok: true,
+            prefix,
+            truncated: Boolean(listed.truncated),
+            nextCursor: listed.truncated ? listed.cursor || null : null,
+            count: files.length,
+            files
+          },
+          200,
+          corsHeaders
+        );
+      }
+
+      /* =====================================================================
+       * 6. حذف ملف من خزنة R2
+       * =================================================================== */
+      if (
+        (request.method === "DELETE" || request.method === "POST") &&
+        (pathname === "/delete" ||
+          pathname === "/file" ||
+          pathname === "/admin/file" ||
+          pathname === "/files" ||
+          pathname === "/admin/files")
+      ) {
+        if (!bucket) return jsonResponse({ ok: false, message: "خزنة R2 غير مربوطة." }, 500, corsHeaders);
+
+        const user = await requireFirebaseUser(request, projectId);
+        if (!user) return jsonResponse({ ok: false, message: "غير مصرح." }, 401, corsHeaders);
+
+        const roleInfo = await resolveUserRole(user, projectId);
+        if (!roleInfo.isDeveloper && !roleInfo.isAdmin && !roleInfo.isStaff) {
+          return jsonResponse({ ok: false, message: "الحذف مقصور على الإدارة والموظفين." }, 403, corsHeaders);
+        }
+
+        let key = (url.searchParams.get("key") || "").trim();
+        if (!key && request.headers.get("content-type")?.includes("application/json")) {
+          const body = await request.json().catch(() => ({}));
+          key = String(body.key || "").trim();
+        }
+        key = safeDecodePath(key).replace(/^\/+/, "");
+
+        if (!key || key.includes("..")) {
+          return jsonResponse({ ok: false, message: "مفتاح الملف غير صالح." }, 400, corsHeaders);
+        }
+
+        await bucket.delete(key);
+        return jsonResponse({ ok: true, deleted: key }, 200, corsHeaders);
+      }
+
+      /* =====================================================================
+       * 7. بوابة القراءة المحمية لتطبيق وموقع منصة «ص» (GET/HEAD /read)
+       *    تعطي الأولوية لأحدث ebookKey من Firestore وتدعم Range Requests بدقة
+       * =================================================================== */
+      if (
+        (request.method === "GET" || request.method === "HEAD") &&
+        (pathname === "/read" || pathname === "/stream" || pathname === "/reader")
+      ) {
+        if (!bucket) return jsonResponse({ ok: false, message: "خزنة R2 غير مربوطة." }, 500, corsHeaders);
+
+        const user = await requireFirebaseUser(request, projectId);
+        const bookId = (url.searchParams.get("bookId") || "").trim();
+        const queryKey = safeDecodePath(url.searchParams.get("key") || "").trim().replace(/^\/+/, "");
+        const isPreviewReq = url.searchParams.get("preview") === "1";
+
+        let bookDoc = null;
+        if (bookId) {
+          // قراءة مستند الكتاب (نحاول بتوكن المستخدم أولاً ثم بدون توكن لأن الكتالوج متاح للقراءة)
+          bookDoc =
+            (await fetchFirestoreDoc(`books/${encodeURIComponent(bookId)}`, user?.token, projectId)) ||
+            (user?.token
+              ? await fetchFirestoreDoc(`books/${encodeURIComponent(bookId)}`, null, projectId)
+              : null);
+
+          if (!bookDoc) {
+            return jsonResponse(
+              { ok: false, code: "BOOK_NOT_FOUND", message: "الكتاب غير موجود في قاعدة البيانات." },
+              404,
+              corsHeaders
+            );
+          }
+        }
+
+        // استخراج أحدث مفتاح فعلي للملف من Firestore أولاً منعاً لمشاكل الكاش القديم
+        const docKey = extractKeyFromBookDoc(bookDoc);
+        const targetKey = (docKey || queryKey).replace(/^\/+/, "");
+
+        if (
+          !targetKey ||
+          targetKey.includes("..") ||
+          (!targetKey.startsWith("books/") && !targetKey.startsWith("protected/books/"))
+        ) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: "INVALID_BOOK_KEY",
+              message: "ملف النسخة الرقمية غير مرفوع لهذا الكتاب بعد."
+            },
+            400,
+            corsHeaders
+          );
+        }
+
+        let allowedFull = false;
+        const previewPercent = Math.min(100, Math.max(0, Number(bookDoc?.previewPercent ?? 10)));
+
+        if (bookDoc?.isFree === true) {
+          allowedFull = true;
+        } else if (user) {
+          const roleInfo = await resolveUserRole(user, projectId);
+          const isBookAuthor =
+            bookDoc?.authorEmail &&
+            String(bookDoc.authorEmail).toLowerCase().trim() === user.email;
+
+          if (roleInfo.isDeveloper || roleInfo.isAdmin || roleInfo.isStaff || isBookAuthor) {
+            allowedFull = true;
+          } else {
+            const sub = await fetchFirestoreDoc(
+              `subscriptions/${encodeURIComponent(user.email)}`,
+              user.token,
+              projectId
+            );
+            if (isSubscriptionDocActive(sub)) {
+              allowedFull = true;
+            }
+          }
+        }
+
+        if (!allowedFull && !(isPreviewReq && previewPercent > 0)) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: "SUBSCRIPTION_REQUIRED",
+              message: "يلزم وجود اشتراك نشط لقراءة هذا الكتاب بالكامل.",
+              previewPercent
+            },
+            403,
+            corsHeaders
+          );
+        }
+
+        return await serveR2Object(bucket, targetKey, request, corsHeaders, {
+          isPublic: false,
+          extraHeaders: {
+            "X-Access-Mode": allowedFull ? "full" : "preview",
+            "X-Preview-Percent": String(allowedFull ? 100 : previewPercent),
+            "X-Book-Key": targetKey
+          }
+        });
+      }
+
+      /* =====================================================================
+       * 8. بوابة البودكاست الموثوقة (جلب خلاصات RSS وبحث Apple Podcasts بلا CORS)
+       * =================================================================== */
+      if (pathname === "/podcast/rss" && request.method === "GET") {
+        const feedUrlRaw = (url.searchParams.get("url") || "").trim();
+        if (!isSafeExternalFeedUrl(feedUrlRaw)) {
+          return jsonResponse({ ok: false, message: "رابط خلاصة البودكاست غير صالح." }, 400, corsHeaders);
+        }
+
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 12000);
+        try {
+          const upstream = await fetch(feedUrlRaw, {
+            method: "GET",
+            redirect: "follow",
+            headers: {
+              "User-Agent": "SafaqatPodcastClient/3.0 (+https://safaqatkitabiya.com)",
+              Accept: "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.5"
+            },
+            signal: controller.signal
+          });
+          clearTimeout(timer);
+
+          if (!upstream.ok) {
+            return jsonResponse(
+              { ok: false, message: `تعذر جلب خلاصة البودكاست (${upstream.status}).` },
+              502,
+              corsHeaders
+            );
+          }
+
+          const xmlText = await upstream.text();
+          if (xmlText.length > 6 * 1024 * 1024) {
+            return jsonResponse({ ok: false, message: "حجم خلاصة البودكاست كبير جداً." }, 413, corsHeaders);
+          }
+
+          return new Response(xmlText, {
+            status: 200,
+            headers: {
+              ...corsHeaders,
+              "Content-Type": "application/xml; charset=utf-8",
+              "Cache-Control": "public, max-age=900"
+            }
+          });
+        } catch (_) {
+          clearTimeout(timer);
+          return jsonResponse({ ok: false, message: "انتهت مهلة الاتصال بخلاصة البودكاست." }, 504, corsHeaders);
+        }
+      }
+
+      if (pathname === "/podcast/itunes" && request.method === "GET") {
+        const endpoint = (url.searchParams.get("endpoint") || "search").trim();
+        if (endpoint !== "search" && endpoint !== "lookup") {
+          return jsonResponse({ ok: false, message: "نقطة غير مدعومة." }, 400, corsHeaders);
+        }
+
+        const appleUrl = new URL(`https://itunes.apple.com/${endpoint}`);
+        for (const [k, v] of url.searchParams.entries()) {
+          if (k !== "endpoint") appleUrl.searchParams.set(k, v);
+        }
+
+        const upstream = await fetch(appleUrl.toString(), {
+          headers: {
+            "User-Agent": "SafaqatPodcastClient/3.0",
+            Accept: "application/json"
+          }
+        });
+
+        const text = await upstream.text();
+        return new Response(text, {
+          status: upstream.status,
+          headers: {
+            ...corsHeaders,
+            "Content-Type": "application/json; charset=utf-8",
+            "Cache-Control": "public, max-age=600"
+          }
+        });
+      }
+
+      return jsonResponse({ ok: false, message: "المسار غير موجود." }, 404, corsHeaders);
+    } catch (err) {
+      return jsonResponse(
+        {
+          ok: false,
+          message: err?.message || "حدث خطأ غير متوقع في الجسر السحابي."
+        },
+        500,
+        corsHeaders
+      );
+    }
+  }
+};
+
+/* ============================================================================
+ * الدوال المساعدة: حاوية R2، البث الجزئي الدقيق، الفحص التشفيري، وFirestore
+ * ========================================================================== */
+
+function resolveR2Bucket(env) {
+  const known =
+    env?.SAFAQAT_BUCKET ||
+    env?.BUCKET ||
+    env?.R2_BUCKET ||
+    env?.SAFAQAT_FILES ||
+    env?.FILES ||
+    env?.STORAGE;
+  if (known && typeof known.get === "function" && typeof known.list === "function") {
+    return known;
+  }
+  for (const val of Object.values(env || {})) {
+    if (
+      val &&
+      typeof val === "object" &&
+      typeof val.get === "function" &&
+      typeof val.put === "function" &&
+      typeof val.list === "function" &&
+      typeof val.delete === "function"
+    ) {
+      return val;
+    }
+  }
+  return null;
+}
+
+function extractKeyFromBookDoc(bookDoc) {
+  if (!bookDoc || typeof bookDoc !== "object") return "";
+  const candidates = [
+    bookDoc.ebookKey,
+    bookDoc.filePath,
+    bookDoc.pdfPath,
+    bookDoc.fileKey,
+    bookDoc.r2Key,
+    bookDoc.ebookUrl,
+    bookDoc.fileUrl
+  ];
+
+  for (const raw of candidates) {
+    const val = String(raw || "").trim();
+    if (!val) continue;
+    const clean = safeDecodePath(val).replace(/^\/+/, "");
+    if (clean.startsWith("books/") || clean.startsWith("protected/books/")) return clean;
+
+    if (/^https?:\/\//i.test(val)) {
+      try {
+        const parsed = new URL(val);
+        const qKey = safeDecodePath(parsed.searchParams.get("key") || "").replace(/^\/+/, "");
+        if (qKey.startsWith("books/") || qKey.startsWith("protected/books/")) return qKey;
+        const p = safeDecodePath(parsed.pathname).replace(/^\/+/, "");
+        if (p.startsWith("books/") || p.startsWith("protected/books/")) return p;
+      } catch (_) {}
+    }
+  }
+  return "";
+}
+
+function isSubscriptionDocActive(sub) {
+  if (!sub || sub.status !== "active") return false;
+  if (!sub.expiresAt) return true;
+  const expMs =
+    typeof sub.expiresAt === "number" ? sub.expiresAt : Date.parse(String(sub.expiresAt));
+  return Number.isFinite(expMs) ? expMs > Date.now() : true;
+}
+
+async function computeBucketStats(bucket) {
+  const breakdown = {
+    books: { files: 0, bytes: 0 },
+    covers: { files: 0, bytes: 0 },
+    avatars: { files: 0, bytes: 0 },
+    brand: { files: 0, bytes: 0 },
+    receipts: { files: 0, bytes: 0 },
+    apk: { files: 0, bytes: 0 },
+    other: { files: 0, bytes: 0 }
+  };
+
+  let totalFiles = 0;
+  let totalBytes = 0;
+  let cursor = undefined;
+
+  for (let page = 0; page < 15; page++) {
+    const res = await bucket.list({ cursor, limit: 1000 });
+    for (const obj of res.objects || []) {
+      const sz = Number(obj.size || 0);
+      totalFiles += 1;
+      totalBytes += sz;
+
+      let cat = "other";
+      if (obj.key.startsWith("books/") || obj.key.startsWith("protected/books/")) cat = "books";
+      else if (obj.key.startsWith("public/covers/")) cat = "covers";
+      else if (obj.key.startsWith("public/avatars/")) cat = "avatars";
+      else if (obj.key.startsWith("public/brand/")) cat = "brand";
+      else if (obj.key.startsWith("public/receipts/")) cat = "receipts";
+      else if (obj.key.startsWith("public/apk/")) cat = "apk";
+
+      breakdown[cat].files += 1;
+      breakdown[cat].bytes += sz;
+    }
+
+    if (!res.truncated || !res.cursor) break;
+    cursor = res.cursor;
+  }
+
+  return { totalFiles, totalBytes, breakdown };
+}
+
+async function serveR2Object(bucket, key, request, corsHeaders, { isPublic = true, extraHeaders = {} } = {}) {
+  const isHead = request.method === "HEAD";
+  const rangeHeader = request.headers.get("Range");
+
+  // معالجة طلبات HEAD بسرعة دون سحب جسم الملف
+  if (isHead) {
+    const headObj = await bucket.head(key);
+    if (!headObj) {
+      return jsonResponse({ ok: false, code: "FILE_NOT_FOUND", message: "الملف غير موجود في الخزنة." }, 404, corsHeaders);
+    }
+    const headers = buildFileHeaders(headObj, key, corsHeaders, { isPublic, extraHeaders });
+    headers.set("Content-Length", String(headObj.size));
+    return new Response(null, { status: 200, headers });
+  }
+
+  let parsedRange = null;
+  if (rangeHeader) {
+    const match = /^bytes=(\d+)-(\d*)$/i.exec(rangeHeader.trim());
+    if (match) {
+      const start = Number(match[1]);
+      const end = match[2] !== "" ? Number(match[2]) : undefined;
+      if (Number.isFinite(start) && (end === undefined || end >= start)) {
+        parsedRange = end !== undefined ? { offset: start, length: end - start + 1 } : { offset: start };
+      }
+    }
+  }
+
+  const object = parsedRange ? await bucket.get(key, { range: parsedRange }) : await bucket.get(key);
+  if (!object) {
+    return jsonResponse(
+      {
+        ok: false,
+        code: "FILE_NOT_FOUND",
+        message: "ملف الكتاب غير موجود في الخزنة السحابية، يرجى إعادة رفعه من لوحة التحكم."
+      },
+      404,
+      corsHeaders
+    );
+  }
+
+  const headers = buildFileHeaders(object, key, corsHeaders, { isPublic, extraHeaders });
+
+  if (parsedRange && object.size > 0) {
+    const offset = parsedRange.offset;
+    if (offset >= object.size) {
+      headers.set("Content-Range", `bytes */${object.size}`);
+      return new Response(null, { status: 416, headers });
+    }
+    const maxRemaining = object.size - offset;
+    const actualLength =
+      parsedRange.length !== undefined ? Math.min(parsedRange.length, maxRemaining) : maxRemaining;
+    const end = offset + actualLength - 1;
+
+    headers.set("Content-Range", `bytes ${offset}-${end}/${object.size}`);
+    headers.set("Content-Length", String(actualLength));
+    return new Response(object.body, { status: 206, headers });
+  }
+
+  headers.set("Content-Length", String(object.size));
+  return new Response(object.body, { status: 200, headers });
+}
+
+function buildFileHeaders(object, key, corsHeaders, { isPublic, extraHeaders }) {
+  const headers = new Headers(corsHeaders);
+  object.writeHttpMetadata(headers);
+  if (!headers.get("Content-Type")) {
+    headers.set("Content-Type", guessContentType(key));
+  }
+  headers.set("Accept-Ranges", "bytes");
+  if (object.httpEtag) headers.set("ETag", object.httpEtag);
+  headers.set(
+    "Cache-Control",
+    isPublic ? "public, max-age=31536000, immutable" : "private, no-store, no-cache"
+  );
+  if (!isPublic) {
+    headers.set("Content-Disposition", "inline");
+  }
+  for (const [k, v] of Object.entries(extraHeaders || {})) {
+    headers.set(k, v);
+  }
+  return headers;
+}
+
+function buildCorsHeaders(request) {
+  const origin = request.headers.get("Origin");
+  return {
+    "Access-Control-Allow-Origin": origin || "*",
+    "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS, HEAD",
+    "Access-Control-Allow-Headers": "Authorization, Content-Type, Range, X-Requested-With, Cache-Control",
+    "Access-Control-Expose-Headers":
+      "Content-Length, Content-Range, Accept-Ranges, Content-Type, ETag, X-Access-Mode, X-Preview-Percent, X-Book-Key",
+    Vary: "Origin"
+  };
+}
+
+function jsonResponse(payload, status = 200, extraHeaders = {}) {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      ...extraHeaders
+    }
+  });
+}
+
+function isSafeExternalFeedUrl(raw) {
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return false;
+    const host = parsed.hostname.toLowerCase();
+    if (
+      !host ||
+      host === "localhost" ||
+      host === "0.0.0.0" ||
+      host === "::1" ||
+      host.endsWith(".local") ||
+      host.endsWith(".internal") ||
+      /^127\./.test(host) ||
+      /^10\./.test(host) ||
+      /^192\.168\./.test(host) ||
+      /^169\.254\./.test(host) ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
+    ) {
+      return false;
+    }
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+/* ============================================================================
+ * التحقق التشفيري من Firebase ID Token (RS256) وقراءة الصلاحيات من Firestore
+ * ========================================================================== */
+
+async function requireFirebaseUser(request, projectId) {
+  const authHeader = request.headers.get("Authorization") || "";
+  const url = new URL(request.url);
+  let token = "";
+
+  if (authHeader.startsWith("Bearer ")) {
+    token = authHeader.slice(7).trim();
+  } else if (url.searchParams.get("token")) {
+    token = url.searchParams.get("token").trim();
+  }
+  if (!token) return null;
+
+  const parts = token.split(".");
+  if (parts.length !== 3) return null;
+
+  try {
+    const header = JSON.parse(decodeBase64UrlToString(parts[0]));
+    const payload = JSON.parse(decodeBase64UrlToString(parts[1]));
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    if (
+      header.alg !== "RS256" ||
+      !header.kid ||
+      payload.aud !== projectId ||
+      payload.iss !== `https://securetoken.google.com/${projectId}` ||
+      !payload.sub ||
+      !payload.email ||
+      Number(payload.exp || 0) <= nowSec
+    ) {
+      return null;
+    }
+
+    const jwk = await getGooglePublicJwk(header.kid);
+    if (!jwk) return null;
+
+    const cryptoKey = await crypto.subtle.importKey(
+      "jwk",
+      jwk,
+      { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+      false,
+      ["verify"]
+    );
+
+    const dataBytes = new TextEncoder().encode(`${parts[0]}.${parts[1]}`);
+    const sigBytes = decodeBase64UrlToBytes(parts[2]);
+    const valid = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", cryptoKey, sigBytes, dataBytes);
+    if (!valid) return null;
+
+    return {
+      uid: payload.sub,
+      email: String(payload.email).toLowerCase().trim(),
+      token
+    };
+  } catch (_) {
+    return null;
+  }
+}
+
+async function getGooglePublicJwk(kid) {
+  const now = Date.now();
+  if (!cachedJwks.keys || cachedJwks.expiresAt <= now) {
+    const res = await fetch(GOOGLE_JWKS_URL);
+    if (!res.ok) return null;
+    const data = await res.json();
+    cachedJwks = {
+      keys: Array.isArray(data.keys) ? data.keys : [],
+      expiresAt: now + 60 * 60 * 1000
+    };
+  }
+  return cachedJwks.keys.find((k) => k.kid === kid) || null;
+}
+
+async function resolveUserRole(user, projectId) {
+  if (!user) return { isDeveloper: false, isAdmin: false, isStaff: false };
+
+  if (user.email === PRIMARY_DEV_EMAIL) {
+    return { isDeveloper: true, isAdmin: true, isStaff: true };
+  }
+  if (user.email === PRIMARY_ADMIN_EMAIL) {
+    return { isDeveloper: false, isAdmin: true, isStaff: true };
+  }
+
+  const encEmail = encodeURIComponent(user.email);
+  const [devDoc, admDoc, stfDoc] = await Promise.all([
+    fetchFirestoreDoc(`dev_accounts/${encEmail}`, user.token, projectId),
+    fetchFirestoreDoc(`admin_accounts/${encEmail}`, user.token, projectId),
+    fetchFirestoreDoc(`staff_accounts/${encEmail}`, user.token, projectId)
+  ]);
+
+  const isDeveloper = Boolean(devDoc && devDoc.active === true);
+  const isAdmin = isDeveloper || Boolean(admDoc && admDoc.active === true);
+  const isStaff = isAdmin || Boolean(stfDoc && stfDoc.active === true);
+  return { isDeveloper, isAdmin, isStaff };
+}
+
+async function fetchFirestoreDoc(docPath, idToken, projectId) {
+  const endpoint = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents/${docPath}`;
+  const headers = {};
+  if (idToken) headers.Authorization = `Bearer ${idToken}`;
+
+  const res = await fetch(endpoint, { headers }).catch(() => null);
+  if (!res || !res.ok) return null;
+
+  const json = await res.json().catch(() => null);
+  if (!json || !json.fields) return null;
+  return parseFirestoreFields(json.fields);
+}
+
+function parseFirestoreFields(fields) {
+  const out = {};
+  for (const [k, v] of Object.entries(fields || {})) {
+    out[k] = parseFirestoreValue(v);
+  }
+  return out;
+}
+
+function parseFirestoreValue(v) {
+  if (!v || typeof v !== "object") return null;
+  if ("stringValue" in v) return v.stringValue;
+  if ("booleanValue" in v) return Boolean(v.booleanValue);
+  if ("integerValue" in v) return Number(v.integerValue);
+  if ("doubleValue" in v) return Number(v.doubleValue);
+  if ("timestampValue" in v) return v.timestampValue;
+  if ("nullValue" in v) return null;
+  if ("mapValue" in v) return parseFirestoreFields(v.mapValue.fields || {});
+  if ("arrayValue" in v) return (v.arrayValue.values || []).map(parseFirestoreValue);
+  return null;
+}
+
+function safeDecodePath(str) {
+  try {
+    return decodeURIComponent(String(str || ""));
+  } catch (_) {
+    return String(str || "");
+  }
+}
+
+function decodeBase64UrlToBytes(str) {
+  const base64 = str.replace(/-/g, "+").replace(/_/g, "/");
+  const pad = base64.length % 4 === 0 ? "" : "=".repeat(4 - (base64.length % 4));
+  const binary = atob(base64 + pad);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+function decodeBase64UrlToString(str) {
+  return new TextDecoder().decode(decodeBase64UrlToBytes(str));
+}
+
+function sanitizeFileName(name) {
+  const clean = String(name)
+    .replace(/[^\w.\-\u0600-\u06FF]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  return clean.slice(0, 90) || "file.bin";
+}
+
+function sanitizeSegment(seg) {
+  return String(seg || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 48);
+}
+
+function guessContentType(name) {
+  const low = String(name || "").toLowerCase();
+  if (low.endsWith(".pdf")) return "application/pdf";
+  if (low.endsWith(".epub")) return "application/epub+zip";
+  if (low.endsWith(".txt")) return "text/plain; charset=utf-8";
+  if (low.endsWith(".png")) return "image/png";
+  if (low.endsWith(".webp")) return "image/webp";
+  if (low.endsWith(".jpg") || low.endsWith(".jpeg")) return "image/jpeg";
+  if (low.endsWith(".svg")) return "image/svg+xml";
+  if (low.endsWith(".apk")) return "application/vnd.android.package-archive";
+  return "application/octet-stream";
+}
