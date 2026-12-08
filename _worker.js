@@ -1,7 +1,8 @@
 /**
  * ============================================================================
- * Safaqat Bridge v3.0 — الجسر السحابي الموحّد لدار صفقات كتابية ومنصة «ص»
+ * Safaqat Bridge v3.1 — الجسر السحابي الموحّد لدار صفقات كتابية ومنصة «ص»
  * Cloudflare Workers + R2 Storage + Firebase Auth RS256 + Podcast Gateway
+ * دعم شامل لمسارات الصور العامة القديمة والجديدة + حماية كاملة لمجلد الكتب
  * ============================================================================
  */
 
@@ -11,17 +12,19 @@ const PRIMARY_ADMIN_EMAIL = "safaqatkitabiya@gmail.com";
 const GOOGLE_JWKS_URL =
   "https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com";
 
-const ALLOWED_PUBLIC_FOLDERS = new Set([
-  "public/covers",
-  "public/avatars",
-  "public/accessories",
-  "public/bundles",
-  "public/events",
-  "public/brand",
-  "public/apk",
-  "public/receipts",
-  "public/misc"
-]);
+const PUBLIC_SUBFOLDERS = [
+  "covers",
+  "avatars",
+  "accessories",
+  "bundles",
+  "events",
+  "brand",
+  "apk",
+  "receipts",
+  "misc"
+];
+
+const ALLOWED_PUBLIC_FOLDERS = new Set(PUBLIC_SUBFOLDERS.map((f) => `public/${f}`));
 
 // مجلدات يُسمح للمستخدمين المسجّلين (قرّاء ومؤلفين) برفع الصور إليها
 const USER_UPLOAD_FOLDERS = new Set(["public/receipts", "public/avatars"]);
@@ -66,7 +69,7 @@ export default {
           {
             ok: true,
             service: "safaqat-bridge",
-            version: "3.0",
+            version: "3.1",
             r2Connected,
             bucketBound: Boolean(bucket),
             bucketConnected: connected,
@@ -81,22 +84,28 @@ export default {
       }
 
       /* =====================================================================
-       * 2. خدمة الملفات العامة مباشرة من خزنة R2 (مجلد public/ فقط)
+       * 2. خدمة الملفات العامة مباشرة من خزنة R2
+       *    يدعم جميع الصيغ: /public/* و /file/public/* و /file?key=... و /covers/* إلخ
+       *    (ملفات مجلد books/ محجوبة هنا بالكامل ولا تُخدم إلا عبر /read)
        * =================================================================== */
-      if (
-        (request.method === "GET" || request.method === "HEAD") &&
-        (pathname.startsWith("/public/") || pathname.startsWith("/file/public/"))
-      ) {
-        if (!bucket) return jsonResponse({ ok: false, message: "خزنة R2 غير مربوطة." }, 500, corsHeaders);
+      if (request.method === "GET" || request.method === "HEAD") {
+        const publicCandidates = resolvePublicCandidateKeys(pathname, url.searchParams);
+        if (publicCandidates.length > 0) {
+          if (!bucket) return jsonResponse({ ok: false, message: "خزنة R2 غير مربوطة." }, 500, corsHeaders);
 
-        const rawKey = pathname.startsWith("/file/") ? pathname.slice(6) : pathname.slice(1);
-        const key = safeDecodePath(rawKey).replace(/^\/+/, "");
+          for (const candidateKey of publicCandidates) {
+            if (!candidateKey || candidateKey.includes("..") || isProtectedBookKey(candidateKey)) {
+              continue;
+            }
+            const res = await serveR2Object(bucket, candidateKey, request, corsHeaders, {
+              isPublic: true,
+              returnNullIfMissing: true
+            });
+            if (res) return res;
+          }
 
-        if (!key.startsWith("public/") || key.includes("..")) {
-          return jsonResponse({ ok: false, message: "مسار غير مصرح به." }, 403, corsHeaders);
+          return jsonResponse({ ok: false, message: "الملف غير موجود." }, 404, corsHeaders);
         }
-
-        return await serveR2Object(bucket, key, request, corsHeaders, { isPublic: true });
       }
 
       /* =====================================================================
@@ -321,7 +330,6 @@ export default {
 
         let bookDoc = null;
         if (bookId) {
-          // قراءة مستند الكتاب (نحاول بتوكن المستخدم أولاً ثم بدون توكن لأن الكتالوج متاح للقراءة)
           bookDoc =
             (await fetchFirestoreDoc(`books/${encodeURIComponent(bookId)}`, user?.token, projectId)) ||
             (user?.token
@@ -337,15 +345,10 @@ export default {
           }
         }
 
-        // استخراج أحدث مفتاح فعلي للملف من Firestore أولاً منعاً لمشاكل الكاش القديم
         const docKey = extractKeyFromBookDoc(bookDoc);
         const targetKey = (docKey || queryKey).replace(/^\/+/, "");
 
-        if (
-          !targetKey ||
-          targetKey.includes("..") ||
-          (!targetKey.startsWith("books/") && !targetKey.startsWith("protected/books/"))
-        ) {
+        if (!targetKey || targetKey.includes("..") || !isProtectedBookKey(targetKey)) {
           return jsonResponse(
             {
               ok: false,
@@ -421,7 +424,7 @@ export default {
             method: "GET",
             redirect: "follow",
             headers: {
-              "User-Agent": "SafaqatPodcastClient/3.0 (+https://safaqatkitabiya.com)",
+              "User-Agent": "SafaqatPodcastClient/3.1 (+https://safaqatkitabiya.com)",
               Accept: "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.5"
             },
             signal: controller.signal
@@ -468,7 +471,7 @@ export default {
 
         const upstream = await fetch(appleUrl.toString(), {
           headers: {
-            "User-Agent": "SafaqatPodcastClient/3.0",
+            "User-Agent": "SafaqatPodcastClient/3.1",
             Accept: "application/json"
           }
         });
@@ -499,8 +502,63 @@ export default {
 };
 
 /* ============================================================================
- * الدوال المساعدة: حاوية R2، البث الجزئي الدقيق، الفحص التشفيري، وFirestore
+ * الدوال المساعدة: مطابقة مسارات الصور العامة، حاوية R2، البث الجزئي، وFirebase
  * ========================================================================== */
+
+function isProtectedBookKey(key) {
+  const clean = String(key || "").replace(/^\/+/, "");
+  return clean.startsWith("books/") || clean.startsWith("protected/books/");
+}
+
+function resolvePublicCandidateKeys(pathname, searchParams) {
+  const candidates = [];
+  const pushUnique = (k) => {
+    const clean = safeDecodePath(k).replace(/^\/+/, "").trim();
+    if (clean && !clean.includes("..") && !isProtectedBookKey(clean) && !candidates.includes(clean)) {
+      candidates.push(clean);
+    }
+  };
+
+  // 1) /public/... أو /file/public/...
+  if (pathname.startsWith("/public/")) {
+    const k = safeDecodePath(pathname.slice(1)).replace(/^\/+/, "");
+    pushUnique(k);
+    pushUnique(k.replace(/^public\//, ""));
+    return candidates;
+  }
+
+  if (pathname.startsWith("/file/public/")) {
+    const k = safeDecodePath(pathname.slice(6)).replace(/^\/+/, "");
+    pushUnique(k);
+    pushUnique(k.replace(/^public\//, ""));
+    return candidates;
+  }
+
+  // 2) /file?key=public/... أو /public?key=...
+  if ((pathname === "/file" || pathname === "/public") && searchParams.get("key")) {
+    const rawKey = safeDecodePath(searchParams.get("key")).replace(/^\/+/, "");
+    if (!isProtectedBookKey(rawKey)) {
+      if (rawKey.startsWith("public/")) {
+        pushUnique(rawKey);
+        pushUnique(rawKey.replace(/^public\//, ""));
+      } else if (PUBLIC_SUBFOLDERS.some((sf) => rawKey.startsWith(`${sf}/`))) {
+        pushUnique(`public/${rawKey}`);
+        pushUnique(rawKey);
+      }
+    }
+    return candidates;
+  }
+
+  // 3) مسارات مباشرة مثل /covers/... أو /avatars/... أو /brand/...
+  const stripped = safeDecodePath(pathname.slice(1)).replace(/^\/+/, "");
+  if (PUBLIC_SUBFOLDERS.some((sf) => stripped.startsWith(`${sf}/`))) {
+    pushUnique(`public/${stripped}`);
+    pushUnique(stripped);
+    return candidates;
+  }
+
+  return candidates;
+}
 
 function resolveR2Bucket(env) {
   const known =
@@ -544,15 +602,15 @@ function extractKeyFromBookDoc(bookDoc) {
     const val = String(raw || "").trim();
     if (!val) continue;
     const clean = safeDecodePath(val).replace(/^\/+/, "");
-    if (clean.startsWith("books/") || clean.startsWith("protected/books/")) return clean;
+    if (isProtectedBookKey(clean)) return clean;
 
     if (/^https?:\/\//i.test(val)) {
       try {
         const parsed = new URL(val);
         const qKey = safeDecodePath(parsed.searchParams.get("key") || "").replace(/^\/+/, "");
-        if (qKey.startsWith("books/") || qKey.startsWith("protected/books/")) return qKey;
+        if (isProtectedBookKey(qKey)) return qKey;
         const p = safeDecodePath(parsed.pathname).replace(/^\/+/, "");
-        if (p.startsWith("books/") || p.startsWith("protected/books/")) return p;
+        if (isProtectedBookKey(p)) return p;
       } catch (_) {}
     }
   }
@@ -590,7 +648,7 @@ async function computeBucketStats(bucket) {
       totalBytes += sz;
 
       let cat = "other";
-      if (obj.key.startsWith("books/") || obj.key.startsWith("protected/books/")) cat = "books";
+      if (isProtectedBookKey(obj.key)) cat = "books";
       else if (obj.key.startsWith("public/covers/")) cat = "covers";
       else if (obj.key.startsWith("public/avatars/")) cat = "avatars";
       else if (obj.key.startsWith("public/brand/")) cat = "brand";
@@ -608,14 +666,20 @@ async function computeBucketStats(bucket) {
   return { totalFiles, totalBytes, breakdown };
 }
 
-async function serveR2Object(bucket, key, request, corsHeaders, { isPublic = true, extraHeaders = {} } = {}) {
+async function serveR2Object(
+  bucket,
+  key,
+  request,
+  corsHeaders,
+  { isPublic = true, extraHeaders = {}, returnNullIfMissing = false } = {}
+) {
   const isHead = request.method === "HEAD";
   const rangeHeader = request.headers.get("Range");
 
-  // معالجة طلبات HEAD بسرعة دون سحب جسم الملف
   if (isHead) {
     const headObj = await bucket.head(key);
     if (!headObj) {
+      if (returnNullIfMissing) return null;
       return jsonResponse({ ok: false, code: "FILE_NOT_FOUND", message: "الملف غير موجود في الخزنة." }, 404, corsHeaders);
     }
     const headers = buildFileHeaders(headObj, key, corsHeaders, { isPublic, extraHeaders });
@@ -637,6 +701,7 @@ async function serveR2Object(bucket, key, request, corsHeaders, { isPublic = tru
 
   const object = parsedRange ? await bucket.get(key, { range: parsedRange }) : await bucket.get(key);
   if (!object) {
+    if (returnNullIfMissing) return null;
     return jsonResponse(
       {
         ok: false,
