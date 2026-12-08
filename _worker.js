@@ -1,8 +1,8 @@
 /**
  * ============================================================================
- * Safaqat Bridge v3.1 — الجسر السحابي الموحّد لدار صفقات كتابية ومنصة «ص»
+ * Safaqat Bridge v3.2 — الجسر السحابي الموحّد لدار صفقات كتابية ومنصة «ص»
  * Cloudflare Workers + R2 Storage + Firebase Auth RS256 + Podcast Gateway
- * دعم شامل لمسارات الصور العامة القديمة والجديدة + حماية كاملة لمجلد الكتب
+ * مسار بث وتحميل صوتي فائق السرعة (/podcast/audio) بدعم Range وCORS وتتبع التحويلات
  * ============================================================================
  */
 
@@ -69,12 +69,13 @@ export default {
           {
             ok: true,
             service: "safaqat-bridge",
-            version: "3.1",
+            version: "3.2",
             r2Connected,
             bucketBound: Boolean(bucket),
             bucketConnected: connected,
             readerGateway: true,
             podcastProxy: true,
+            podcastAudioProxy: true,
             saadCompatible: true,
             timestamp: new Date().toISOString()
           },
@@ -409,7 +410,7 @@ export default {
       }
 
       /* =====================================================================
-       * 8. بوابة البودكاست الموثوقة (جلب خلاصات RSS وبحث Apple Podcasts بلا CORS)
+       * 8. بوابة البودكاست الموثوقة (RSS + Apple Podcasts + ممرّ الصوت السريع)
        * =================================================================== */
       if (pathname === "/podcast/rss" && request.method === "GET") {
         const feedUrlRaw = (url.searchParams.get("url") || "").trim();
@@ -418,13 +419,13 @@ export default {
         }
 
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 12000);
+        const timer = setTimeout(() => controller.abort(), 14000);
         try {
           const upstream = await fetch(feedUrlRaw, {
             method: "GET",
             redirect: "follow",
             headers: {
-              "User-Agent": "SafaqatPodcastClient/3.1 (+https://safaqatkitabiya.com)",
+              "User-Agent": "SafaqatPodcastClient/3.2 (+https://safaqatkitabiya.com)",
               Accept: "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.5"
             },
             signal: controller.signal
@@ -449,7 +450,7 @@ export default {
             headers: {
               ...corsHeaders,
               "Content-Type": "application/xml; charset=utf-8",
-              "Cache-Control": "public, max-age=900"
+              "Cache-Control": "public, max-age=600"
             }
           });
         } catch (_) {
@@ -471,7 +472,7 @@ export default {
 
         const upstream = await fetch(appleUrl.toString(), {
           headers: {
-            "User-Agent": "SafaqatPodcastClient/3.1",
+            "User-Agent": "SafaqatPodcastClient/3.2",
             Accept: "application/json"
           }
         });
@@ -485,6 +486,88 @@ export default {
             "Cache-Control": "public, max-age=600"
           }
         });
+      }
+
+      /* =====================================================================
+       * 9. الممرّ الصوتي السريع للبودكاست (GET / HEAD /podcast/audio?url=...)
+       *    يتتبع التحويلات على حافة Cloudflare، يمرّر Range بدقة، ويمنح CORS كاملاً
+       *    لتفعيل تحسين الصوت وقص الصمت والتحميل المجزّأ («الطبلية والكراتين») فوراً
+       * =================================================================== */
+      if (pathname === "/podcast/audio" && (request.method === "GET" || request.method === "HEAD")) {
+        const audioUrlRaw = (url.searchParams.get("url") || "").trim();
+        if (!isSafeExternalFeedUrl(audioUrlRaw)) {
+          return jsonResponse({ ok: false, message: "رابط الملف الصوتي غير صالح." }, 400, corsHeaders);
+        }
+
+        const upstreamHeaders = new Headers({
+          "User-Agent":
+            "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) SafaqatPodcast/3.2 Safari/537.36",
+          Accept: "audio/*, application/octet-stream;q=0.9, */*;q=0.5"
+        });
+
+        const rangeHeader = request.headers.get("Range");
+        if (rangeHeader) {
+          upstreamHeaders.set("Range", rangeHeader);
+        }
+        const ifRange = request.headers.get("If-Range");
+        if (ifRange) {
+          upstreamHeaders.set("If-Range", ifRange);
+        }
+
+        const controller = new AbortController();
+        const timeoutMs = request.method === "HEAD" ? 12000 : 25000;
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+        try {
+          const upstream = await fetch(audioUrlRaw, {
+            method: request.method,
+            headers: upstreamHeaders,
+            redirect: "follow",
+            signal: controller.signal
+          });
+          clearTimeout(timer);
+
+          if (!upstream.ok && upstream.status !== 206 && upstream.status !== 416) {
+            return jsonResponse(
+              { ok: false, message: `تعذر الوصول للملف الصوتي (${upstream.status}).` },
+              upstream.status >= 400 && upstream.status < 500 ? upstream.status : 502,
+              corsHeaders
+            );
+          }
+
+          const outHeaders = new Headers(corsHeaders);
+          const ct = upstream.headers.get("Content-Type") || guessAudioContentType(upstream.url || audioUrlRaw);
+          outHeaders.set("Content-Type", ct);
+
+          const cl = upstream.headers.get("Content-Length");
+          if (cl) outHeaders.set("Content-Length", cl);
+
+          const cr = upstream.headers.get("Content-Range");
+          if (cr) outHeaders.set("Content-Range", cr);
+
+          const ar = upstream.headers.get("Accept-Ranges");
+          outHeaders.set("Accept-Ranges", ar || "bytes");
+
+          const etag = upstream.headers.get("ETag");
+          if (etag) outHeaders.set("ETag", etag);
+
+          const lm = upstream.headers.get("Last-Modified");
+          if (lm) outHeaders.set("Last-Modified", lm);
+
+          if (upstream.url) {
+            outHeaders.set("X-Final-Audio-Url", upstream.url);
+          }
+
+          outHeaders.set("Cache-Control", "public, max-age=3600");
+
+          return new Response(request.method === "HEAD" ? null : upstream.body, {
+            status: upstream.status,
+            headers: outHeaders
+          });
+        } catch (_) {
+          clearTimeout(timer);
+          return jsonResponse({ ok: false, message: "انتهت مهلة الاتصال بخادم البودكاست." }, 504, corsHeaders);
+        }
       }
 
       return jsonResponse({ ok: false, message: "المسار غير موجود." }, 404, corsHeaders);
@@ -519,7 +602,6 @@ function resolvePublicCandidateKeys(pathname, searchParams) {
     }
   };
 
-  // 1) /public/... أو /file/public/...
   if (pathname.startsWith("/public/")) {
     const k = safeDecodePath(pathname.slice(1)).replace(/^\/+/, "");
     pushUnique(k);
@@ -534,7 +616,6 @@ function resolvePublicCandidateKeys(pathname, searchParams) {
     return candidates;
   }
 
-  // 2) /file?key=public/... أو /public?key=...
   if ((pathname === "/file" || pathname === "/public") && searchParams.get("key")) {
     const rawKey = safeDecodePath(searchParams.get("key")).replace(/^\/+/, "");
     if (!isProtectedBookKey(rawKey)) {
@@ -549,7 +630,6 @@ function resolvePublicCandidateKeys(pathname, searchParams) {
     return candidates;
   }
 
-  // 3) مسارات مباشرة مثل /covers/... أو /avatars/... أو /brand/...
   const stripped = safeDecodePath(pathname.slice(1)).replace(/^\/+/, "");
   if (PUBLIC_SUBFOLDERS.some((sf) => stripped.startsWith(`${sf}/`))) {
     pushUnique(`public/${stripped}`);
@@ -761,9 +841,9 @@ function buildCorsHeaders(request) {
   return {
     "Access-Control-Allow-Origin": origin || "*",
     "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS, HEAD",
-    "Access-Control-Allow-Headers": "Authorization, Content-Type, Range, X-Requested-With, Cache-Control",
+    "Access-Control-Allow-Headers": "Authorization, Content-Type, Range, If-Range, X-Requested-With, Cache-Control",
     "Access-Control-Expose-Headers":
-      "Content-Length, Content-Range, Accept-Ranges, Content-Type, ETag, X-Access-Mode, X-Preview-Percent, X-Book-Key",
+      "Content-Length, Content-Range, Accept-Ranges, Content-Type, ETag, Last-Modified, X-Access-Mode, X-Preview-Percent, X-Book-Key, X-Final-Audio-Url",
     Vary: "Origin"
   };
 }
@@ -967,6 +1047,17 @@ function sanitizeFileName(name) {
 
 function sanitizeSegment(seg) {
   return String(seg || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 48);
+}
+
+function guessAudioContentType(urlOrName) {
+  const low = String(urlOrName || "").toLowerCase().split("?")[0];
+  if (low.endsWith(".m4a") || low.endsWith(".mp4")) return "audio/mp4";
+  if (low.endsWith(".ogg") || low.endsWith(".oga")) return "audio/ogg";
+  if (low.endsWith(".opus")) return "audio/opus";
+  if (low.endsWith(".aac")) return "audio/aac";
+  if (low.endsWith(".wav")) return "audio/wav";
+  if (low.endsWith(".webm")) return "audio/webm";
+  return "audio/mpeg";
 }
 
 function guessContentType(name) {
