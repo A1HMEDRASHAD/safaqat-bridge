@@ -172,7 +172,7 @@ export default {
             "Set-Cookie": "safaqat_session=; Domain=.safaqatkitabiya.com; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0" });
         }
         const sessionUser = await requireFirebaseUser(request, projectId);
-        if (!sessionUser) return jsonResponse({ ok: false }, 401, corsHeaders);
+        if (!sessionUser) return jsonResponse({ ok: false, reason: "firebase_token_invalid_or_unverified" }, 401, corsHeaders);
         const body = await request.json().catch(() => ({}));
         const profile = await fetchFirestoreDoc(`users/${encodeURIComponent(sessionUser.uid)}`, sessionUser.token, projectId).catch(() => null);
         const ap = (profile && profile.assistantPrefs) || {};
@@ -182,10 +182,15 @@ export default {
           ? body.persona : (ap.persona === "rawi" ? "rawi" : "mai");
         const personaUpdatedAt = Math.max(apAt, bodyAt);
         const sid = cm && !cm[1].includes(".") ? cm[1] : crypto.randomUUID().replace(/-/g, "");
+        /* الاشتراك: Firestore مرة واحدة ثم كاش R2، فلا يختفي التاج عند انتهاء الحصة */
+        let subscription = await fetchFirestoreDoc(`subscriptions/${encodeURIComponent(sessionUser.email)}`, sessionUser.token, projectId).catch(() => null);
+        const subKey = `private/subscriptions/${sessionUser.uid}.json`;
+        if (subscription && bucket) await bucket.put(subKey, JSON.stringify(subscription), { httpMetadata: { contentType: "application/json" } }).catch(() => {});
+        if (!subscription && bucket) { const o = await bucket.get(subKey).catch(() => null); subscription = o ? await o.json().catch(() => null) : null; }
         const rec = { uid: sessionUser.uid, email: sessionUser.email, name: sessionUser.name || "", photo: sessionUser.photo || "",
-          persona, personaUpdatedAt, visible: body.visible !== false && ap.visible !== false, exp: Date.now() + 30 * 24 * 3600 * 1000 };
+          persona, personaUpdatedAt, visible: body.visible !== false && ap.visible !== false, subscription: subscription || null, exp: Date.now() + 30 * 24 * 3600 * 1000 };
         if (bucket) await bucket.put(`private/sessions/${sid}.json`, JSON.stringify(rec), { httpMetadata: { contentType: "application/json" } });
-        return jsonResponse({ ok: true, assistant: { persona, visible: rec.visible } }, 200, { ...corsHeaders, "Cache-Control": "no-store",
+        return jsonResponse({ ok: true, assistant: { persona, visible: rec.visible }, subscription: rec.subscription }, 200, { ...corsHeaders, "Cache-Control": "no-store",
           "Set-Cookie": `safaqat_session=${bucket ? sid : sessionUser.token}; Domain=.safaqatkitabiya.com; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${30 * 24 * 3600}` });
       }
       if (pathname === "/session/me" && request.method === "GET") {
@@ -196,7 +201,7 @@ export default {
           const obj = await bucket.get(`private/sessions/${match[1]}.json`).catch(() => null);
           const rec = obj ? await obj.json().catch(() => null) : null;
           if (!rec || rec.exp < Date.now()) return jsonResponse({ ok: false, user: null }, 401, { ...corsHeaders, "Cache-Control": "no-store" });
-          return jsonResponse({ ok: true, user: { uid: rec.uid, email: rec.email, name: rec.name || "", photo: rec.photo || "" },
+          return jsonResponse({ ok: true, user: { uid: rec.uid, email: rec.email, name: rec.name || "", photo: rec.photo || "" }, subscription: rec.subscription || null,
             assistant: { persona: rec.persona === "rawi" ? "rawi" : "mai", personaUpdatedAt: Number(rec.personaUpdatedAt || 0), visible: rec.visible !== false } },
             200, { ...corsHeaders, "Cache-Control": "no-store" });
         }
