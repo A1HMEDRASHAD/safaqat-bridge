@@ -778,10 +778,27 @@ export default {
 
       // كتالوج خفيف كامل (بحث/فهرسة): حقول بيضاء فقط، بلا مفاتيح ملفات أو بريد مؤلفين
       if (pathname === "/catalog/books.json" && request.method === "GET") {
-        const [books, authors] = await Promise.all([
-          listFirestoreCollection("books", projectId, null),
-          listFirestoreCollection("authors", projectId, null).catch(() => [])
-        ]);
+        // Firestore REST العام يفشل متقطعاً (حصة/قواعد) فيرجع فارغاً؛
+        // نعيد المحاولة، ونخدم آخر كتالوج صالح من R2 الخاص بدل الفراغ أبداً.
+        let books = [], authors = [];
+        for (let attempt = 0; attempt < 3 && books.length === 0; attempt++) {
+          [books, authors] = await Promise.all([
+            listFirestoreCollection("books", projectId, null),
+            listFirestoreCollection("authors", projectId, null).catch(() => [])
+          ]);
+          if (books.length === 0 && attempt < 2) await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+        }
+        if (books.length === 0 && bucket) {
+          const cached = await bucket.get("private/catalog/books.json").catch(() => null);
+          if (cached) {
+            const body = await cached.text().catch(() => "");
+            if (body && body.includes('"count":') && !body.includes('"count":0')) {
+              return new Response(body, { status: 200, headers: { ...corsHeaders,
+                "Content-Type": "application/json; charset=utf-8",
+                "Cache-Control": "public, max-age=60, s-maxage=60", "X-Catalog-Stale": "1" } });
+            }
+          }
+        }
         // توثيق المؤلف فقط (بلا بريد): isVerified أو حساب مرتبط
         const authorMeta = new Map(authors.filter((a) => a.published !== false && a.hidden !== true).map((a) => [a.id, {
           name: String(a.name || ""),
@@ -818,11 +835,13 @@ export default {
             updatedAt: isoDate(b.updatedAt || b.createdAt)
             };
           });
-        return jsonResponse(
-          { ok: true, count: items.length, authorsCount: authorMeta.size, verifiedAuthorsCount: [...authorMeta.values()].filter((a) => a.verified).length, books: items },
-          200,
-          { ...corsHeaders, "Cache-Control": "public, max-age=900, s-maxage=900" }
-        );
+        const payload = { ok: true, count: items.length, authorsCount: authorMeta.size, verifiedAuthorsCount: [...authorMeta.values()].filter((a) => a.verified).length, books: items };
+        if (items.length > 0 && bucket) {
+          await bucket.put("private/catalog/books.json", JSON.stringify(payload),
+            { httpMetadata: { contentType: "application/json" } }).catch(() => {});
+        }
+        return jsonResponse(payload, 200,
+          { ...corsHeaders, "Cache-Control": items.length ? "public, max-age=900, s-maxage=900" : "no-store" });
       }
 
       // عبارات الكتّاب الموثقين فقط (منشورة من kontrol) للعبارات المتداولة
