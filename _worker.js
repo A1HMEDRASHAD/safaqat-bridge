@@ -802,13 +802,19 @@ export default {
             ? [configuredModel]
             : ["gemini-2.0-flash", "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-flash-latest"];
           let upstreamStatus = 0;
+          let lastModel = models[models.length - 1];
           for (const model of models) {
+            lastModel = model;
+            const generationConfig = { maxOutputTokens: 800 };
+            if (model.includes("2.5")) generationConfig.thinkingConfig = { thinkingBudget: 0 };
             const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
               method: "POST",
               headers: { "x-goog-api-key": apiKey, "Content-Type": "application/json" },
+              signal: AbortSignal.timeout(25000),
               body: JSON.stringify({
                 systemInstruction: { parts: [{ text: systemPrompt }] },
-                contents: [{ role: "user", parts: [{ text: message }] }]
+                contents: [{ role: "user", parts: [{ text: message }] }],
+                generationConfig
               })
             }).catch(() => null);
             if (!res) { upstreamStatus = 0; continue; }
@@ -820,11 +826,11 @@ export default {
               continue;
             }
             const upstreamMessage = String(data?.error?.message || "");
-            const modelOrQuotaError = res.status === 404 || res.status === 429
+            const modelOrQuotaError = res.status === 404 || res.status === 429 || res.status === 503 || res.status === 524
               || (res.status === 400 && /model|not found|not supported/i.test(upstreamMessage) && !/api key/i.test(upstreamMessage));
             if (!modelOrQuotaError) break;
           }
-          return jsonResponse({ ok: false, code: "AI_UPSTREAM", upstreamStatus }, 502, corsHeaders);
+          return jsonResponse({ ok: false, code: "AI_UPSTREAM", upstreamStatus, model: lastModel }, 502, corsHeaders);
         }
         const base = String(env.AI_BASE_URL || "https://api.openai.com/v1").replace(/\/+$/, "");
         const res = await fetch(base + "/chat/completions", {
