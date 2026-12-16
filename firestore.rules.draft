@@ -58,11 +58,18 @@ service cloud.firestore {
     match /settings/payments {
       allow read, write: if isDev() || isAdmin();
     }
+    // مناطق الشحن: نسخة مزامنة من R2 الجسر؛ لا قراءة عامة (العام عبر
+    // GET /shipping/config بالمفعّل المضبوط فقط)
+    match /settings/shipping {
+      allow read: if isDev() || isAdmin() || hasPerm('settings.shipping_view')
+        || hasPerm('settings.shipping');
+      allow write: if isDev() || isAdmin() || hasPerm('settings.shipping');
+    }
     match /settings/{doc} {
       allow read: if true && doc != 'notification_templates' && doc != 'notification_settings'
-        && doc != 'payments' && doc != 'features';
+        && doc != 'payments' && doc != 'features' && doc != 'shipping';
       allow write: if isAdmin() && doc != 'notification_templates' && doc != 'notification_settings'
-        && doc != 'payments' && doc != 'features';
+        && doc != 'payments' && doc != 'features' && doc != 'shipping';
     }
 
     // سجل إرسال التحديثات وتنبيهات الإدارة: إدارة فقط، لا حذف للموظفين

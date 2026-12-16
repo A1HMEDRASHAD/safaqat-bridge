@@ -1,6 +1,8 @@
 /**
  * ============================================================================
- * Safaqat Bridge v3.12 — الجسر السحابي الموحّد لدار صفقات كتابية ومنصة «ص»
+ * Safaqat Bridge v3.13 — الجسر السحابي الموحّد لدار صفقات كتابية ومنصة «ص»
+ * v3.13: مناطق شحن خادمية (مصر والعرب مزروعة غير مضبوطة) + تسعيرة
+ * وطلب/فاتورة/PayPal وخلاصات بشحن افتراضي مضبوط فقط.
  * v3.12: دمج حد أجهزة الاشتراك وبوابة القراءة المحصّنة (أصلها v3.8 المحلية)
  * فوق v3.11 دون فقد أي ميزة: سجل أجهزة ذرّي بمعاملة Firestore، والحد من
  * وثيقة الاشتراك ثم الباقة ثم إعداد الكنترول
@@ -160,13 +162,17 @@ export default {
           {
             ok: true,
             service: "safaqat-bridge",
-            version: "3.12",
+            version: "3.13",
             deviceLimitEnforced: true,
             // هل أسرار PayPal وسعر التحويل مهيأة في البيئة (بلا قيم)
             // هل سر حساب خدمة Firebase مهيأ (قيمة منطقية فقط، بلا أي سر).
             // لم يعد شرطاً لمفاتيح الميزات: مصدرها R2 الخاص بالجسر (أدناه)،
             // وحساب الخدمة إن وُجد يُزامن نسخة Firestore فقط.
             serviceAccountConfigured: Boolean(parseServiceAccount(env)),
+            serviceAccountSource: parseServiceAccount(env)?.source || null,
+            shippingZones: true,
+            shippingConfiguredZones: await readShippingDoc(env, projectId)
+              .then((d) => shippingSummary(d).enabled).catch(() => 0),
             // إشعارات FCM لتطبيق «صاد»: تهيئة فقط بلا أي قيمة سر
             fcmConfigured: fcmConfigured(env),
             appNotificationsConfigured: fcmConfigured(env),
@@ -854,6 +860,13 @@ export default {
         if (devicesRes) return devicesRes;
       }
 
+      /* مناطق الشحن: عامة (config/quote) وإدارة (admin/shipping*) */
+      if (pathname.startsWith("/shipping/") || pathname === "/admin/shipping" ||
+          pathname.startsWith("/admin/shipping/")) {
+        const shipRes = await handleShippingRoute(request, env, projectId, url, pathname, corsHeaders);
+        if (shipRes) return shipRes;
+      }
+
       /* =====================================================================
        * 7ب. فهرسة: sitemap ديناميكي + robots + كتالوج خفيف + تعاقدات منشورة
        *     الروابط تشير لنطاق المتجر الحقيقي؛ تفعيلها على نطاق المتجر نفسه
@@ -1117,18 +1130,20 @@ export default {
          YouTube Shopping يستخدم صيغة Google Merchant نفسها. */
       const feedMatch = /^\/feeds\/(google\.xml|meta\.csv|tiktok\.csv|youtube\.xml)$/.exec(pathname);
       if (feedMatch && (request.method === "GET" || request.method === "HEAD")) {
-        const [items, preview, currencyCfg] = await Promise.all([
+        const [items, preview, currencyCfg, shipDoc] = await Promise.all([
           loadFeedCatalog(env, projectId, storeOrigin),
           readPreviewSettings(env),
-          readCurrencyConfig(env, projectId)
+          readCurrencyConfig(env, projectId),
+          readShippingDoc(env, projectId).catch(() => null)
         ]);
+        const feedShipZone = shipDoc ? defaultFeedShippingZone(shipDoc) : null;
         for (const it of items) it.currency = currencyCfg.baseCurrency;
         const withFallback = items.map((it) => ({ ...it, image: it.image || preview.imageUrl || "" }));
         const kind = feedMatch[1];
         const isCsv = kind.endsWith(".csv");
         const body = kind === "google.xml" || kind === "youtube.xml"
-          ? buildMerchantXml(withFallback, storeOrigin, kind === "youtube.xml" ? "YouTube" : "Google Merchant")
-          : buildCatalogCsv(withFallback, kind === "tiktok.csv" ? "tiktok" : "meta");
+          ? buildMerchantXml(withFallback, storeOrigin, kind === "youtube.xml" ? "YouTube" : "Google Merchant", feedShipZone)
+          : buildCatalogCsv(withFallback, kind === "tiktok.csv" ? "tiktok" : "meta", feedShipZone);
         return new Response(request.method === "HEAD" ? null : body, {
           status: 200,
           headers: {
@@ -1365,7 +1380,9 @@ export default {
             headers: { ...corsHeaders, "Content-Type": "text/html; charset=utf-8", "X-Robots-Tag": "noindex" }
           });
         }
-        const html = buildSeoPage(kind, doc, id, storeOrigin, url.origin, preview, currencyCfg);
+        const shipDocSeo = await readShippingDoc(env, projectId).catch(() => null);
+        const html = buildSeoPage(kind, doc, id, storeOrigin, url.origin, preview, currencyCfg,
+          shipDocSeo ? defaultFeedShippingZone(shipDocSeo) : null);
         return new Response(request.method === "HEAD" ? null : html, {
           status: 200,
           headers: { ...corsHeaders, "Content-Type": "text/html; charset=utf-8", "Cache-Control": "public, max-age=3600, s-maxage=3600" }
@@ -1645,6 +1662,9 @@ export default {
             // رسم الشحن الثابت الحالي بعملة المتجر (معلومة سعر عامة للسلة)
             shipping: { flat: currencyCfg.shippingFlat, flatEgp: currencyCfg.shippingFlat,
               currency: currencyCfg.baseCurrency, configured: currencyCfg.shippingConfigured },
+            shippingZones: await readShippingDoc(env, projectId)
+              .then((d) => ({ requireZone: d.requireZone === true, ...shippingSummary(d) }))
+              .catch(() => null),
             // Client ID معرّف عام تحتاجه مكتبة PayPal في المتجر، وليس سراً؛
             // لا يُكشف إلا والمفتاح مفعّل والتهيئة كاملة
             paypalClientId: online && cfg.configured && cfg.saConfigured ? cfg.clientId : null
@@ -3108,6 +3128,8 @@ const PERMISSION_CATALOG = {
   "settings.branding": "هوية الموقع", "settings.labels": "تسميات", "settings.visibility": "إظهار الأقسام",
   "settings.currency": "إدارة عملة المتجر وأسعار التحويل",
   "settings.currency_apply": "تطبيق تحويل العملة جماعياً على الأسعار والتراجع",
+  "settings.shipping": "إدارة مناطق وأسعار الشحن",
+  "settings.shipping_view": "عرض مناطق وأسعار الشحن",
   "audit.view": "سجل التدقيق", "files.upload_public": "رفع ملفات عامة", "files.delete": "حذف ملفات",
   "storage.view": "استعراض الخزنة", "app.publish": "نشر التطبيق",
   "app.notify": "إرسال إشعارات تطبيق صاد (FCM)"
@@ -3234,7 +3256,9 @@ const FEATURE_CATALOG = {
   "store.section.podcast": { scope: "public", label: "البودكاست", def: true },
   "kontrol.accounting": { scope: "kontrol", label: "وحدة المحاسبة", def: false },
   "kontrol.inventory": { scope: "kontrol", label: "وحدة المخزون", def: false },
-  "kontrol.employees": { scope: "kontrol", label: "وحدة الموظفين", def: false }
+  "kontrol.employees": { scope: "kontrol", label: "وحدة الموظفين", def: false },
+  "store.shipping_zones": { scope: "public", label: "مناطق الشحن الخادمية", def: true },
+  "kontrol.shipping_zones": { scope: "kontrol", label: "إدارة مناطق الشحن", def: true }
 };
 
 let featureFlagsCache = { flags: null, expiresAt: 0 };
@@ -3880,23 +3904,30 @@ function docResourceName(projectId, path) {
 // Firebase: client_email/private_key/project_id) هو الأساس لإشعارات FCM،
 // والمتغيران المنفصلان القديمان بديل متوافق للكتابة المميزة. لا قيمة سر
 // تعود لأي واجهة أبداً؛ التهيئة تُعرض قيمة منطقية فقط.
+function validSaEmail(v) { return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(v || "")); }
+function validSaPrivateKey(v) {
+  const pem = String(v || "").trim().replace(/^"|"$/g, "").replace(/\\n/g, "\n");
+  if (!pem.includes("BEGIN PRIVATE KEY") || !pem.includes("END PRIVATE KEY")) return "";
+  const body = pem.replace(/-----[^-]+-----/g, "").replace(/\s+/g, "");
+  return /^[A-Za-z0-9+/=]+$/.test(body) && body.length > 500 ? pem : "";
+}
 function parseServiceAccount(env) {
   const rawJson = env?.FIREBASE_SERVICE_ACCOUNT_JSON;
   if (rawJson !== undefined && rawJson !== null && String(rawJson).trim() !== "") {
     try {
       const doc = typeof rawJson === "object" ? rawJson : JSON.parse(String(rawJson));
       const email = String(doc?.client_email || "").trim();
-      const privateKey = String(doc?.private_key || "").trim();
+      const privateKey = validSaPrivateKey(doc?.private_key || "");
       const projectId = String(doc?.project_id || "").trim();
-      if (!email || !privateKey) return null;
+      if (!validSaEmail(email) || !privateKey) return null;
       return { email, privateKey, projectId, source: "json" };
     } catch (_) {
       return null; // JSON فاسد = غير مهيأ، بلا تسريب ولا انهيار
     }
   }
   const email = String(env?.FIREBASE_SA_CLIENT_EMAIL || "").trim();
-  const privateKey = String(env?.FIREBASE_SA_PRIVATE_KEY || "").trim();
-  if (!email || !privateKey) return null;
+  const privateKey = validSaPrivateKey(env?.FIREBASE_SA_PRIVATE_KEY || "");
+  if (!validSaEmail(email) || !privateKey) return null;
   return { email, privateKey, projectId: "", source: "split" };
 }
 
@@ -3930,8 +3961,11 @@ async function getServiceAccountToken(env, scope = "https://www.googleapis.com/a
       "pkcs8", der, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["sign"]
     );
     const now = Math.floor(Date.now() / 1000);
-    const enc = (obj) =>
-      btoa(JSON.stringify(obj)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    const enc = (obj) => {
+      const bytes = new TextEncoder().encode(JSON.stringify(obj));
+      let bin = ""; for (let i = 0; i < bytes.length; i += 8192) bin += String.fromCharCode(...bytes.subarray(i, i + 8192));
+      return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    };
     const unsigned = `${enc({ alg: "RS256", typ: "JWT" })}.${enc({
       iss: sa.email, sub: sa.email,
       aud: "https://oauth2.googleapis.com/token",
@@ -3939,8 +3973,9 @@ async function getServiceAccountToken(env, scope = "https://www.googleapis.com/a
       iat: now, exp: now + 3600
     })}`;
     const sig = await crypto.subtle.sign("RSASSA-PKCS1-v1_5", key, new TextEncoder().encode(unsigned));
-    const sigB64 = btoa(String.fromCharCode(...new Uint8Array(sig)))
-      .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    const sigBytes = new Uint8Array(sig); let sigBin = "";
+    for (let i = 0; i < sigBytes.length; i += 8192) sigBin += String.fromCharCode(...sigBytes.subarray(i, i + 8192));
+    const sigB64 = btoa(sigBin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
     const res = await fetch("https://oauth2.googleapis.com/token", {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
@@ -4435,6 +4470,7 @@ async function loadPublicCatalog(env, projectId, storeOrigin) {
         publishYear: Number(b.publishYear || b.year || 0) || 0,
         rating: Number(b.rating || 0) || 0,
         paperPrice: Number(b.paperPrice || 0), oldPaperPrice: Number(b.oldPaperPrice || 0),
+        weightKg: catalogWeightKg(b),
         // null = مخزون غير مسجل (لا يُدّعى نفاد)؛ صفر صريح = نافد
         paperStock: b.paperStock === undefined || b.paperStock === null ? null : Number(b.paperStock),
         cover: safeHttpUrl(b.coverUrl || b.cover || b.imageUrl || b.image || ""),
@@ -4526,8 +4562,9 @@ async function loadFeedCatalog(env, projectId, storeOrigin) {
   const cat = await loadPublicCatalog(env, projectId, storeOrigin);
   // خلاصات منتجات للبيع: كتاب بلا سعر ورقي (مجاني/ebook_only) لا يدخل بسعر 0.00
   // in_stock مضلّلاً لمنصات التسوق؛ يبقى في المتجر والكتالوج كالمعتاد.
+  // المخزون كما هو: صفر صريح = out_of_stock (كان يُفرض 1 فيُدّعى توفر كاذب)
   return cat.items.filter((b) => Number(b.paperPrice || 0) > 0).map((b) => feedItemFromBook(
-    { ...b, coverUrl: b.cover, authorName: b.authorName, branchName: b.branch, paperStock: 1 },
+    { ...b, coverUrl: b.cover, authorName: b.authorName, branchName: b.branch },
     storeOrigin, b.authorName
   ));
 }
@@ -4556,14 +4593,15 @@ function feedItemFromBook(b, storeOrigin, authorNameFallback = "") {
     brand: "دار صفقات كتابية",
     author,
     productType: [category, branch].filter(Boolean).join(" > ") || "كتب",
-    isbn: isbn.length === 10 || isbn.length === 13 ? isbn : ""
+    isbn: isbn.length === 10 || isbn.length === 13 ? isbn : "",
+    weightKg: catalogWeightKg(b)
   };
 }
 
 function feedPrice(n, currency = "EGP") { return `${(Number(n) || 0).toFixed(2)} ${currencyCodeClean(currency) || "EGP"}`; }
 
 // Google Merchant / YouTube Shopping: RSS 2.0 بمساحة أسماء g:
-function buildMerchantXml(items, storeOrigin, channelLabel = "Google Merchant") {
+function buildMerchantXml(items, storeOrigin, channelLabel = "Google Merchant", shipZone = null) {
   const rows = items.filter((it) => Number(it.price || 0) > 0).map((it) => [
     "  <item>",
     `    <g:id>${escapeXml(it.id)}</g:id>`,
@@ -4578,6 +4616,18 @@ function buildMerchantXml(items, storeOrigin, channelLabel = "Google Merchant") 
     `    <g:brand>${escapeXml(it.brand)}</g:brand>`,
     `    <g:product_type>${escapeXml(it.productType)}</g:product_type>`,
     it.isbn ? `    <g:gtin>${escapeXml(it.isbn)}</g:gtin>` : "    <g:identifier_exists>no</g:identifier_exists>",
+    it.weightKg ? `    <g:shipping_weight>${Number(it.weightKg).toFixed(3)} kg</g:shipping_weight>` : "",
+    // شحن الخلاصة فقط إن ضُبطت منطقة افتراضية صراحة؛ بلا اختلاق سعر
+    shipZone ? ["    <g:shipping>",
+      `      <g:country>${escapeXml(shipZone.country)}</g:country>`,
+      shipZone.region ? `      <g:region>${escapeXml(shipZone.region)}</g:region>` : "",
+      `      <g:service>${escapeXml(shipZone.name)}</g:service>`,
+      `      <g:price>${feedPrice(shipZone.price, it.currency)}</g:price>`,
+      shipZone.etaDaysMin !== null && shipZone.etaDaysMin !== undefined
+        ? `      <g:min_transit_time>${Math.trunc(shipZone.etaDaysMin)}</g:min_transit_time>` : "",
+      shipZone.etaDaysMax !== null && shipZone.etaDaysMax !== undefined
+        ? `      <g:max_transit_time>${Math.trunc(shipZone.etaDaysMax)}</g:max_transit_time>` : "",
+      "    </g:shipping>"].filter(Boolean).join("\n") : "",
     "    <g:adult>no</g:adult>",
     "  </item>"
   ].filter(Boolean).join("\n")).join("\n");
@@ -4593,14 +4643,18 @@ function csvCell(v) {
 }
 
 // Meta Commerce / TikTok Shop: CSV (BOM لقراءة العربية في Excel)
-function buildCatalogCsv(items, platform = "meta") {
+function buildCatalogCsv(items, platform = "meta", shipZone = null) {
   const idCol = platform === "tiktok" ? "sku_id" : "id";
-  const header = [idCol, "title", "description", "availability", "condition", "price", "sale_price", "link", "image_link", "brand", "product_type"];
+  const withShip = platform === "meta" && Boolean(shipZone);
+  const header = [idCol, "title", "description", "availability", "condition", "price", "sale_price", "link", "image_link", "brand", "product_type",
+    ...(withShip ? ["shipping"] : [])];
   const lines = items.filter((it) => Number(it.price || 0) > 0).map((it) => [
     it.id, it.title, it.description,
     it.availability === "in_stock" ? "in stock" : "out of stock",
     "new", feedPrice(it.oldPrice || it.price, it.currency), it.oldPrice ? feedPrice(it.price, it.currency) : "",
-    it.link, it.image, it.brand, it.productType
+    it.link, it.image, it.brand, it.productType,
+    // صيغة Meta: country:region:service:price — فقط لمنطقة افتراضية مضبوطة
+    ...(withShip ? [`${shipZone.country}:${shipZone.region || ""}:${shipZone.name}:${feedPrice(shipZone.price, it.currency)}`] : [])
   ].map(csvCell).join(","));
   return "\uFEFF" + [header.join(","), ...lines].join("\r\n") + "\r\n";
 }
@@ -4671,7 +4725,7 @@ ${jsonLd ? `<script type="application/ld+json">${JSON.stringify(jsonLd).replace(
 </head><body>${body}</body></html>`;
 }
 
-function buildSeoPage(kind, doc, id, storeOrigin, bridgeOrigin, preview = null, currencyCfg = null) {
+function buildSeoPage(kind, doc, id, storeOrigin, bridgeOrigin, preview = null, currencyCfg = null, shipZone = null) {
   const baseCurrency = currencyCfg?.baseCurrency || "EGP";
   const baseSymbol = currencyCfg?.baseSymbol || STORE_CURRENCIES[baseCurrency]?.symbol || baseCurrency;
   const previewImage = safeHttpUrl(preview?.imageUrl || "");
@@ -4693,7 +4747,16 @@ function buildSeoPage(kind, doc, id, storeOrigin, bridgeOrigin, preview = null, 
       publisher: { "@type": "Organization", name: "دار صفقات كتابية للنشر والتوزيع" },
       image: image || undefined, url: canonical, inLanguage: "ar",
       offers: price > 0 ? {
-        "@type": "Offer", price, priceCurrency: baseCurrency, url: canonical, availability
+        "@type": "Offer", price, priceCurrency: baseCurrency, url: canonical, availability,
+        ...(shipZone ? { shippingDetails: {
+          "@type": "OfferShippingDetails",
+          shippingRate: { "@type": "MonetaryAmount", value: money(shipZone.price || 0), currency: baseCurrency },
+          shippingDestination: { "@type": "DefinedRegion", addressCountry: shipZone.country },
+          ...(shipZone.etaDaysMin !== null && shipZone.etaDaysMin !== undefined ? {
+            deliveryTime: { "@type": "ShippingDeliveryTime", transitTime: {
+              "@type": "QuantitativeValue", minValue: shipZone.etaDaysMin,
+              maxValue: shipZone.etaDaysMax ?? shipZone.etaDaysMin, unitCode: "DAY" } } } : {})
+        } } : {})
       } : undefined
     };
     return seoHtmlPage({
@@ -4819,7 +4882,7 @@ function bundleImageUrl(bridgeOrigin, ids) {
   return `${bridgeOrigin}/share/bundle-image/${ids.map(encodeURIComponent).join(".")}.svg`;
 }
 
-function buildBundlePage({ title, description, books, price, oldPrice, canonical, storeUrl, bridgeOrigin, preview, extraImage, currencyCfg = null }) {
+function buildBundlePage({ title, description, books, price, oldPrice, canonical, storeUrl, bridgeOrigin, preview, extraImage, currencyCfg = null, shipZone = null }) {
   const baseCurrency = currencyCfg?.baseCurrency || "EGP";
   const baseSymbol = currencyCfg?.baseSymbol || STORE_CURRENCIES[baseCurrency]?.symbol || baseCurrency;
   const ids = books.map((b) => String(b.id));
@@ -4837,7 +4900,12 @@ function buildBundlePage({ title, description, books, price, oldPrice, canonical
       url: b.url || undefined
     })),
     offers: price !== null && price !== undefined ? {
-      "@type": "Offer", price, priceCurrency: baseCurrency, url: storeUrl, availability
+      "@type": "Offer", price, priceCurrency: baseCurrency, url: storeUrl, availability,
+        ...(shipZone ? { shippingDetails: {
+          "@type": "OfferShippingDetails",
+          shippingRate: { "@type": "MonetaryAmount", value: money(shipZone.price || 0), currency: baseCurrency },
+          shippingDestination: { "@type": "DefinedRegion", addressCountry: shipZone.country }
+        } } : {})
     } : undefined
   };
   const list = books.map((b) =>
@@ -5238,6 +5306,624 @@ function shippingConfig(env) {
   return { flatEgp: configured ? money(n) : 0, configured };
 }
 
+/* ============================================================================
+ * مناطق الشحن الخادمية (v3.13)
+ * - مصدر الحقيقة: R2 الخاص private/settings/shipping.json (كنمط الميزات
+ *   والعملة)، ونسخة settings/shipping في Firestore مزامنة فقط عند الإمكان
+ *   (حساب خدمة أو توكن مصرح تسمح له القواعد). بلا أي منهما تعمل البذرة.
+ * - البذرة: كل محافظات مصر ومدنها/مراكزها الرئيسة، وكل الدول العربية
+ *   ومناطقها/محافظاتها — كلها configured=false وenabled=false وسعرها 0
+ *   صراحة حتى تُدخل الإدارة الأسعار. صفر غير مضبوط لا يعني شحناً مجانياً
+ *   أبداً؛ المجاني قرار إدارة صريح: configured=true وenabled=true وسعر 0.
+ * - لا يُقبل أي مبلغ شحن/مجموع/وزن من العميل: السعر والوزن من الكتالوج
+ *   الخادمي، والمطابقة أدق منطقة: مدينة > محافظة/منطقة > بلد > عام،
+ *   ثم priority الأعلى. المنطقة الممنوعة (blocked) الأخص تحجب ما فوقها.
+ * - price أساس الشحنة، perItem لكل قطعة إضافية بعد الأولى، perKg لكل
+ *   كيلوغرام من وزن الكتالوج المسجل (غياب الوزن مع perKg = رفض صريح
+ *   لا تخمين)، freeAbove: مجاني عند بلوغ المجموع بعد الخصم الحد.
+ * - إنفاذ الطلب: عند إرسال عنوان شحن (country/region/city) أو تفعيل
+ *   requireZone أو وجود منطقة مضبوطة مفعلة واحدة على الأقل. قبل ذلك
+ *   يبقى الرسم الثابت القديم (عملة/بيئة) كما هو حتى لا ينقطع البيع
+ *   أثناء إدخال الأسعار، ويُوسم الطلب shippingStatus بصراحة.
+ * ========================================================================== */
+const SHIPPING_R2_KEY = "private/settings/shipping.json";
+const ARAB_COUNTRIES = [
+  ["EG", "مصر"], ["SA", "السعودية"], ["AE", "الإمارات"], ["KW", "الكويت"],
+  ["QA", "قطر"], ["BH", "البحرين"], ["OM", "عُمان"], ["YE", "اليمن"],
+  ["IQ", "العراق"], ["SY", "سوريا"], ["LB", "لبنان"], ["JO", "الأردن"],
+  ["PS", "فلسطين"], ["DZ", "الجزائر"], ["MA", "المغرب"], ["TN", "تونس"],
+  ["LY", "ليبيا"], ["SD", "السودان"], ["MR", "موريتانيا"], ["SO", "الصومال"],
+  ["DJ", "جيبوتي"], ["KM", "جزر القمر"]
+];
+const COUNTRY_NAME_BY_CODE = Object.fromEntries(ARAB_COUNTRIES);
+const EGYPT_GOVERNORATES = [
+  ["القاهرة", "مدينة نصر|مصر الجديدة|المعادي|حلوان|شبرا مصر|المطرية|عين شمس|السيدة زينب|الجمالية|المرج|السلام|القاهرة الجديدة|بدر|الشروق|15 مايو"],
+  ["الجيزة", "الجيزة|الدقي|المهندسين|إمبابة|الهرم|فيصل|6 أكتوبر|الشيخ زايد|البدرشين|العياط|الصف|أطفيح|كرداسة|أوسيم|منشأة القناطر|الحوامدية|أبو النمرس"],
+  ["الإسكندرية", "الإسكندرية|سيدي بشر|سموحة|العجمي|برج العرب|أبو قير|محرم بك|المنتزه|العامرية"],
+  ["الدقهلية", "المنصورة|طلخا|ميت غمر|دكرنس|أجا|السنبلاوين|بلقاس|المنزلة|المطرية|شربين|نبروه|جمصة|تمي الأمديد|بني عبيد|ميت سلسيل|الجمالية"],
+  ["البحر الأحمر", "الغردقة|سفاجا|القصير|مرسى علم|رأس غارب|الشلاتين|حلايب"],
+  ["البحيرة", "دمنهور|كفر الدوار|رشيد|إدكو|أبو حمص|الدلنجات|كوم حمادة|بدر|وادي النطرون|النوبارية|حوش عيسى|أبو المطامير|المحمودية|شبراخيت|إيتاي البارود|الرحمانية"],
+  ["الفيوم", "الفيوم|سنورس|إطسا|طامية|أبشواي|يوسف الصديق"],
+  ["الغربية", "طنطا|المحلة الكبرى|كفر الزيات|زفتى|السنطة|قطور|بسيون|سمنود"],
+  ["الإسماعيلية", "الإسماعيلية|فايد|القنطرة شرق|القنطرة غرب|التل الكبير|أبو صوير|القصاصين"],
+  ["المنوفية", "شبين الكوم|منوف|أشمون|الباجور|قويسنا|بركة السبع|تلا|الشهداء|سرس الليان|السادات"],
+  ["المنيا", "المنيا|ملوي|بني مزار|مغاغة|سمالوط|أبو قرقاص|دير مواس|مطاي|العدوة|المنيا الجديدة"],
+  ["القليوبية", "بنها|شبرا الخيمة|قليوب|القناطر الخيرية|الخانكة|كفر شكر|طوخ|شبين القناطر|العبور|الخصوص"],
+  ["الوادي الجديد", "الخارجة|الداخلة|الفرافرة|باريس|بلاط"],
+  ["السويس", "السويس|عتاقة|فيصل|الأربعين|الجناين"],
+  ["أسوان", "أسوان|إدفو|كوم أمبو|دراو|نصر النوبة|أبو سمبل"],
+  ["أسيوط", "أسيوط|ديروط|منفلوط|القوصية|أبنوب|أبو تيج|صدفا|الغنايم|ساحل سليم|البداري|الفتح"],
+  ["بني سويف", "بني سويف|الواسطى|ناصر|إهناسيا|ببا|سمسطا|الفشن"],
+  ["بورسعيد", "بورسعيد|بورفؤاد"],
+  ["دمياط", "دمياط|دمياط الجديدة|رأس البر|فارسكور|الزرقا|كفر سعد|كفر البطيخ|عزبة البرج|الروضة|ميت أبو غالب|السرو"],
+  ["الشرقية", "الزقازيق|العاشر من رمضان|منيا القمح|بلبيس|ههيا|أبو كبير|فاقوس|كفر صقر|أولاد صقر|ديرب نجم|الإبراهيمية|القرين|القنايات|مشتول السوق|الحسينية|صان الحجر|منشأة أبو عمر"],
+  ["جنوب سيناء", "شرم الشيخ|دهب|نويبع|طابا|سانت كاترين|الطور|رأس سدر|أبو رديس|أبو زنيمة"],
+  ["كفر الشيخ", "كفر الشيخ|دسوق|فوه|مطوبس|بيلا|الحامول|بلطيم|سيدي سالم|قلين|الرياض"],
+  ["مطروح", "مرسى مطروح|الحمام|العلمين|الضبعة|النجيلة|سيدي براني|السلوم|سيوة"],
+  ["الأقصر", "الأقصر|إسنا|أرمنت|الطود|القرنة|البياضية|الزينية"],
+  ["قنا", "قنا|نجع حمادي|دشنا|قوص|نقادة|أبو تشت|فرشوط|الوقف|قفط"],
+  ["شمال سيناء", "العريش|بئر العبد|الشيخ زويد|رفح|الحسنة|نخل"],
+  ["سوهاج", "سوهاج|أخميم|جرجا|طهطا|طما|البلينا|المنشأة|دار السلام|جهينة|ساقلتة|المراغة|العسيرات"]
+];
+const ARAB_REGIONS = {
+  SA: "الرياض|مكة المكرمة|المدينة المنورة|القصيم|الشرقية|عسير|تبوك|حائل|الحدود الشمالية|جازان|نجران|الباحة|الجوف",
+  AE: "أبوظبي|دبي|الشارقة|عجمان|أم القيوين|رأس الخيمة|الفجيرة",
+  KW: "العاصمة|حولي|الفروانية|الأحمدي|الجهراء|مبارك الكبير",
+  QA: "الدوحة|الريان|الوكرة|الخور|الشمال|أم صلال|الظعاين|الشحانية",
+  BH: "العاصمة|المحرق|الشمالية|الجنوبية",
+  OM: "مسقط|ظفار|مسندم|البريمي|الداخلية|شمال الباطنة|جنوب الباطنة|جنوب الشرقية|شمال الشرقية|الظاهرة|الوسطى",
+  YE: "أمانة العاصمة|صنعاء|عدن|تعز|الحديدة|إب|ذمار|حضرموت|لحج|أبين|شبوة|المهرة|مأرب|الجوف|حجة|عمران|صعدة|المحويت|ريمة|الضالع|البيضاء|سقطرى",
+  IQ: "بغداد|البصرة|نينوى|أربيل|السليمانية|دهوك|كركوك|صلاح الدين|الأنبار|ديالى|بابل|كربلاء|النجف|القادسية|المثنى|ذي قار|ميسان|واسط|حلبجة",
+  SY: "دمشق|ريف دمشق|حلب|حمص|حماة|اللاذقية|طرطوس|إدلب|درعا|السويداء|القنيطرة|دير الزور|الرقة|الحسكة",
+  LB: "بيروت|جبل لبنان|الشمال|عكار|البقاع|بعلبك الهرمل|الجنوب|النبطية",
+  JO: "عمان|الزرقاء|إربد|البلقاء|الكرك|معان|العقبة|مادبا|جرش|عجلون|المفرق|الطفيلة",
+  PS: "القدس|رام الله والبيرة|نابلس|الخليل|جنين|طولكرم|قلقيلية|سلفيت|طوباس|بيت لحم|أريحا|غزة|شمال غزة|دير البلح|خان يونس|رفح",
+  DZ: "أدرار|الشلف|الأغواط|أم البواقي|باتنة|بجاية|بسكرة|بشار|البليدة|البويرة|تمنراست|تبسة|تلمسان|تيارت|تيزي وزو|الجزائر|الجلفة|جيجل|سطيف|سعيدة|سكيكدة|سيدي بلعباس|عنابة|قالمة|قسنطينة|المدية|مستغانم|المسيلة|معسكر|ورقلة|وهران|البيض|إليزي|برج بوعريريج|بومرداس|الطارف|تندوف|تيسمسيلت|الوادي|خنشلة|سوق أهراس|تيبازة|ميلة|عين الدفلى|النعامة|عين تموشنت|غرداية|غليزان|تيميمون|برج باجي مختار|أولاد جلال|بني عباس|عين صالح|عين قزام|تقرت|جانت|المغير|المنيعة",
+  MA: "طنجة تطوان الحسيمة|الشرق|فاس مكناس|الرباط سلا القنيطرة|بني ملال خنيفرة|الدار البيضاء سطات|مراكش آسفي|درعة تافيلالت|سوس ماسة|كلميم واد نون|العيون الساقية الحمراء|الداخلة وادي الذهب",
+  TN: "تونس|أريانة|بن عروس|منوبة|نابل|زغوان|بنزرت|باجة|جندوبة|الكاف|سليانة|القيروان|القصرين|سيدي بوزيد|سوسة|المنستير|المهدية|صفاقس|قفصة|توزر|قبلي|قابس|مدنين|تطاوين",
+  LY: "طرابلس|بنغازي|مصراتة|الزاوية|النقاط الخمس|الجفارة|المرقب|نالوت|الجبل الغربي|سرت|الواحات|الكفرة|درنة|الجبل الأخضر|المرج|البطنان|سبها|وادي الشاطئ|غات|مرزق|وادي الحياة|الجفرة",
+  SD: "الخرطوم|الجزيرة|البحر الأحمر|كسلا|القضارف|سنار|النيل الأبيض|النيل الأزرق|الشمالية|نهر النيل|شمال كردفان|جنوب كردفان|غرب كردفان|شمال دارفور|جنوب دارفور|غرب دارفور|وسط دارفور|شرق دارفور",
+  MR: "نواكشوط الشمالية|نواكشوط الغربية|نواكشوط الجنوبية|الحوض الشرقي|الحوض الغربي|العصابة|كوركول|البراكنة|الترارزة|آدرار|داخلت نواذيبو|تكانت|كيدي ماغا|تيرس زمور|إنشيري",
+  SO: "بنادر|أرض الصومال|بونتلاند|جلمدج|هيرشبيلي|جنوب غرب الصومال|جوبالاند",
+  DJ: "مدينة جيبوتي|علي صبيح|دخيل|تاجورة|أوبوك|عرتا",
+  KM: "القمر الكبرى|أنجوان|موهيلي"
+};
+function seedZone(id, name, country, region, city) {
+  return { id, name, country, region: region || "", city: city || "",
+    price: 0, freeAbove: null, perItem: 0, perKg: 0,
+    etaDaysMin: null, etaDaysMax: null, enabled: false, blocked: false,
+    configured: false, priority: 0, note: "" };
+}
+function seedShippingZones() {
+  const zones = [];
+  for (const [code, name] of ARAB_COUNTRIES) {
+    zones.push(seedZone(code.toLowerCase(), name, code, "", ""));
+    if (code === "EG") {
+      EGYPT_GOVERNORATES.forEach(([gov, cities], gi) => {
+        const gid = `eg-g${String(gi + 1).padStart(2, "0")}`;
+        zones.push(seedZone(gid, `مصر — ${gov}`, "EG", gov, ""));
+        cities.split("|").forEach((city, ci) => {
+          zones.push(seedZone(`${gid}-c${String(ci + 1).padStart(2, "0")}`,
+            `مصر — ${gov} — ${city}`, "EG", gov, city));
+        });
+      });
+    } else {
+      (ARAB_REGIONS[code] || "").split("|").filter(Boolean).forEach((region, ri) => {
+        zones.push(seedZone(`${code.toLowerCase()}-r${String(ri + 1).padStart(2, "0")}`,
+          `${name} — ${region}`, code, region, ""));
+      });
+    }
+  }
+  return zones;
+}
+function defaultShippingDoc() {
+  return { version: 0, source: "seed", requireZone: false, defaultZoneId: "",
+    currency: "", zones: seedShippingZones(), updatedBy: "", updatedAt: null };
+}
+/* تطبيع أسماء الأماكن للمطابقة: همزات/تاء مربوطة/ألف مقصورة/تشكيل/«ال» */
+function normalizePlace(v) {
+  return String(v || "").trim().toLowerCase()
+    .replace(/[ً-ٰٟ]/g, "").replace(/ـ/g, "")
+    .replace(/[إأآ]/g, "ا").replace(/ة/g, "ه").replace(/ى/g, "ي").replace(/ؤ/g, "و").replace(/ئ/g, "ي")
+    .replace(/\s+/g, " ").replace(/^ال/, "").trim();
+}
+function normalizeCountryCode(v) {
+  const raw = String(v || "").trim();
+  if (!raw) return "";
+  if (/^[A-Za-z]{2}$/.test(raw)) return raw.toUpperCase();
+  const n = normalizePlace(raw);
+  for (const [code, name] of ARAB_COUNTRIES) if (normalizePlace(name) === n) return code;
+  const aliases = { "egypt": "EG", "saudi arabia": "SA", "ksa": "SA", "uae": "AE",
+    "united arab emirates": "AE", "kuwait": "KW", "qatar": "QA", "bahrain": "BH",
+    "oman": "OM", "yemen": "YE", "iraq": "IQ", "syria": "SY", "lebanon": "LB",
+    "jordan": "JO", "palestine": "PS", "algeria": "DZ", "morocco": "MA",
+    "tunisia": "TN", "libya": "LY", "sudan": "SD", "mauritania": "MR",
+    "somalia": "SO", "djibouti": "DJ", "comoros": "KM",
+    "المملكه العربيه السعوديه": "SA", "الامارات العربيه المتحده": "AE",
+    "دوله فلسطين": "PS", "جمهوريه مصر العربيه": "EG" };
+  return aliases[n] || aliases[raw.toLowerCase()] || "";
+}
+function shippingNum(v, field, errors, { min = 0, max = 1000000, nullable = false } = {}) {
+  if (v === null || v === undefined || v === "") {
+    if (nullable) return null;
+    return 0;
+  }
+  const n = Number(v);
+  if (!Number.isFinite(n) || n < min || n >= max) {
+    errors.push(`قيمة ${field} غير صالحة (رقم بين ${min} و${max}).`);
+    return nullable ? null : 0;
+  }
+  return money(n);
+}
+function sanitizeShippingZone(raw, errors, idx = 0) {
+  const z = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  const id = String(z.id || "").trim().toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 80);
+  if (!id) errors.push(`منطقة رقم ${idx + 1}: يلزم معرّف id لاتيني.`);
+  const name = String(z.name || "").trim().slice(0, 160);
+  if (!name) errors.push(`المنطقة ${id || idx + 1}: يلزم اسم.`);
+  const countryRaw = String(z.country || "").trim();
+  const country = countryRaw === "*" ? "" : normalizeCountryCode(countryRaw);
+  if (countryRaw && countryRaw !== "*" && !country) {
+    errors.push(`المنطقة ${id}: بلد غير معروف «${countryRaw.slice(0, 40)}» (رمز ISO من حرفين أو اسم عربي).`);
+  }
+  const etaMin = shippingNum(z.etaDaysMin, "etaDaysMin", errors, { max: 365, nullable: true });
+  const etaMax = shippingNum(z.etaDaysMax, "etaDaysMax", errors, { max: 365, nullable: true });
+  if (etaMin !== null && etaMax !== null && etaMax < etaMin) {
+    errors.push(`المنطقة ${id}: etaDaysMax أقل من etaDaysMin.`);
+  }
+  const configured = z.configured === true;
+  const enabled = z.enabled === true;
+  if (enabled && !configured) {
+    errors.push(`المنطقة ${id}: لا تُفعَّل منطقة غير مضبوطة السعر (configured=false) حتى لا يصير الصفر شحناً مجانياً بلا قرار إدارة.`);
+  }
+  const priority = Math.trunc(Number(z.priority || 0));
+  if (!Number.isFinite(priority) || priority < -1000 || priority > 1000) {
+    errors.push(`المنطقة ${id}: priority خارج النطاق.`);
+  }
+  return {
+    id, name, country,
+    region: String(z.region || z.governorate || "").trim().slice(0, 120),
+    city: String(z.city || "").trim().slice(0, 120),
+    price: shippingNum(z.price, "price", errors),
+    freeAbove: shippingNum(z.freeAbove, "freeAbove", errors, { nullable: true }),
+    perItem: shippingNum(z.perItem, "perItem", errors),
+    perKg: shippingNum(z.perKg, "perKg", errors),
+    etaDaysMin: etaMin === null ? null : Math.trunc(etaMin),
+    etaDaysMax: etaMax === null ? null : Math.trunc(etaMax),
+    enabled, blocked: z.blocked === true, configured,
+    priority: Number.isFinite(priority) ? priority : 0,
+    note: String(z.note || "").trim().slice(0, 500)
+  };
+}
+function sanitizeShippingDoc(input) {
+  const errors = [];
+  const d = input && typeof input === "object" && !Array.isArray(input) ? input : {};
+  const rawZones = Array.isArray(d.zones) ? d.zones : [];
+  if (rawZones.length > 2000) errors.push("عدد المناطق يتجاوز 2000.");
+  const zones = rawZones.slice(0, 2000).map((z, i) => sanitizeShippingZone(z, errors, i));
+  const seen = new Set();
+  for (const z of zones) {
+    if (z.id && seen.has(z.id)) errors.push(`معرّف منطقة مكرر: ${z.id}.`);
+    seen.add(z.id);
+  }
+  const defaultZoneId = String(d.defaultZoneId || "").trim().toLowerCase().slice(0, 80);
+  if (defaultZoneId && !zones.some((z) => z.id === defaultZoneId)) {
+    errors.push("defaultZoneId لا يشير إلى منطقة موجودة.");
+  }
+  return { errors, doc: {
+    version: Number(d.version || 0) || 0,
+    source: String(d.source || "kontrol").slice(0, 40),
+    requireZone: d.requireZone === true,
+    defaultZoneId,
+    currency: currencyCodeClean(d.currency || ""),
+    zones,
+    updatedBy: String(d.updatedBy || "").slice(0, 200),
+    updatedAt: d.updatedAt || null
+  } };
+}
+let shippingMemo = { at: 0, doc: null };
+async function readShippingDoc(env, projectId = null, idToken = null, fresh = false) {
+  if (!fresh && shippingMemo.doc && Date.now() - shippingMemo.at < 30000) return shippingMemo.doc;
+  let doc = null;
+  const bucket = resolveR2Bucket(env);
+  if (bucket) {
+    try {
+      const obj = await bucket.get(SHIPPING_R2_KEY);
+      if (obj) {
+        const text = typeof obj.text === "function" ? await obj.text() : await new Response(obj.body).text();
+        const parsed = sanitizeShippingDoc(JSON.parse(text));
+        if (!parsed.errors.length && parsed.doc.zones.length) doc = { ...parsed.doc, source: parsed.doc.source || "r2" };
+      }
+    } catch (_) { /* نكمل لنسخة Firestore ثم البذرة */ }
+  }
+  if (!doc && projectId) {
+    const fromFs = await fetchFirestoreDoc("settings/shipping", idToken || null, projectId).catch(() => null);
+    if (fromFs) {
+      const parsed = sanitizeShippingDoc(fromFs.config || fromFs);
+      if (!parsed.errors.length && parsed.doc.zones.length && parsed.doc.version > 0) {
+        doc = { ...parsed.doc, source: "firestore-sync" };
+      }
+    }
+  }
+  if (!doc) doc = defaultShippingDoc();
+  shippingMemo = { at: Date.now(), doc };
+  return doc;
+}
+async function writeShippingDoc(env, projectId, user, doc) {
+  let r2Saved = false;
+  const bucket = resolveR2Bucket(env);
+  if (bucket) {
+    try {
+      await bucket.put(SHIPPING_R2_KEY, JSON.stringify(doc), {
+        httpMetadata: { contentType: "application/json" },
+        customMetadata: { updatedBy: String(doc.updatedBy || "") }
+      });
+      r2Saved = true;
+    } catch (_) { r2Saved = false; }
+  }
+  let firestoreSaved = false;
+  const saToken = await getServiceAccountToken(env);
+  if (saToken) firestoreSaved = await patchFirestoreDoc("settings/shipping", doc, saToken, projectId);
+  if (!firestoreSaved && user?.token) {
+    firestoreSaved = await patchFirestoreDoc("settings/shipping", doc, user.token, projectId);
+  }
+  if (r2Saved || firestoreSaved) shippingMemo = { at: Date.now(), doc };
+  return { r2Saved, firestoreSaved, viaServiceAccount: Boolean(saToken && firestoreSaved) };
+}
+function shippingZoneSpecificity(zone, addr) {
+  const zc = normalizeCountryCode(zone.country);
+  if (zc && addr.country && zc !== addr.country) return -1;
+  if (zc && !addr.country) return -1;
+  const zr = normalizePlace(zone.region), zcity = normalizePlace(zone.city);
+  if (zcity) {
+    if (!addr.city || zcity !== addr.city) return -1;
+    if (zr && addr.region && zr !== addr.region) return -1;
+    return 3;
+  }
+  if (zr) {
+    if (!addr.region || zr !== addr.region) return -1;
+    return 2;
+  }
+  if (zc) return 1;
+  return 0;
+}
+function matchShippingZone(doc, rawAddr) {
+  const addr = {
+    country: normalizeCountryCode(rawAddr?.country || ""),
+    countryRaw: String(rawAddr?.country || "").trim(),
+    region: normalizePlace(rawAddr?.region || rawAddr?.governorate || ""),
+    city: normalizePlace(rawAddr?.city || "")
+  };
+  const candidates = (doc?.zones || [])
+    .map((zone) => ({ zone, specificity: shippingZoneSpecificity(zone, addr) }))
+    .filter((c) => c.specificity >= 0)
+    .sort((a, b) => b.specificity - a.specificity ||
+      (Number(b.zone.priority || 0) - Number(a.zone.priority || 0)) ||
+      String(a.zone.id).localeCompare(String(b.zone.id)));
+  for (const c of candidates) {
+    if (c.zone.blocked === true) return { status: "blocked", zone: c.zone, specificity: c.specificity, candidates, addr };
+    if (c.zone.configured === true && c.zone.enabled === true) {
+      return { status: "ok", zone: c.zone, specificity: c.specificity, candidates, addr };
+    }
+  }
+  return { status: candidates.length ? "not_configured" : "not_found",
+    zone: candidates[0]?.zone || null, specificity: candidates[0]?.specificity ?? -1, candidates, addr };
+}
+function computeShippingQuote(doc, rawAddr, { subtotal = 0, qty = 1, weightKg = null } = {}) {
+  const m = matchShippingZone(doc, rawAddr);
+  const place = [rawAddr?.city, rawAddr?.region || rawAddr?.governorate,
+    COUNTRY_NAME_BY_CODE[m.addr.country] || rawAddr?.country].filter(Boolean).join(" — ");
+  if (m.status === "blocked") {
+    return { ok: false, status: 422, code: "SHIPPING_ZONE_BLOCKED", zone: publicShippingZone(m.zone),
+      message: `الشحن إلى «${place || m.zone.name}» ممنوع حالياً بقرار الإدارة؛ تواصل مع الدار لبديل.` };
+  }
+  if (m.status !== "ok") {
+    return { ok: false, status: 422,
+      code: m.status === "not_found" ? "SHIPPING_ZONE_NOT_FOUND" : "SHIPPING_NOT_CONFIGURED",
+      zone: m.zone ? publicShippingZone(m.zone) : null,
+      message: m.status === "not_found"
+        ? `لا توجد منطقة شحن مسجلة لعنوانك (${place || "غير محدد"})؛ تحقق من البلد والمحافظة والمدينة أو تواصل مع الدار.`
+        : `سعر الشحن إلى «${place || m.zone?.name || ""}» لم يُضبط بعد من الإدارة؛ لا يمكن إتمام الطلب بسعر مختلق، تواصل مع الدار أو جرّب لاحقاً.` };
+  }
+  const z = m.zone;
+  const q = Math.max(1, Math.floor(Number(qty) || 1));
+  if (Number(z.perKg || 0) > 0 && (weightKg === null || weightKg === undefined || !Number.isFinite(Number(weightKg)))) {
+    return { ok: false, status: 422, code: "SHIPPING_WEIGHT_UNKNOWN", zone: publicShippingZone(z),
+      message: "سعر شحن هذه المنطقة بالوزن، ووزن أحد العناصر غير مسجل في الكتالوج؛ تواصل مع الدار لإتمام الطلب." };
+  }
+  const free = z.freeAbove !== null && z.freeAbove !== undefined && Number(subtotal) >= Number(z.freeAbove);
+  const amount = free ? 0 : money(Number(z.price || 0) +
+    Number(z.perItem || 0) * Math.max(0, q - 1) +
+    Number(z.perKg || 0) * Math.max(0, Number(weightKg) || 0));
+  return { ok: true, amount, free, zone: publicShippingZone(z), specificity: m.specificity,
+    etaDaysMin: z.etaDaysMin, etaDaysMax: z.etaDaysMax, qty: q,
+    weightKg: weightKg === null || weightKg === undefined ? null : money(weightKg),
+    message: free ? "شحن مجاني لبلوغ طلبك حد الشحن المجاني لهذه المنطقة." : "" };
+}
+function publicShippingZone(z) {
+  if (!z) return null;
+  return { id: z.id, name: z.name, country: z.country,
+    countryName: COUNTRY_NAME_BY_CODE[z.country] || "", region: z.region, city: z.city,
+    price: money(z.price || 0), freeAbove: z.freeAbove ?? null,
+    perItem: money(z.perItem || 0), perKg: money(z.perKg || 0),
+    etaDaysMin: z.etaDaysMin ?? null, etaDaysMax: z.etaDaysMax ?? null,
+    enabled: z.enabled === true, blocked: z.blocked === true,
+    configured: z.configured === true, priority: Number(z.priority || 0),
+    note: z.note || "" };
+}
+function shippingSummary(doc) {
+  const zones = doc?.zones || [];
+  return { total: zones.length,
+    configured: zones.filter((z) => z.configured).length,
+    enabled: zones.filter((z) => z.configured && z.enabled && !z.blocked).length,
+    blocked: zones.filter((z) => z.blocked).length,
+    countries: [...new Set(zones.map((z) => z.country).filter(Boolean))].length,
+    egyptGovernorates: zones.filter((z) => z.country === "EG" && z.region && !z.city).length,
+    egyptCities: zones.filter((z) => z.country === "EG" && z.city).length };
+}
+function defaultFeedShippingZone(doc) {
+  if (!doc?.defaultZoneId) return null;
+  const z = (doc.zones || []).find((x) => x.id === doc.defaultZoneId);
+  return z && z.configured && z.enabled && !z.blocked && z.country ? z : null;
+}
+function canManageShipping(roleInfo, write = false) {
+  if (!roleInfo) return false;
+  if (roleInfo.isDeveloper || roleInfo.isAdmin) return true;
+  return hasPermission(roleInfo, write ? "settings.shipping" : "settings.shipping_view") ||
+    (!write && hasPermission(roleInfo, "settings.shipping"));
+}
+function filterShippingZones(zones, params) {
+  const q = normalizePlace(params.get("q") || "");
+  const country = normalizeCountryCode(params.get("country") || "");
+  const region = normalizePlace(params.get("region") || "");
+  const boolParam = (name) => {
+    const v = params.get(name);
+    return v === null || v === "" ? null : v === "true" || v === "1";
+  };
+  const configured = boolParam("configured"), enabled = boolParam("enabled"), blocked = boolParam("blocked");
+  return zones.filter((z) => {
+    if (country && z.country !== country) return false;
+    if (region && normalizePlace(z.region) !== region) return false;
+    if (configured !== null && (z.configured === true) !== configured) return false;
+    if (enabled !== null && (z.enabled === true) !== enabled) return false;
+    if (blocked !== null && (z.blocked === true) !== blocked) return false;
+    if (q && !normalizePlace(`${z.id} ${z.name} ${z.region} ${z.city} ${COUNTRY_NAME_BY_CODE[z.country] || ""}`).includes(q)) return false;
+    return true;
+  });
+}
+/* عناصر التسعيرة من الكتالوج الخادمي فقط (نفس مصادر الطلب) */
+function catalogWeightKg(doc) {
+  if (!doc) return null;
+  if (Number(doc.weightKg) > 0) return Number(doc.weightKg);
+  if (Number(doc.weight_kg) > 0) return Number(doc.weight_kg);
+  if (Number(doc.weightGrams) > 0) return Number(doc.weightGrams) / 1000;
+  if (Number(doc.weight_g) > 0) return Number(doc.weight_g) / 1000;
+  return null;
+}
+async function resolveQuoteItems(env, projectId, token, rawItems) {
+  const items = [];
+  for (const raw of (Array.isArray(rawItems) ? rawItems.slice(0, 50) : [])) {
+    const id = String(raw?.bookId || raw?.id || "").trim();
+    const qty = Math.floor(Number(raw?.qty || 1));
+    if (!id || qty < 1 || qty > 99) return { error: { ok: false, status: 400, code: "ITEM_INVALID", message: "عنصر تسعيرة غير صالح." } };
+    const type = ["bundle", "accessory"].includes(String(raw?.type || "")) ? String(raw.type) : "book";
+    const coll = type === "bundle" ? "bundles" : type === "accessory" ? "accessories" : "books";
+    const doc = await fetchFirestoreDoc(`${coll}/${encodeURIComponent(id)}`, token, projectId);
+    if (!doc || doc.published === false || doc.active === false) {
+      return { error: { ok: false, status: 400, code: "ITEM_UNAVAILABLE", message: "أحد العناصر غير متاح للشراء." } };
+    }
+    const unitPrice = money(type === "bundle" ? doc.bundlePrice : type === "accessory" ? doc.price : doc.paperPrice);
+    if (!(unitPrice > 0)) {
+      return { error: { ok: false, status: 400, code: "ITEM_NOT_FOR_SALE", message: `«${String(doc.title || id)}» بلا سعر ورقي صالح.` } };
+    }
+    items.push({ id, type, title: String(doc.title || ""), unitPrice, qty, weightKg: catalogWeightKg(doc) });
+  }
+  const qty = items.reduce((s, i) => s + i.qty, 0);
+  const weightKnown = items.length > 0 && items.every((i) => i.weightKg !== null);
+  return { items, qty,
+    subtotal: money(items.reduce((s, i) => s + i.unitPrice * i.qty, 0)),
+    weightKg: weightKnown ? money(items.reduce((s, i) => s + i.weightKg * i.qty, 0)) : null };
+}
+const shippingQuoteHits = new Map();
+function shippingQuoteRateLimit(key) {
+  const now = Date.now(), windowMs = 60000, limit = 60;
+  const hits = (shippingQuoteHits.get(key) || []).filter((t) => now - t < windowMs);
+  if (hits.length >= limit) { shippingQuoteHits.set(key, hits); return true; }
+  hits.push(now); shippingQuoteHits.set(key, hits); return false;
+}
+async function handleShippingRoute(request, env, projectId, url, pathname, corsHeaders) {
+  const method = request.method;
+  const isPublic = pathname === "/shipping/config" || pathname === "/shipping/quote";
+  const isAdmin = pathname === "/admin/shipping" || pathname === "/admin/shipping/bulk" ||
+    pathname === "/admin/shipping/test";
+  if (!isPublic && !isAdmin) return null;
+  const flags = await getFeatureFlags(projectId, null, true, env);
+  const zonesOn = flagOn(flags, "store.shipping_zones");
+  const currencyCfg = await readCurrencyConfig(env, projectId);
+  const currency = currencyCfg.baseCurrency;
+
+  if (pathname === "/shipping/config" && method === "GET") {
+    const doc = await readShippingDoc(env, projectId);
+    const zones = zonesOn ? doc.zones.filter((z) => z.configured && z.enabled && !z.blocked)
+      .map(publicShippingZone) : [];
+    return jsonResponse({ ok: true, enabled: zonesOn, requireZone: doc.requireZone === true,
+      currency, currencySymbol: currencyCfg.baseSymbol,
+      configured: zones.length > 0, zones, count: zones.length,
+      summary: shippingSummary(doc), version: doc.version, source: doc.source,
+      message: !zonesOn ? "مناطق الشحن موقوفة من الإدارة."
+        : zones.length ? "" : "أسعار الشحن لم تُضبط بعد من الإدارة لأي منطقة." },
+      200, { ...corsHeaders, "Cache-Control": "no-store" });
+  }
+  if (pathname === "/shipping/quote" && method === "POST") {
+    if (!zonesOn) return jsonResponse({ ok: false, code: "FEATURE_DISABLED",
+      message: "مناطق الشحن موقوفة من الإدارة." }, 403, corsHeaders);
+    const ip = request.headers.get("CF-Connecting-IP") || request.headers.get("X-Forwarded-For") || "anon";
+    if (shippingQuoteRateLimit(ip)) return jsonResponse({ ok: false, code: "RATE_LIMITED",
+      message: "طلبات تسعيرة كثيرة؛ انتظر دقيقة." }, 429, corsHeaders);
+    const body = await request.json().catch(() => ({}));
+    if (!Array.isArray(body.items) || !body.items.length) {
+      return jsonResponse({ ok: false, code: "ITEMS_REQUIRED",
+        message: "يلزم عناصر السلة (id وqty فقط) لحساب الشحن خادمياً." }, 400, corsHeaders);
+    }
+    const token = (await getServiceAccountToken(env)) || null;
+    const resolved = await resolveQuoteItems(env, projectId, token, body.items);
+    if (resolved.error) return jsonResponse(resolved.error, resolved.error.status || 400, corsHeaders);
+    const doc = await readShippingDoc(env, projectId, token);
+    // subtotal/shipping/weight من العميل تُتجاهل عمداً: الحساب من الكتالوج فقط
+    const quote = computeShippingQuote(doc,
+      { country: body.country, region: body.region || body.governorate, city: body.city },
+      { subtotal: resolved.subtotal, qty: resolved.qty, weightKg: resolved.weightKg });
+    if (!quote.ok) return jsonResponse({ ...quote, currency }, quote.status || 422, corsHeaders);
+    return jsonResponse({ ok: true, shipping: quote.amount, amount: quote.amount, free: quote.free,
+      zone: quote.zone, etaDaysMin: quote.etaDaysMin, etaDaysMax: quote.etaDaysMax,
+      subtotal: resolved.subtotal, total: money(resolved.subtotal + quote.amount),
+      qty: resolved.qty, weightKg: quote.weightKg, currency,
+      currencySymbol: currencyCfg.baseSymbol, message: quote.message },
+      200, { ...corsHeaders, "Cache-Control": "no-store" });
+  }
+
+  /* ---- إدارة ---- */
+  const user = await requireFirebaseUser(request, projectId);
+  if (!user) return jsonResponse({ ok: false, message: "غير مصرح." }, 401, corsHeaders);
+  const roleInfo = await resolveUserRole(user, projectId);
+  const write = method === "PUT" || pathname.endsWith("/bulk");
+  if (!canManageShipping(roleInfo, write)) {
+    return jsonResponse({ ok: false, code: "SHIPPING_FORBIDDEN",
+      message: write ? "إدارة مناطق الشحن للمطور/الإدارة أو من يملك settings.shipping."
+        : "عرض مناطق الشحن للمطور/الإدارة أو من يملك settings.shipping_view." }, 403, corsHeaders);
+  }
+  if (pathname === "/admin/shipping" && method === "GET") {
+    const doc = await readShippingDoc(env, projectId, user.token, true);
+    const filtered = filterShippingZones(doc.zones, url.searchParams);
+    const page = Math.max(1, Math.floor(Number(url.searchParams.get("page") || 1)) || 1);
+    const pageSize = Math.min(500, Math.max(1, Math.floor(Number(url.searchParams.get("pageSize") || 100)) || 100));
+    return jsonResponse({ ok: true, enabled: zonesOn, requireZone: doc.requireZone === true,
+      defaultZoneId: doc.defaultZoneId || "", currency, version: doc.version,
+      source: doc.source, updatedBy: doc.updatedBy || "", updatedAt: doc.updatedAt || null,
+      summary: shippingSummary(doc), total: filtered.length, page, pageSize,
+      pages: Math.max(1, Math.ceil(filtered.length / pageSize)),
+      zones: filtered.slice((page - 1) * pageSize, page * pageSize).map(publicShippingZone) },
+      200, { ...corsHeaders, "Cache-Control": "no-store" });
+  }
+  if (pathname === "/admin/shipping/test" && method === "POST") {
+    const body = await request.json().catch(() => ({}));
+    const doc = await readShippingDoc(env, projectId, user.token, true);
+    let subtotal = 0, qty = 1, weightKg = null, itemsNote = "بلا عناصر: قطعة واحدة ومجموع صفر للاختبار.";
+    if (Array.isArray(body.items) && body.items.length) {
+      const token = (await getServiceAccountToken(env)) || user.token;
+      const resolved = await resolveQuoteItems(env, projectId, token, body.items);
+      if (resolved.error) return jsonResponse(resolved.error, resolved.error.status || 400, corsHeaders);
+      subtotal = resolved.subtotal; qty = resolved.qty; weightKg = resolved.weightKg;
+      itemsNote = "حُسبت العناصر من الكتالوج الخادمي.";
+    }
+    const addr = { country: body.country, region: body.region || body.governorate, city: body.city };
+    const m = matchShippingZone(doc, addr);
+    const quote = computeShippingQuote(doc, addr, { subtotal, qty, weightKg });
+    return jsonResponse({ ok: true, test: true, currency, itemsNote, subtotal, qty,
+      matchStatus: m.status, specificity: m.specificity,
+      matchedZone: m.zone ? publicShippingZone(m.zone) : null,
+      candidates: m.candidates.slice(0, 10).map((c) => ({
+        specificity: c.specificity, zone: publicShippingZone(c.zone) })),
+      quote }, 200, { ...corsHeaders, "Cache-Control": "no-store" });
+  }
+  if (pathname === "/admin/shipping" && method === "PUT") {
+    const body = await request.json().catch(() => ({}));
+    const current = await readShippingDoc(env, projectId, user.token, true);
+    // تحديث إعدادات فقط (requireZone/defaultZoneId) بلا مساس بالمناطق
+    const input = Array.isArray(body.zones) ? body
+      : { ...current, requireZone: body.requireZone ?? current.requireZone,
+          defaultZoneId: body.defaultZoneId ?? current.defaultZoneId };
+    const { doc: clean, errors } = sanitizeShippingDoc(input);
+    if (errors.length) return jsonResponse({ ok: false, code: "SHIPPING_INVALID", errors,
+      message: errors[0] }, 400, corsHeaders);
+    const doc = { ...clean, version: Number(current.version || 0) + 1, source: "kontrol",
+      currency, updatedBy: user.email, updatedAt: new Date().toISOString() };
+    const saved = await writeShippingDoc(env, projectId, user, doc);
+    if (!saved.r2Saved && !saved.firestoreSaved) {
+      return jsonResponse({ ok: false, code: "SHIPPING_WRITE_FAILED",
+        message: "تعذرت كتابة إعدادات الشحن في R2 الخاص وFirestore؛ تحقق من ربط SAFAQAT_BUCKET أو سر حساب الخدمة." },
+        502, corsHeaders);
+    }
+    await writeAuditLog(env, projectId, user, "settings.shipping.update",
+      { version: doc.version, zones: doc.zones.length, requireZone: doc.requireZone,
+        defaultZoneId: doc.defaultZoneId, summary: shippingSummary(doc) }).catch(() => {});
+    return jsonResponse({ ok: true, version: doc.version, currency,
+      via: saved.r2Saved ? "r2" : "firestore", firestoreSynced: saved.firestoreSaved,
+      summary: shippingSummary(doc), requireZone: doc.requireZone, defaultZoneId: doc.defaultZoneId },
+      200, { ...corsHeaders, "Cache-Control": "no-store" });
+  }
+  if (pathname === "/admin/shipping/bulk" && method === "POST") {
+    const body = await request.json().catch(() => ({}));
+    const current = await readShippingDoc(env, projectId, user.token, true);
+    const ids = Array.isArray(body.ids) ? body.ids.map((x) => String(x).trim().toLowerCase()).filter(Boolean) : [];
+    let targets;
+    if (ids.length) {
+      const idSet = new Set(ids);
+      targets = current.zones.filter((z) => idSet.has(z.id));
+      if (targets.length !== idSet.size) {
+        return jsonResponse({ ok: false, code: "SHIPPING_ZONE_NOT_FOUND",
+          message: "بعض معرّفات المناطق غير موجودة؛ لم يُعدَّل شيء." }, 400, corsHeaders);
+      }
+    } else if (body.filter && typeof body.filter === "object") {
+      const params = new URLSearchParams();
+      for (const k of ["q", "country", "region", "configured", "enabled", "blocked"]) {
+        if (body.filter[k] !== undefined && body.filter[k] !== null && body.filter[k] !== "") {
+          params.set(k, String(body.filter[k]));
+        }
+      }
+      targets = filterShippingZones(current.zones, params);
+    } else {
+      return jsonResponse({ ok: false, code: "SHIPPING_BULK_SELECTION_REQUIRED",
+        message: "يلزم ids أو filter لاختيار المناطق." }, 400, corsHeaders);
+    }
+    if (!targets.length) return jsonResponse({ ok: false, code: "SHIPPING_BULK_EMPTY",
+      message: "لا مناطق مطابقة للاختيار." }, 400, corsHeaders);
+    if (targets.length > 2000) return jsonResponse({ ok: false, code: "SHIPPING_BULK_TOO_LARGE",
+      message: "الاختيار أكبر من 2000 منطقة." }, 400, corsHeaders);
+    const patch = body.patch && typeof body.patch === "object" ? { ...body.patch } : {};
+    if (body.copyFromId || body.copyPriceFrom) {
+      const src = current.zones.find((z) => z.id === String(body.copyFromId || body.copyPriceFrom).trim().toLowerCase());
+      if (!src) return jsonResponse({ ok: false, code: "SHIPPING_COPY_SOURCE_NOT_FOUND",
+        message: "منطقة نسخ السعر غير موجودة." }, 400, corsHeaders);
+      if (!src.configured) return jsonResponse({ ok: false, code: "SHIPPING_COPY_SOURCE_UNCONFIGURED",
+        message: "منطقة نسخ السعر غير مضبوطة بعد؛ اضبط سعرها أولاً." }, 422, corsHeaders);
+      Object.assign(patch, { price: src.price, freeAbove: src.freeAbove, perItem: src.perItem,
+        perKg: src.perKg, etaDaysMin: src.etaDaysMin, etaDaysMax: src.etaDaysMax, configured: true });
+    }
+    const allowed = ["price", "freeAbove", "perItem", "perKg", "etaDaysMin", "etaDaysMax",
+      "enabled", "blocked", "configured", "priority", "note"];
+    const cleanPatch = {};
+    for (const k of allowed) if (patch[k] !== undefined) cleanPatch[k] = patch[k];
+    if (!Object.keys(cleanPatch).length) {
+      return jsonResponse({ ok: false, code: "SHIPPING_BULK_PATCH_EMPTY",
+        message: "لا حقول صالحة في patch." }, 400, corsHeaders);
+    }
+    // إدخال سعر صراحة = ضبط المنطقة؛ التفعيل لا يحدث إلا بطلب صريح
+    if ((cleanPatch.price !== undefined || cleanPatch.perItem !== undefined || cleanPatch.perKg !== undefined) &&
+        cleanPatch.configured === undefined) cleanPatch.configured = true;
+    const targetIds = new Set(targets.map((z) => z.id));
+    const nextZones = current.zones.map((z) => targetIds.has(z.id) ? { ...z, ...cleanPatch } : z);
+    const { doc: clean, errors } = sanitizeShippingDoc({ ...current, zones: nextZones });
+    if (errors.length) return jsonResponse({ ok: false, code: "SHIPPING_INVALID", errors,
+      message: errors[0] }, 400, corsHeaders);
+    const doc = { ...clean, version: Number(current.version || 0) + 1, source: "kontrol",
+      currency, updatedBy: user.email, updatedAt: new Date().toISOString() };
+    const saved = await writeShippingDoc(env, projectId, user, doc);
+    if (!saved.r2Saved && !saved.firestoreSaved) {
+      return jsonResponse({ ok: false, code: "SHIPPING_WRITE_FAILED",
+        message: "تعذرت كتابة إعدادات الشحن؛ لم يتغير شيء مؤكد." }, 502, corsHeaders);
+    }
+    await writeAuditLog(env, projectId, user, "settings.shipping.bulk",
+      { version: doc.version, updated: targets.length, patch: cleanPatch,
+        copyFromId: body.copyFromId || body.copyPriceFrom || "" }).catch(() => {});
+    return jsonResponse({ ok: true, version: doc.version, updated: targets.length,
+      ids: [...targetIds], patch: cleanPatch, currency,
+      via: saved.r2Saved ? "r2" : "firestore", firestoreSynced: saved.firestoreSaved,
+      summary: shippingSummary(doc) }, 200, { ...corsHeaders, "Cache-Control": "no-store" });
+  }
+  return jsonResponse({ ok: false, message: "مسار شحن غير معروف أو طريقة غير مدعومة." }, 404, corsHeaders);
+}
+
 function newOrderNumber(prefix) {
   const rand = crypto.randomUUID().replace(/-/g, "").slice(0, 10).toUpperCase();
   return `${prefix}-${new Date().toISOString().slice(0, 10).replace(/-/g, "")}-${rand}`;
@@ -5263,7 +5949,9 @@ async function createBookOrder(env, projectId, user, body, idempotencyKey) {
     if (prev && (prev.userId === user.uid || String(prev.userEmail || "").toLowerCase() === user.email)) {
       return { ok: true, orderId: earlyOrderId, orderNumber: prev.orderNumber || "", duplicate: true,
         items: prev.items || [], subtotal: money(prev.subtotal), discount: money(prev.discount),
-        shipping: money(prev.shipping || 0), total: money(prev.total), currency: prev.currency || "EGP", couponCode: prev.couponCode || "" };
+        shipping: money(prev.shipping || 0), shippingZone: prev.shippingZone || null,
+        shippingStatus: prev.shippingStatus || "", total: money(prev.total),
+        currency: prev.currency || "EGP", couponCode: prev.couponCode || "" };
     }
   }
   const rawItems = Array.isArray(body.items) ? body.items.slice(0, 50) : [];
@@ -5296,7 +5984,7 @@ async function createBookOrder(env, projectId, user, body, idempotencyKey) {
       items.push({
         id: bookId, type: "bundle", title: String(bnd.title || ""), unitPrice, qty,
         bookIds: Array.isArray(bnd.bookIds) ? bnd.bookIds.map(String).slice(0, 100) : [],
-        categoryId: "", branchId: "", category: "", branch: "",
+        categoryId: "", branchId: "", category: "", branch: "", weightKg: catalogWeightKg(bnd),
         image: safeHttpUrl(bnd.coverUrl || bnd.cover || "")
       });
       continue;
@@ -5316,7 +6004,7 @@ async function createBookOrder(env, projectId, user, body, idempotencyKey) {
       }
       items.push({
         id: bookId, type: "accessory", title: String(acc.title || ""), unitPrice, qty,
-        categoryId: "", branchId: "", category: "", branch: "",
+        categoryId: "", branchId: "", category: "", branch: "", weightKg: catalogWeightKg(acc),
         image: safeHttpUrl(acc.imageUrl || acc.image || "")
       });
       continue;
@@ -5336,7 +6024,7 @@ async function createBookOrder(env, projectId, user, body, idempotencyKey) {
       id: bookId, type: "book", title: String(book.title || ""), unitPrice, qty,
       categoryId: String(book.categoryId || ""), branchId: String(book.branchId || ""),
       category: String(book.category || book.categoryName || ""),
-      branch: String(book.branchName || book.branch || ""),
+      branch: String(book.branchName || book.branch || ""), weightKg: catalogWeightKg(book),
       image: safeHttpUrl(book.coverUrl || book.cover || book.imageUrl || book.image || "")
     });
   }
@@ -5345,7 +6033,35 @@ async function createBookOrder(env, projectId, user, body, idempotencyKey) {
   const couponInfo = await validateCoupon(env, projectId, user, couponPick.code, subtotal, items, "books",
     currencyCfg.baseCurrency, currencyCfg.baseSymbol);
   if (!couponInfo.ok) return couponInfo;
-  const shipping = resolvedShipping(currencyCfg).flat;
+  /* الشحن: مناطق خادمية عند إرسال عنوان أو requireZone أو تفعيل منطقة
+   * مضبوطة؛ وإلا الرسم الثابت القديم موسوماً بصراحة. مبلغ العميل يُتجاهل. */
+  const shipAddrIn = (body.shippingAddress && typeof body.shippingAddress === "object")
+    ? body.shippingAddress : customer;
+  const shipAddr = {
+    country: String(shipAddrIn.country || body.country || "").trim().slice(0, 60),
+    region: String(shipAddrIn.region || shipAddrIn.governorate || body.region || body.governorate || "").trim().slice(0, 120),
+    city: String(shipAddrIn.city || body.city || "").trim().slice(0, 120)
+  };
+  const shipFlags = await getFeatureFlags(projectId, user.token, false, env);
+  const shipDoc = await readShippingDoc(env, projectId, user.token);
+  const zonesActive = flagOn(shipFlags, "store.shipping_zones") &&
+    (shipDoc.requireZone === true || shippingSummary(shipDoc).enabled > 0 ||
+     Boolean(shipAddr.country || shipAddr.region || shipAddr.city));
+  let shipping, shippingZone = null, shippingStatus;
+  if (zonesActive) {
+    const qtyTotal = items.reduce((n, i) => n + i.qty, 0);
+    const weightKnown = items.every((i) => i.weightKg !== null && i.weightKg !== undefined);
+    const quote = computeShippingQuote(shipDoc, shipAddr, {
+      subtotal: money(Math.max(0, subtotal - couponInfo.discount)), qty: qtyTotal,
+      weightKg: weightKnown ? money(items.reduce((n, i) => n + i.weightKg * i.qty, 0)) : null });
+    if (!quote.ok) return { ok: false, status: quote.status || 422, code: quote.code, message: quote.message };
+    shipping = quote.amount; shippingZone = quote.zone;
+    shippingStatus = quote.free ? "free_above_threshold" : "zone_priced";
+  } else {
+    const legacy = resolvedShipping(currencyCfg);
+    shipping = legacy.flat;
+    shippingStatus = legacy.configured ? "legacy_flat" : "unconfigured_zero";
+  }
   const total = money(Math.max(0, subtotal - couponInfo.discount) + shipping);
   const payMode = await resolvePaymentMode(env, projectId, user, body.paymentMode);
   if (!payMode.ok) return payMode;
@@ -5357,7 +6073,8 @@ async function createBookOrder(env, projectId, user, body, idempotencyKey) {
     status: payMode.online ? "pending_payment" : "pending_whatsapp",
     paymentMode: payMode.mode,
     paymentStatus: "unpaid",
-    items, subtotal, discount: couponInfo.discount, shipping,
+    items, subtotal, discount: couponInfo.discount, shipping, shippingZone, shippingStatus,
+    shippingAddress: shipAddr,
     couponCode: couponInfo.discount > 0 ? couponInfo.coupon.code : "",
     total, currency: currencyCfg.baseCurrency, currencySymbol: currencyCfg.baseSymbol,
     fxSnapshot: fxSnapshot(currencyCfg),
@@ -5377,7 +6094,8 @@ async function createBookOrder(env, projectId, user, body, idempotencyKey) {
   await writeAuditLog(env, projectId, user, "orders.create",
     { orderId, subtotal, discount: couponInfo.discount, shipping, total, couponCode: payload.couponCode }).catch(() => {});
   return { ok: true, orderId, orderNumber: payload.orderNumber, items, subtotal,
-    discount: couponInfo.discount, shipping, total, currency: payload.currency, couponCode: payload.couponCode };
+    discount: couponInfo.discount, shipping, shippingZone, shippingStatus,
+    total, currency: payload.currency, couponCode: payload.couponCode };
 }
 
 async function createSubscriptionOrder(env, projectId, user, body, idempotencyKey) {
@@ -5776,7 +6494,14 @@ async function createPaypalPayment(env, projectId, user, body) {
         custom_id: paymentId,
         invoice_id: `${kind}:${orderId}`.slice(0, 127),
         description: kind === "subscription" ? "Safaqat Kitabiya subscription" : "Safaqat Kitabiya book order",
-        amount: { currency_code: charge.currency, value: charge.amount }
+        // الإجمالي خادمي شامل الشحن؛ التفصيل فقط عند تطابق عملة التحصيل
+        // مع عملة الطلب حتى لا تُختلق كسور تحويل لا تجمع للإجمالي.
+        amount: { currency_code: charge.currency, value: charge.amount,
+          ...(charge.currency === charge.baseCurrency && kind === "order" ? { breakdown: {
+            item_total: { currency_code: charge.currency,
+              value: money(Math.max(0, money(order.subtotal) - money(order.discount || 0))).toFixed(2) },
+            shipping: { currency_code: charge.currency, value: money(order.shipping || 0).toFixed(2) }
+          } } : {}) }
       }],
       payment_source: {
         paypal: {
@@ -6188,6 +6913,7 @@ function buildInvoiceData(kind, orderId, order, profile, customerEmail) {
     registeredAt: isoDate(profile?.createdAt) || "",
     accountUid: String(order.userId || profile?.uid || ""),
     items, subtotal, discount, shipping, total,
+    shippingZone: order.shippingZone || null, shippingStatus: order.shippingStatus || "",
     couponCode: String(order.couponCode || ""),
     status: String(order.status || "")
   };
@@ -8732,7 +9458,8 @@ function buildInvoicePdf(inv) {
   ops.push(`0.85 0.85 0.85 RG 1 w ${M} ${y + 14} m ${W - M} ${y + 14} l S`);
   row(`المجموع الفرعي (${currencyLabel(inv.currency)})`, inv.subtotal.toFixed(2));
   if (inv.discount > 0) row("الخصم", "-" + inv.discount.toFixed(2) + (inv.couponCode ? ` (${inv.couponCode})` : ""));
-  row("الشحن", money(inv.shipping || 0).toFixed(2));
+  row(inv.shippingZone?.name ? `الشحن (${String(inv.shippingZone.name).slice(0, 60)})` : "الشحن",
+    money(inv.shipping || 0).toFixed(2));
   newPageIfNeeded(30);
   text(`الإجمالي المستحق (${currencyLabel(inv.currency)})`, W - M, 14, "right", brand);
   text(inv.total.toFixed(2), M, 14, "left", brand);
@@ -8844,5 +9571,10 @@ export const __test = {
   readCurrencyConfig, expectedCharge, paypalConfig, feedPrice,
   PERMISSION_CATALOG, parseServiceAccount, fcmConfigured, buildFcmMessage,
   sanitizeFcmData, APP_NOTIFY_TOPIC,
-  isSubscriptionDocActive, validDeviceLimit, isValidDeviceId, publicDeviceList
+  isSubscriptionDocActive, validDeviceLimit, isValidDeviceId, publicDeviceList,
+  seedShippingZones, defaultShippingDoc, sanitizeShippingDoc, sanitizeShippingZone,
+  normalizePlace, normalizeCountryCode, matchShippingZone, computeShippingQuote,
+  publicShippingZone, shippingSummary, defaultFeedShippingZone, canManageShipping,
+  filterShippingZones, catalogWeightKg, readShippingDoc, getServiceAccountToken,
+  validSaEmail, validSaPrivateKey, ARAB_COUNTRIES, EGYPT_GOVERNORATES
 };

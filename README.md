@@ -1,4 +1,4 @@
-# جسر صفقات كتابية (safaqat-bridge) — v3.12
+# جسر صفقات كتابية (safaqat-bridge) — v3.13
 
 Cloudflare Worker + R2 + Firebase Auth (RS256). لا أسرار في الكود؛ الأسرار
 تُضبط في بيئة Worker فقط (انظر «التهيئة المطلوبة»).
@@ -61,19 +61,22 @@ Cloudflare Worker + R2 + Firebase Auth (RS256). لا أسرار في الكود�
   Meta قبل ظهور المنتجات في Shops.
 - TikTok Shop: حساب بائع مؤهل في بلد مدعوم ومراجعة TikTok؛ وYouTube
   Shopping: أهلية القناة وربط Merchant Center معتمد.
-- الخلاصات الحالية لا تحمل حقول شحن/ضريبة/إرجاع لكل منتج؛ تُضبط على مستوى
-  الحساب في كل منصة (أو تُضاف للخلاصة لاحقاً إن طلبتها منصة بعينها)،
+- الشحن في الخلاصات: `g:shipping` (Google/YouTube) وعمود `shipping`
+  بصيغة Meta يظهران فقط إن عيّنت الإدارة منطقة افتراضية مضبوطة ومفعلة
+  (`defaultZoneId`)؛ بلا ذلك لا سعر شحن مختلق في أي خلاصة. الضريبة
+  والإرجاع يُضبطان على مستوى حساب كل منصة. صفحات المتجر الحية المؤكدة:
+  `/privacy` و`/delete-account` فقط؛ لا صفحات شحن/إرجاع/شروط حية بعد
+  (404)، فلا تُربط في الخلاصات ولا تُدّعى، وإنشاؤها عمل متجر خارج الجسر.
   ولا يُدّعى لأي منصة اعتماد أو أهلية قبل صدورها منها فعلاً.
 
 ### شراء بحساب موثّق فقط (لا ضيف)
 - `POST /orders/create` — `{items:[{bookId,qty,type?}], couponCode?, customer:{name,phone,address}}`
   (`type`: `book` افتراضياً أو `bundle` أو `accessory`).
   السعر من `paperPrice`/`bundlePrice`/`price` والمخزون والخصم والشحن
-  خادمياً؛ أي سعر/إجمالي/خصم/شحن من العميل يُتجاهل. الشحن رسم ثابت
-  بعملة المتجر من إدارة العملة في الكنترول (للورقي فقط)؛
-  `SHIPPING_FLAT_EGP` في البيئة قيمة ابتدائية فقط إن غاب إعداد الكنترول،
-  وغيابهما = `shipping: 0`
-  صراحة في الطلب والفاتورة، ولا يُخترع رسم. الكوبون واحد فقط لكل طلب
+  خادمياً؛ أي سعر/إجمالي/خصم/شحن من العميل يُتجاهل. الشحن من مناطق
+  الشحن الخادمية أدناه عند إرسال `shippingAddress:{country,region,city}`
+  (أو حقولها داخل `customer`)، ويدخل إجمالي الطلب والفاتورة وPayPal
+  (الإجمالي الخادمي، وتفصيل `breakdown.shipping` عند تطابق العملتين). الكوبون واحد فقط لكل طلب
   (إرسال أكثر من رمز يُرفض `COUPON_STACKING_NOT_ALLOWED`)، ويدعم:
   نسبة/مبلغ، حداً أدنى، سقف خصم `maxDiscount`، بداية `startsAt` وانتهاء
   `expiresAt`، حداً إجمالياً `maxUses`، حداً لكل عميل `perCustomerLimit`
@@ -92,6 +95,48 @@ Cloudflare Worker + R2 + Firebase Auth (RS256). لا أسرار في الكود�
   `paymentMode:"paypal"` في الطلب/الاشتراك يجعل الحالة `pending_payment`
   ويُرفض 403 ما دام مفتاح الدفع الإلكتروني مطفأً؛ الافتراضي دفع عند
   الاستلام (`whatsapp_cod`) خلف مفتاح `payments.cod` المفعّل افتراضياً.
+
+### مناطق الشحن الخادمية (v3.13)
+مصدر الحقيقة `private/settings/shipping.json` في R2 الخاص بالجسر
+(كنمط الميزات/العملة)، و`settings/shipping` في Firestore نسخة مزامنة
+فقط عند توفر حساب خدمة أو قاعدة تسمح للمصرح. البذرة الافتراضية:
+**كل محافظات مصر الـ27 ومدنها/مراكزها الرئيسة، وكل الدول العربية
+الـ22 ومناطقها/محافظاتها** (الجزائر 58 ولاية مثلاً) — كلها
+`configured:false, enabled:false, price:0` صراحة حتى تُدخل الإدارة
+الأسعار؛ الصفر غير المضبوط لا يعني مجانياً أبداً، والمجاني قرار صريح
+(`configured:true + enabled:true + price:0`). نموذج المنطقة:
+`id,name,country,region,governorate?,city,price,freeAbove(null),perItem,
+perKg,etaDaysMin,etaDaysMax,enabled,blocked,configured,priority,note`
+بعملة المتجر الأساسية. `perItem` لكل قطعة إضافية بعد الأولى، و`perKg`
+لكل كغ من وزن الكتالوج المسجل (`weightKg`) — غياب الوزن مع `perKg`
+يرفض التسعيرة صراحة، و`freeAbove` مجاني عند بلوغ المجموع بعد الخصم.
+المطابقة أدق منطقة: مدينة > محافظة/منطقة > بلد > عام، ثم `priority`
+الأعلى؛ المنطقة الممنوعة الأخص تحجب، وغير المضبوطة تسقط للأوسع
+المضبوطة إن وجدت. مفاتيح إخفاء: `store.shipping_zones` (عام/إنفاذ)
+و`kontrol.shipping_zones` (قسم الكنترول)، مفعّلان افتراضياً.
+- `GET /shipping/config` — عام: المفعّل المضبوط غير الممنوع فقط + حالة
+  وملخص بذرة؛ فارغ صراحة قبل إدخال أي سعر.
+- `POST /shipping/quote` — `{country,region,city,items:[{id,qty,type?}]}`
+  يحسب خادمياً من الكتالوج (مجموع/شحن/وزن العميل يُتجاهل)؛ لا منطقة أو
+  ممنوعة أو غير مضبوطة = 422 برسالة عربية واضحة وكود مميز.
+- `GET /admin/shipping?q=&country=&region=&configured=&enabled=&blocked=&page=&pageSize=`
+  بحث/فلترة/ترقيم (مطور/إدارة/`settings.shipping_view`).
+- `PUT /admin/shipping` — استبدال كامل `{zones:[...],requireZone,defaultZoneId}`
+  أو إعدادات فقط `{requireZone,defaultZoneId}` (مطور/إدارة/`settings.shipping`)،
+  بسجل تدقيق `settings.shipping.update`.
+- `POST /admin/shipping/bulk` — تحرير جماعي: `{ids:[...]}` أو
+  `{filter:{q,country,region,configured,enabled,blocked}}` مع
+  `{patch:{price,freeAbove,perItem,perKg,etaDaysMin,etaDaysMax,enabled,blocked,priority,note}}`
+  أو نسخ سعر `{copyFromId}` (منطقة مضبوطة)؛ إدخال سعر يضبط `configured`
+  والتفعيل لا يحدث إلا صراحة. سجل تدقيق `settings.shipping.bulk`.
+- `POST /admin/shipping/test` — اختبار عنوان: المطابقة ومرشحوها والتسعيرة.
+إنفاذ الطلب: عند إرسال عنوان شحن أو `requireZone:true` أو وجود منطقة
+مضبوطة مفعلة واحدة على الأقل يُرفض الطلب الورقي بلا منطقة صالحة
+(422 عربي)؛ قبل ذلك يبقى الرسم الثابت القديم (إدارة العملة، ثم
+`SHIPPING_FLAT_EGP` ابتدائياً) موسوماً `shippingStatus: legacy_flat|
+unconfigured_zero` حتى لا ينقطع البيع أثناء إدخال الأسعار. الطلب يحفظ
+`shippingZone` لقطة و`shippingAddress`، والفاتورة تعرض الشحن والمنطقة،
+ومعاينة المنتج/الباكج تحمل `shippingDetails` فقط لمنطقة افتراضية مضبوطة.
 
 ### إدارة عملة المتجر الكاملة (2026-12-16)
 مصدر الحقيقة الواحد خادمياً: `private/settings/currency.json` في R2 الخاص
@@ -356,11 +401,24 @@ FCM HTTP v1 من سر بيئة Worker واحد `FIREBASE_SERVICE_ACCOUNT_JSON` (
    بدونهما تصدر الفاتورة وتُحفظ ولا تُرسل (`queued_provider`) — لا إرسال وهمي.
 2. **حساب خدمة Firebase** (للكتابة المميزة ومنع تجاوز العميل المباشر وإشعارات
    FCM): `FIREBASE_SERVICE_ACCOUNT_JSON` (Secret، JSON كامل — الأساس لإشعارات
-   التطبيق)، أو المتغيران المنفصلان القديمان `FIREBASE_SA_CLIENT_EMAIL` +
-   `FIREBASE_SA_PRIVATE_KEY` (Secret) للكتابة المميزة فقط.
+   التطبيق)، أو المتغيران المنفصلان `FIREBASE_SA_CLIENT_EMAIL` +
+   `FIREBASE_SA_PRIVATE_KEY` (كلاهما Secret) للكتابة المميزة فقط.
+   خطوات آمنة من حساب الدار نفسه (لا حسابات جديدة من الجسر ولا سر في كود/محادثة):
+   Firebase Console ← مشروع `safaqat-kitabiya` ← Project settings ←
+   Service accounts ← Generate new private key (ملف JSON يُحفظ عند الدار
+   ولا يُرفع لأي مستودع)؛ ثم Cloudflare ← Workers ← `safaqat-bridge` ←
+   Settings ← Variables and Secrets ← إضافة Secret باسم
+   `FIREBASE_SERVICE_ACCOUNT_JSON` ولصق محتوى الملف كاملاً، أو سرّين
+   منفصلين بقيمتي `client_email` و`private_key` من الملف نفسه (المفتاح
+   كما هو بسطوره أو بـ`\n` حرفية، والجسر يقبل الصورتين ويتحقق من شكله).
+   ثم Deploy/إعادة نشر الجسر والتحقق: `GET /health` يعيد
+   `serviceAccountConfigured:true` و`serviceAccountSource:"json"|"split"`
+   (قيم منطقية فقط، لا سر)، و`fcmConfigured:true` للـJSON فقط. عند
+   تسرب/تبديل: احذف المفتاح القديم من Firebase وأنشئ غيره وحدّث السر.
    بدونه يكتب الجسر بتوكن العميل، فيبقى منع الكتابة المباشرة رهن قواعد
    Firestore وحدها (انظر `firestore.rules.draft`). استثناء: مفاتيح
-   الميزات لا تحتاجه منذ v3.7 (تُحفظ في R2 الخاص بالجسر، انظر أعلاه).
+   الميزات ومناطق الشحن لا تحتاجه (تُحفظ في R2 الخاص بالجسر، ومزامنة
+   Firestore تتم تلقائياً متى وُجد).
 3. **PayPal** (لا تُفعَّل قبل اكتمالها + حساب الخدمة أعلاه):
    - `PAYPAL_CLIENT_ID` + `PAYPAL_CLIENT_SECRET` (Secret) من تطبيق
      developer.paypal.com (Sandbox أولاً للتجربة، ثم Live).
@@ -393,7 +451,7 @@ FCM HTTP v1 من سر بيئة Worker واحد `FIREBASE_SERVICE_ACCOUNT_JSON` (
 (واختيارياً `www.` مثلهما)، ثم أرسل الخريطة في Search Console وBing.
 
 ## اختبارات
-`node --test tests/*.mjs` — تشمل bridge وapp-notifications (FCM/صلاحية app.notify/تحديث) وprovider-config وinternal-alerts
+`node --test tests/*.mjs` — تشمل bridge وshipping (بذرة/مطابقة/جماعي/طلب/SA) وapp-notifications (FCM/صلاحية app.notify/تحديث) وprovider-config وinternal-alerts
 وseo-bundle وcurrency (معاينة/تطبيق/تراجع/صلاحيات/PayPal بسعر الكنترول)؛ محاكاة Firestore/R2/بريد/PayPal وJWT
 حقيقي: sitemap، كتالوج/تعاقدات، تسعير وكوبون ذرّي، اشتراك، دفع PayPal
 (رفض والمفتاح مطفأ، تحويل خادمي، منع تكرار، عدم تطابق مبلغ)، فاتورة PDF

@@ -1,0 +1,280 @@
+// مناطق الشحن + حساب الخدمة: وحدات ومحاكاة كاملة بلا أي كتابة حقيقية.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { generateKeyPairSync, sign } from "node:crypto";
+import worker, { __test } from "../_worker.js";
+
+const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+const jwk = { ...publicKey.export({ format: "jwk" }), kid: "ship-kid", alg: "RS256", use: "sig" };
+function token(uid, email) {
+  const enc = (o) => Buffer.from(JSON.stringify(o)).toString("base64url");
+  const unsigned = `${enc({ alg: "RS256", kid: "ship-kid" })}.${enc({
+    aud: "safaqat-kitabiya", iss: "https://securetoken.google.com/safaqat-kitabiya",
+    sub: uid, email, email_verified: true, exp: Math.floor(Date.now() / 1000) + 3600 })}`;
+  return `${unsigned}.${sign("sha256", Buffer.from(unsigned), privateKey).toString("base64url")}`;
+}
+const dev = token("d1", "rawialshamal@gmail.com");
+const cust = token("u1", "cust@example.com");
+const staffShip = token("s1", "shipstaff@example.com");
+
+const db = {
+  books: { b1: { title: "كتاب", authorName: "مؤلف", paperPrice: 100, paperStock: 5, published: true, weightKg: 0.5 } },
+  staff_accounts: { "shipstaff@example.com": { active: true, permissions: { "settings.shipping_view": true } } },
+  settings: {}, orders: {}, audit_logs: {}, users: {}, coupons: {}
+};
+function toFs(v) {
+  if (v === null || v === undefined) return { nullValue: null };
+  if (typeof v === "boolean") return { booleanValue: v };
+  if (typeof v === "number") return Number.isInteger(v) ? { integerValue: String(v) } : { doubleValue: v };
+  if (Array.isArray(v)) return { arrayValue: { values: v.map(toFs) } };
+  if (typeof v === "object") return { mapValue: { fields: Object.fromEntries(Object.entries(v).map(([k, x]) => [k, toFs(x)])) } };
+  return { stringValue: String(v) };
+}
+function fromFs(f) {
+  const out = {};
+  for (const [k, v] of Object.entries(f || {})) {
+    if ("stringValue" in v) out[k] = v.stringValue;
+    else if ("booleanValue" in v) out[k] = v.booleanValue;
+    else if ("integerValue" in v) out[k] = Number(v.integerValue);
+    else if ("doubleValue" in v) out[k] = v.doubleValue;
+    else if ("nullValue" in v) out[k] = null;
+    else if ("mapValue" in v) out[k] = fromFs(v.mapValue.fields);
+    else if ("arrayValue" in v) out[k] = (v.arrayValue.values || []).map((x) => fromFs({ x }).x);
+  }
+  return out;
+}
+let oauthAssertion = null;
+globalThis.fetch = async (input, init = {}) => {
+  const url = String(input);
+  if (url.includes("googleapis.com/service_accounts")) return Response.json({ keys: [jwk] });
+  if (url === "https://oauth2.googleapis.com/token") {
+    oauthAssertion = new URLSearchParams(init.body).get("assertion");
+    return Response.json({ access_token: "sa-mock-token", expires_in: 3600 });
+  }
+  const m = /firestore\.googleapis\.com\/v1\/projects\/[^/]+\/databases\/\(default\)\/documents(?::(\w+)|\/([^?]+))?(?:\?(.*))?$/.exec(url);
+  if (!m) return new Response("not mocked " + url, { status: 404 });
+  const [, action, pathRaw] = m;
+  const method = init.method || "GET";
+  if (action === "beginTransaction") return Response.json({ transaction: "tx1" });
+  if (action === "rollback") return Response.json({});
+  if (action === "commit") {
+    const { writes } = JSON.parse(init.body);
+    for (const w of writes) {
+      const p = w.update.name.split("/documents/")[1];
+      const i = p.indexOf("/"); const col = p.slice(0, i), id = decodeURIComponent(p.slice(i + 1));
+      if (w.currentDocument?.exists === false && db[col]?.[id]) {
+        return Response.json({ error: { status: "ALREADY_EXISTS" } }, { status: 409 });
+      }
+      db[col] = db[col] || {};
+      db[col][id] = { ...(db[col][id] || {}), ...fromFs(w.update.fields) };
+    }
+    return Response.json({});
+  }
+  const path = decodeURIComponent(pathRaw || "");
+  const parts = path.split("/");
+  if (method === "GET" && parts.length === 1) {
+    return Response.json({ documents: Object.entries(db[parts[0]] || {}).map(([id, data]) => ({
+      name: `projects/x/databases/(default)/documents/${parts[0]}/${id}`,
+      fields: Object.fromEntries(Object.entries(data).map(([k, v]) => [k, toFs(v)])) })) });
+  }
+  if (method === "GET") {
+    const doc = db[parts[0]]?.[parts.slice(1).join("/")];
+    if (!doc) return Response.json({ error: { status: "NOT_FOUND" } }, { status: 404 });
+    return Response.json({ name: path, fields: Object.fromEntries(Object.entries(doc).map(([k, v]) => [k, toFs(v)])) });
+  }
+  if (method === "PATCH") {
+    const id = parts.slice(1).join("/");
+    db[parts[0]] = db[parts[0]] || {};
+    db[parts[0]][id] = { ...(db[parts[0]][id] || {}), ...fromFs(JSON.parse(init.body).fields) };
+    return Response.json({ name: path });
+  }
+  if (method === "POST") {
+    const qs = new URLSearchParams(url.split("?")[1] || "");
+    const id = qs.get("documentId") || `auto${Object.keys(db[parts[0]] || {}).length + 1}`;
+    db[parts[0]] = db[parts[0]] || {};
+    if (db[parts[0]][id]) return Response.json({}, { status: 409 });
+    db[parts[0]][id] = fromFs(JSON.parse(init.body).fields);
+    return Response.json({ name: `projects/x/databases/(default)/documents/${parts[0]}/${id}` });
+  }
+  return Response.json({}, { status: 405 });
+};
+function makeBucket() {
+  const map = new Map();
+  return { map,
+    async get(k) { const v = map.get(k); return v === undefined ? null : { text: async () => v, body: v }; },
+    async put(k, v) { map.set(k, typeof v === "string" ? v : JSON.stringify(v)); },
+    async list() { return { objects: [...map.keys()].map((key) => ({ key })) }; },
+    async delete(k) { map.delete(k); } };
+}
+const bucket = makeBucket();
+const env = { FIREBASE_PROJECT_ID: "safaqat-kitabiya", SAFAQAT_BUCKET: bucket,
+  FIREBASE_SA_CLIENT_EMAIL: "bridge@example.iam.gserviceaccount.com",
+  FIREBASE_SA_PRIVATE_KEY: privateKey.export({ type: "pkcs8", format: "pem" }) };
+async function call(path, { method = "GET", tok = null, body = null, envOverride = null } = {}) {
+  const res = await worker.fetch(new Request(`https://api.safaqatkitabiya.com${path}`, {
+    method, headers: { "Content-Type": "application/json", Origin: "https://safaqatkitabiya.com",
+      ...(tok ? { Authorization: `Bearer ${tok}` } : {}) },
+    body: body === null ? undefined : JSON.stringify(body) }), envOverride || env, {});
+  return { status: res.status, data: await res.json().catch(() => ({})) };
+}
+
+test("بذرة: مصر 27 محافظة ومدنها وكل العرب، كلها غير مضبوطة", () => {
+  const zones = __test.seedShippingZones();
+  const sum = __test.shippingSummary({ zones });
+  assert.equal(sum.egyptGovernorates, 27);
+  assert.ok(sum.egyptCities >= 180, `egyptCities=${sum.egyptCities}`);
+  assert.equal(sum.countries, 22);
+  assert.ok(zones.length >= 450, `zones=${zones.length}`);
+  assert.ok(zones.every((z) => z.configured === false && z.enabled === false && z.price === 0 && !z.blocked));
+  assert.equal(new Set(zones.map((z) => z.id)).size, zones.length);
+  for (const code of ["EG","SA","AE","KW","QA","BH","OM","YE","IQ","SY","LB","JO","PS","DZ","MA","TN","LY","SD","MR","SO","DJ","KM"]) {
+    assert.ok(zones.some((z) => z.country === code && !z.region), code);
+    assert.ok(zones.some((z) => z.country === code && z.region), `${code} regions`);
+  }
+  assert.equal(zones.filter((z) => z.country === "DZ" && z.region).length, 58);
+});
+
+test("مطابقة أدق منطقة ثم priority، والممنوع يحجب، وغير المضبوط لا يسقط لمجاني", () => {
+  const base = __test.defaultShippingDoc();
+  const set = (id, patch) => { Object.assign(base.zones.find((z) => z.id === id), patch); };
+  const cairo = base.zones.find((z) => z.country === "EG" && z.region === "القاهرة" && !z.city);
+  const nasr = base.zones.find((z) => z.city === "مدينة نصر");
+  set("eg", { configured: true, enabled: true, price: 90 });
+  set(cairo.id, { configured: true, enabled: true, price: 60 });
+  // مدينة غير مضبوطة تسقط للمحافظة المضبوطة
+  let q = __test.computeShippingQuote(base, { country: "مصر", region: "القاهرة", city: "مدينة نصر" }, { subtotal: 100, qty: 1 });
+  assert.equal(q.amount, 60);
+  set(nasr.id, { configured: true, enabled: true, price: 40, perItem: 5, freeAbove: 500, etaDaysMin: 1, etaDaysMax: 2 });
+  q = __test.computeShippingQuote(base, { country: "EG", region: "القاهره", city: "مدينه نصر" }, { subtotal: 100, qty: 3 });
+  assert.equal(q.amount, 50); // 40 + 5×2 إضافية
+  q = __test.computeShippingQuote(base, { country: "EG", region: "القاهرة", city: "مدينة نصر" }, { subtotal: 500, qty: 3 });
+  assert.equal(q.amount, 0); assert.equal(q.free, true);
+  set(nasr.id, { blocked: true });
+  q = __test.computeShippingQuote(base, { country: "EG", region: "القاهرة", city: "مدينة نصر" }, { subtotal: 100, qty: 1 });
+  assert.equal(q.ok, false); assert.equal(q.code, "SHIPPING_ZONE_BLOCKED");
+  // بلد بلا ضبط: رسالة عربية لا صفر مجاني
+  const fresh = __test.defaultShippingDoc();
+  q = __test.computeShippingQuote(fresh, { country: "SA", region: "الرياض" }, { subtotal: 100, qty: 1 });
+  assert.equal(q.ok, false); assert.equal(q.code, "SHIPPING_NOT_CONFIGURED"); assert.match(q.message, /لم يُضبط/);
+  q = __test.computeShippingQuote(fresh, { country: "FR", region: "باريس" }, { subtotal: 100, qty: 1 });
+  assert.equal(q.code, "SHIPPING_ZONE_NOT_FOUND");
+  // perKg بلا وزن مسجل = رفض لا تخمين
+  set(nasr.id, { blocked: false, perKg: 10 });
+  q = __test.computeShippingQuote(base, { country: "EG", region: "القاهرة", city: "مدينة نصر" }, { subtotal: 100, qty: 1, weightKg: null });
+  assert.equal(q.code, "SHIPPING_WEIGHT_UNKNOWN");
+  q = __test.computeShippingQuote(base, { country: "EG", region: "القاهرة", city: "مدينة نصر" }, { subtotal: 100, qty: 1, weightKg: 2 });
+  assert.equal(q.amount, 60); // 40 + 10×2
+});
+
+test("تحقق: تفعيل غير مضبوط مرفوض، ومعرّف مكرر مرفوض", () => {
+  const bad = __test.sanitizeShippingDoc({ zones: [
+    { id: "eg", name: "مصر", country: "EG", price: 0, enabled: true, configured: false },
+    { id: "eg", name: "مكرر", country: "EG" }] });
+  assert.ok(bad.errors.length >= 2);
+});
+
+test("API: config عام فارغ، quote يرفض غير المضبوط ويتجاهل مبلغ العميل، إدارة وجماعي وبحث", async () => {
+  let r = await call("/shipping/config");
+  assert.equal(r.status, 200); assert.equal(r.data.configured, false); assert.equal(r.data.count, 0);
+  assert.ok(r.data.summary.total >= 450);
+  r = await call("/shipping/quote", { method: "POST", body: {
+    country: "EG", region: "القاهرة", city: "مدينة نصر",
+    items: [{ id: "b1", qty: 2 }], subtotal: 1, shipping: 0 } });
+  assert.equal(r.status, 422); assert.equal(r.data.code, "SHIPPING_NOT_CONFIGURED");
+  // إدارة بلا توكن / بصلاحية عرض فقط
+  r = await call("/admin/shipping"); assert.equal(r.status, 401);
+  r = await call("/admin/shipping?q=مدينة%20نصر", { tok: staffShip });
+  assert.equal(r.status, 200); assert.equal(r.data.total, 1);
+  const nasrId = r.data.zones[0].id;
+  r = await call("/admin/shipping/bulk", { method: "POST", tok: staffShip,
+    body: { ids: [nasrId], patch: { price: 40, enabled: true } } });
+  assert.equal(r.status, 403);
+  // بحث وفلترة وترقيم للمطور
+  r = await call("/admin/shipping?country=EG&configured=false&pageSize=5&page=2", { tok: dev });
+  assert.equal(r.status, 200); assert.equal(r.data.zones.length, 5); assert.ok(r.data.total > 200);
+  // جماعي: سعر + تفعيل صريح لمناطق مختارة، ونسخ سعر
+  r = await call("/admin/shipping/bulk", { method: "POST", tok: dev,
+    body: { ids: [nasrId], patch: { price: 40, perItem: 5, etaDaysMin: 1, etaDaysMax: 3, enabled: true } } });
+  assert.equal(r.status, 200); assert.equal(r.data.updated, 1);
+  assert.ok(bucket.map.has("private/settings/shipping.json"));
+  assert.ok(db.settings.shipping, "Firestore sync via SA mock");
+  assert.ok(Object.values(db.audit_logs).some((a) => a.action === "settings.shipping.bulk"));
+  const cairoZone = JSON.parse(bucket.map.get("private/settings/shipping.json"))
+    .zones.find((z) => z.country === "EG" && z.region === "القاهرة" && !z.city);
+  r = await call("/admin/shipping/bulk", { method: "POST", tok: dev,
+    body: { filter: { country: "EG", region: "الجيزة" }, copyFromId: nasrId, patch: { enabled: true } } });
+  assert.equal(r.status, 200); assert.ok(r.data.updated >= 17);
+  // quote الآن خادمي: 40 + 5 إضافية، ومجموع العميل الكاذب يُتجاهل
+  r = await call("/shipping/quote", { method: "POST", body: {
+    country: "مصر", region: "القاهرة", city: "مدينة نصر",
+    items: [{ id: "b1", qty: 2 }], subtotal: 99999, shipping: 0 } });
+  assert.equal(r.status, 200); assert.equal(r.data.shipping, 45);
+  assert.equal(r.data.subtotal, 200); assert.equal(r.data.total, 245);
+  // اختبار عنوان إداري
+  r = await call("/admin/shipping/test", { method: "POST", tok: dev,
+    body: { country: "EG", region: "القاهرة", city: "مدينة نصر" } });
+  assert.equal(r.status, 200); assert.equal(r.data.matchStatus, "ok");
+  assert.equal(r.data.matchedZone.id, nasrId);
+  // منطقة افتراضية للخلاصات عبر PUT إعدادات فقط
+  r = await call("/admin/shipping", { method: "PUT", tok: dev, body: { defaultZoneId: nasrId } });
+  assert.equal(r.status, 200); assert.equal(r.data.defaultZoneId, nasrId);
+  const doc = JSON.parse(bucket.map.get("private/settings/shipping.json"));
+  assert.equal(__test.defaultFeedShippingZone(doc).id, nasrId);
+  const xml = __test.buildMerchantXml(
+    [{ id: "b1", title: "كتاب", description: "وصف", link: "https://x/", image: "",
+       availability: "in_stock", price: 100, oldPrice: 0, brand: "دار", productType: "كتب",
+       isbn: "", currency: "EGP", weightKg: 0.5 }],
+    "https://safaqatkitabiya.com", "Google Merchant", __test.defaultFeedShippingZone(doc));
+  assert.match(xml, /<g:shipping>/); assert.match(xml, /<g:country>EG<\/g:country>/);
+  assert.match(xml, /40\.00 EGP/); assert.match(xml, /shipping_weight/);
+  const csv = __test.buildCatalogCsv(
+    [{ id: "b1", title: "كتاب", description: "وصف", availability: "out_of_stock", price: 100,
+       oldPrice: 0, link: "https://x/", image: "", brand: "دار", productType: "كتب", currency: "EGP" }],
+    "meta", __test.defaultFeedShippingZone(doc));
+  assert.match(csv, /out of stock/); assert.match(csv, /EG:القاهرة:/);
+});
+
+test("طلب: عنوان بلا سعر مضبوط يُرفض، وبسعر مضبوط يدخل الإجمالي والفاتورة", async () => {
+  const customer = { name: "عميل اختبار", phone: "01000000000", address: "شارع 1" };
+  let r = await call("/orders/create", { method: "POST", tok: cust, body: {
+    items: [{ bookId: "b1", qty: 1 }], customer, shipping: 0,
+    shippingAddress: { country: "SA", region: "الرياض", city: "" } } });
+  assert.equal(r.status, 422); assert.equal(r.data.code, "SHIPPING_NOT_CONFIGURED");
+  r = await call("/orders/create", { method: "POST", tok: cust, body: {
+    items: [{ bookId: "b1", qty: 2 }], customer, shipping: 0, total: 1,
+    shippingAddress: { country: "EG", region: "القاهرة", city: "مدينة نصر" } } });
+  assert.equal(r.status, 201, JSON.stringify(r.data));
+  assert.equal(r.data.shipping, 45); assert.equal(r.data.total, 245);
+  assert.equal(r.data.shippingStatus, "zone_priced");
+  assert.ok(r.data.shippingZone.id);
+  const stored = Object.values(db.orders)[0];
+  assert.equal(stored.shipping, 45); assert.equal(stored.total, 245);
+  const inv = __test.buildInvoiceData("order", r.data.orderId, stored, null, "cust@example.com");
+  assert.equal(inv.shipping, 45); assert.equal(inv.total, 245);
+  assert.equal(inv.shippingZone.id, r.data.shippingZone.id);
+});
+
+test("SA: تحقق الشكل، JWT موقّع بنطاق datastore، ولا سر في health", async () => {
+  assert.equal(__test.parseServiceAccount({ FIREBASE_SA_CLIENT_EMAIL: "x@y",
+    FIREBASE_SA_PRIVATE_KEY: "k" }), null);
+  assert.equal(__test.parseServiceAccount({ FIREBASE_SERVICE_ACCOUNT_JSON: "{فاسد" }), null);
+  const pem = privateKey.export({ type: "pkcs8", format: "pem" });
+  const sa = __test.parseServiceAccount({ FIREBASE_SA_CLIENT_EMAIL: "a@b.iam.gserviceaccount.com",
+    FIREBASE_SA_PRIVATE_KEY: pem.replace(/\n/g, "\\n") });
+  assert.equal(sa.source, "split");
+  oauthAssertion = null;
+  const tok = await __test.getServiceAccountToken(
+    { FIREBASE_SA_CLIENT_EMAIL: "fresh@example.iam.gserviceaccount.com", FIREBASE_SA_PRIVATE_KEY: pem });
+  assert.equal(tok, "sa-mock-token");
+  const claims = JSON.parse(Buffer.from(oauthAssertion.split(".")[1], "base64url").toString());
+  assert.equal(claims.iss, "fresh@example.iam.gserviceaccount.com");
+  assert.equal(claims.scope, "https://www.googleapis.com/auth/datastore");
+  assert.equal(claims.aud, "https://oauth2.googleapis.com/token");
+  const r = await call("/health");
+  assert.equal(r.data.serviceAccountConfigured, true);
+  assert.equal(r.data.serviceAccountSource, "split");
+  assert.equal(r.data.shippingZones, true);
+  assert.ok(!JSON.stringify(r.data).includes("PRIVATE KEY"));
+  const noSa = await call("/health", { envOverride: { FIREBASE_PROJECT_ID: "safaqat-kitabiya", SAFAQAT_BUCKET: bucket } });
+  assert.equal(noSa.data.serviceAccountConfigured, false);
+});

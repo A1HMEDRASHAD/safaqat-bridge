@@ -9,16 +9,18 @@ EMAIL_ENABLED = "true"
 INVOICE_FROM_EMAIL = "info@safaqatkitabiya.com"
 NOTIFY_FROM_EMAIL = "info@safaqatkitabiya.com"
 TEST_NOTIFY_EMAIL = "rawialshamal@gmail.com"
+STORE_ORIGIN = "https://safaqatkitabiya.com"
 
 [[r2_buckets]]
 binding = "SAFAQAT_BUCKET"
 bucket_name = "safaqat-files"
-STORE_ORIGIN = "https://safaqatkitabiya.com"
 # أسرار تُضبط في بيئة Cloudflare فقط، لا هنا: PROVIDER_CONFIG_ENCRYPTION_KEY (32+ حرفاً،
 # لتشفير أسرار بطاقة المطور في الكنترول) / RESEND_API_KEY / BREVO_API_KEY /
-# MAILJET_API_KEY / MAILJET_SECRET_KEY / MAIL_WEBHOOK_TOKEN / WHATSAPP_TOKEN /
+# MAILJET_API_KEY / MAILJET_SECRET_KEY / MAIL_WEBHOOK_TOKEN /
 # FIREBASE_SERVICE_ACCOUNT_JSON (FCM + حساب خدمة) / FIREBASE_SA_CLIENT_EMAIL /
 # FIREBASE_SA_PRIVATE_KEY / PAYPAL_CLIENT_SECRET
+# مناطق الشحن تُدار من الكنترول عبر الجسر (R2 الخاص)؛ لا متغير بيئة لها.
+# واتساب يدوي فقط بقرار الإدارة: لا WHATSAPP_TOKEN ولا API.
 # ومتغيرات PayPal: PAYPAL_CLIENT_ID / PAYPAL_MODE / PAYPAL_EGP_PER_USD (انظر README)
 # بريد قابل للتبديل من البيئة: EMAIL_PROVIDER=auto|resend|brevo|mailjet|webhook|none
 # وEMAIL_ENABLED=false إيقاف فوري، وEMAIL_DAILY_LIMIT/EMAIL_MONTHLY_LIMIT حدود.
