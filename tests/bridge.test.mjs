@@ -35,7 +35,7 @@ const db = {
     c1: { title: "تعاقد جديد", summary: "ملخص", body: "نص", status: "published", authorId: "a1", authorName: "مؤلف الاختبار", bookId: "b1", bookTitle: "كتاب الاختبار", announcedAt: "2026-12-10" },
     c2: { title: "مسودة تعاقد", summary: "سري", status: "draft" }
   },
-  settings: { features: { version: 1, flags: { "contracts.tab": { on: true }, "store.checkout": { on: true }, "store.guest_checkout": { on: true } } } },
+  settings: { features: { version: 1, flags: { "contracts.tab": { on: true }, "kontrol.contracts": { on: true }, "store.invoice_email": { on: true }, "store.checkout": { on: true }, "store.guest_checkout": { on: true } } } },
   coupons: { SAVE10: { type: "percent", value: 10, scope: "all", active: true, usedCount: 0, maxUses: 100 } },
   packages: { p1: { name: "VIP شهري", price: 200, durationDays: 30, maxDevices: 3, active: true } },
   users: { u1: { uid: "u1", email: "cust@example.com", displayName: "عميل الاختبار", createdAt: "2026-01-15T00:00:00Z" } },
@@ -386,7 +386,9 @@ test("دفع PayPal: مطفأ افتراضياً يرفض فعلياً، وبع�
   const sub2Pay = await (await call("/payments/paypal/create", json(cust, { kind: "subscription", orderId: sub2.orderId }), payEnv)).json();
   const sub2Cap = await call("/payments/paypal/capture", json(cust, { kind: "subscription", orderId: sub2.orderId, paypalOrderId: sub2Pay.paypalOrderId }), payEnv);
   assert.equal(sub2Cap.status, 200);
-  assert.equal(db.subscription_orders[sub2.orderId].status, "paid");
+  assert.equal(db.subscription_orders[sub2.orderId].status, "activated");
+  assert.equal(db.subscriptions["cust@example.com"].status, "active");
+  assert.ok(Date.parse(db.subscriptions["cust@example.com"].expiresAt) > Date.now());
 
   // الدفع عند الاستلام باقٍ بجانب الإلكتروني
   const cod = await (await call("/orders/create", json(cust, {
@@ -460,7 +462,8 @@ test("مفاتيح الميزات: تبديل للمطور فقط", async () => 
   // مفاتيح أقسام المتجر والإشعارات العامة من سجل الكنترول مقبولة لا «مجهولة»
   assert.equal((await call("/admin/features", json(dev, { key: "store.section.reviews", on: false }))).status, 200);
   assert.equal(db.settings.features.flags["store.section.reviews"].on, false);
-  // خريطة كاملة من الكنترول: تُحفظ مفاتيحها، والمجهول يُسقط، والضيف يُفرض مطفأً
+  // خريطة عميل كاملة تُتجاهل: حالة الخادم هي الحقيقة، فلا يقلب تبديلٌ
+  // واحد مفاتيح أخرى بقيم قديمة، والضيف يبقى مطفأً والمجهول غائباً
   const full = await call("/admin/features", json(dev, {
     key: "kontrol.inventory", on: true,
     flags: {
@@ -472,7 +475,7 @@ test("مفاتيح الميزات: تبديل للمطور فقط", async () => 
   }));
   assert.equal(full.status, 200);
   assert.equal(db.settings.features.flags["kontrol.inventory"].on, true);
-  assert.equal(db.settings.features.flags["store.section.reviews"].on, true);
+  assert.equal(db.settings.features.flags["store.section.reviews"].on, false);
   assert.equal(db.settings.features.flags["store.guest_checkout"].on, false);
   assert.equal(db.settings.features.flags["unknown.key"], undefined);
   // الحفظ في R2 الخاص بالجسر (بلا سر حساب خدمة في env الاختبار) والقراءة منه
@@ -681,4 +684,31 @@ test("تفضيلات/تسويقي/جماعي/اختبار مطور: حدود ص�
   const testSend = await (await call("/notifications/test", json(dev, { channel: "email" }),
     { ...env, TEST_NOTIFY_EMAIL: "dev-test@example.com" })).json();
   assert.equal(testSend.status, "queued_provider"); // لا مزود بريد في هذه البيئة
+});
+
+test("إصلاحات تدقيق: حارس آخر دفع، مفتاح تلقائي رئيسي، افتراضيات إدارة، مساعد كنترول", async () => {
+  // افتراضيات الإدارة بلا محاسبة/منح/مفاتيح
+  const defaults = __test.adminDefaultPermissions();
+  assert.equal(defaults["orders.view"], true);
+  assert.equal(defaults["accounting.view"], undefined);
+  assert.equal(defaults["access.grant"], undefined);
+  assert.equal(defaults["features.toggle"], undefined);
+  // لا إطفاء لآخر وسيلة دفع فعّالة (PayPal غير مهيأ في env الأساسي)
+  const codOff = await call("/admin/features", json(dev, { key: "payments.cod", on: false }));
+  assert.equal(codOff.status, 409);
+  assert.equal((await codOff.json()).code, "LAST_PAYMENT_METHOD");
+  // المفتاح الرئيسي للتحديثات التلقائية يفرضه الجسر
+  assert.equal((await call("/admin/features", json(dev, { key: "notifications.auto", on: false }))).status, 200);
+  const ev = await (await call("/notifications/event", json(notifyStaff, {
+    kind: "order", orderId: "o1", event: "shipped"
+  }))).json();
+  assert.equal(ev.skipped, true);
+  assert.equal(ev.reason, "auto_disabled");
+  assert.equal((await call("/admin/features", json(dev, { key: "notifications.auto", on: true }))).status, 200);
+  // مساعد الكنترول: بلا توكن فريق يُرفض، وسياق عام لا يُحقن
+  const noAuth = await call("/ai/chat", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ message: "وين الرواتب؟", mode: "kontrol", context: "سر" })
+  });
+  assert.equal(noAuth.status, 403);
 });
