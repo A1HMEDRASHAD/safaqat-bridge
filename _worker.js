@@ -820,25 +820,27 @@ export default {
           // (النموذج قد لا يكون متاحاً لهذا المفتاح/الحصة، فنجرّب التالي عند خطأ نموذج/حصة فقط)
           const models = configuredModel.startsWith("gemini")
             ? [configuredModel]
-            : ["gemini-2.0-flash", "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-flash-latest"];
+            : ["gemini-2.5-flash-lite", "gemini-2.0-flash-lite", "gemini-flash-lite-latest", "gemini-2.5-flash", "gemini-2.0-flash"];
           let upstreamStatus = 0;
           let lastModel = models[models.length - 1];
+          const attempts = [];
           for (const model of models) {
             lastModel = model;
-            const generationConfig = { maxOutputTokens: 800 };
+            const generationConfig = { maxOutputTokens: 500 };
             if (model.includes("2.5")) generationConfig.thinkingConfig = { thinkingBudget: 0 };
             const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
               method: "POST",
               headers: { "x-goog-api-key": apiKey, "Content-Type": "application/json" },
-              signal: AbortSignal.timeout(25000),
+              signal: AbortSignal.timeout(15000),
               body: JSON.stringify({
                 systemInstruction: { parts: [{ text: systemPrompt }] },
                 contents: [{ role: "user", parts: [{ text: message }] }],
                 generationConfig
               })
             }).catch(() => null);
-            if (!res) { upstreamStatus = 0; continue; }
+            if (!res) { upstreamStatus = 0; attempts.push({ model, status: 0 }); continue; }
             upstreamStatus = res.status;
+            attempts.push({ model, status: res.status });
             const data = await res.json().catch(() => ({}));
             if (res.ok) {
               const reply = (data?.candidates?.[0]?.content?.parts || []).map((part) => String(part?.text || "")).join("").trim();
@@ -850,7 +852,7 @@ export default {
               || (res.status === 400 && /model|not found|not supported/i.test(upstreamMessage) && !/api key/i.test(upstreamMessage));
             if (!modelOrQuotaError) break;
           }
-          return jsonResponse({ ok: false, code: "AI_UPSTREAM", upstreamStatus, model: lastModel }, 502, corsHeaders);
+          return jsonResponse({ ok: false, code: "AI_UPSTREAM", upstreamStatus, model: lastModel, attempts }, 502, corsHeaders);
         }
         const base = String(env.AI_BASE_URL || "https://api.openai.com/v1").replace(/\/+$/, "");
         const res = await fetch(base + "/chat/completions", {
