@@ -170,7 +170,10 @@ export default {
         const match = cookie.match(/(?:^|;\s*)safaqat_session=([^;]+)/);
         const sessionUser = match ? await requireFirebaseUser(request, projectId, decodeURIComponent(match[1])) : null;
         if (!sessionUser) return jsonResponse({ ok: false, user: null }, 401, { ...corsHeaders, "Cache-Control": "no-store" });
-        return jsonResponse({ ok: true, user: { uid: sessionUser.uid, email: sessionUser.email, name: sessionUser.name || "", photo: sessionUser.photo || "" } },
+        const profile = await fetchFirestoreDoc(`users/${encodeURIComponent(sessionUser.uid)}`, sessionUser.token, projectId).catch(() => null);
+        const ap = (profile && profile.assistantPrefs) || {};
+        return jsonResponse({ ok: true, user: { uid: sessionUser.uid, email: sessionUser.email, name: sessionUser.name || "", photo: sessionUser.photo || "" },
+          assistant: { persona: ap.persona === "rawi" ? "rawi" : "mai", visible: ap.visible !== false } },
           200, { ...corsHeaders, "Cache-Control": "no-store" });
       }
 
@@ -2197,9 +2200,9 @@ const FEATURE_CATALOG = {
   "notifications.auto_whatsapp": { scope: "kontrol", label: "إشعارات واتساب تلقائية عند تغير الحالة", def: true },
   "notifications.bulk": { scope: "kontrol", label: "إرسال تحديثات جماعي", def: false },
   "notifications.auto": { scope: "kontrol", label: "تحديثات تلقائية عند تغير الحالة", def: true },
-  "kontrol.attendance": { scope: "kontrol", label: "الحضور والإجازات", def: false },
-  "kontrol.tasks": { scope: "kontrol", label: "المهام والإشعارات الداخلية", def: false },
-  "kontrol.reports": { scope: "kontrol", label: "تقارير المؤسسة", def: false },
+  "kontrol.attendance": { scope: "kontrol", label: "الحضور والإجازات", def: true },
+  "kontrol.tasks": { scope: "kontrol", label: "المهام والإشعارات الداخلية", def: true },
+  "kontrol.reports": { scope: "kontrol", label: "تقارير المؤسسة", def: true },
   "kontrol.assistant": { scope: "kontrol", label: "مساعد الكنترول الذكي", def: true },
   // أقسام المتجر القائمة: مفاتيحها في سجل الكنترول، فيجب أن يقبل الجسر تبديلها
   "store.section.paperBooks": { scope: "public", label: "قسم الكتب الورقية", def: true },
