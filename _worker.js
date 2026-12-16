@@ -1,6 +1,6 @@
 /**
  * ============================================================================
- * Safaqat Bridge v3.8 — الجسر السحابي الموحّد لدار صفقات كتابية ومنصة «ص»
+ * Safaqat Bridge v3.9 — الجسر السحابي الموحّد لدار صفقات كتابية ومنصة «ص»
  * v3.7: مفاتيح الميزات تُحفظ في R2 الخاص بالجسر بعد تحقق المطور خادمياً،
  * فلا تتوقف على سر حساب خدمة Firebase ولا على قاعدة Firestore منشورة.
  * v3.6: مركز تحديثات عملاء (بريد/واتساب/داخل الحساب/سجل/قوالب/رابط فاتورة موقّع).
@@ -124,6 +124,20 @@ export default {
         }
 
         const connected = Boolean(bucket && r2Connected);
+        // حالة المزودين من الإعداد المحفوظ المشفر أو البيئة (قيم منطقية فقط)
+        const healthProviders = await loadProviderConfig(env)
+          .then((pc) => ({
+            email: notifyEmailConfigured(env, null, pc),
+            whatsapp: notifyWhatsappConfigured(env, pc),
+            encryption: pc.encryption.configured,
+            secretsStored: pc.encryption.secretsStored
+          }))
+          .catch(() => ({
+            email: notifyEmailConfigured(env, null, null),
+            whatsapp: notifyWhatsappConfigured(env, null),
+            encryption: Boolean(providerEncryptionSecret(env)),
+            secretsStored: false
+          }));
         if (request.method === "HEAD") {
           return new Response(null, { status: connected ? 200 : 503, headers: corsHeaders });
         }
@@ -132,7 +146,7 @@ export default {
           {
             ok: true,
             service: "safaqat-bridge",
-            version: "3.8",
+            version: "3.9",
             // هل أسرار PayPal وسعر التحويل مهيأة في البيئة (بلا قيم)
             // هل سر حساب خدمة Firebase مهيأ (قيمة منطقية فقط، بلا أي سر).
             // لم يعد شرطاً لمفاتيح الميزات: مصدرها R2 الخاص بالجسر (أدناه)،
@@ -150,17 +164,12 @@ export default {
             serverOrders: true,
             invoicePdf: true,
             // لا تُكشف قيم الأسرار؛ فقط هل مزود البريد مهيأ
-            invoiceEmailConfigured: Boolean(
-              (env?.RESEND_API_KEY && env?.INVOICE_FROM_EMAIL) ||
-                (env?.MAIL_WEBHOOK_URL && env?.MAIL_WEBHOOK_TOKEN)
-            ),
-            // مركز تحديثات العملاء v3.6: تهيئة فقط بلا قيم أسرار
-            notificationsConfigured: Boolean(
-              (env?.RESEND_API_KEY && (env?.NOTIFY_FROM_EMAIL || env?.INVOICE_FROM_EMAIL)) ||
-                (env?.MAIL_WEBHOOK_URL && env?.MAIL_WEBHOOK_TOKEN) ||
-                (env?.WHATSAPP_TOKEN && env?.WHATSAPP_PHONE_NUMBER_ID)
-            ),
-            whatsappConfigured: Boolean(env?.WHATSAPP_TOKEN && env?.WHATSAPP_PHONE_NUMBER_ID),
+            invoiceEmailConfigured: healthProviders.email,
+            // مركز تحديثات العملاء: تهيئة فقط بلا قيم أسرار (محفوظ مشفر أو بيئة)
+            notificationsConfigured: healthProviders.email || healthProviders.whatsapp,
+            whatsappConfigured: healthProviders.whatsapp,
+            providerEncryptionConfigured: healthProviders.encryption,
+            providerSecretsStored: healthProviders.secretsStored,
             invoiceLinkConfigured: String(env?.NOTIFY_LINK_SECRET || "").length >= 16,
             r2Connected,
             bucketBound: Boolean(bucket),
@@ -3767,38 +3776,22 @@ async function sendInvoiceEmail(env, invoice, pdfBytes) {
     "شاكرين ثقتكم بالدار،",
     "دار صفقات كتابية للنشر والتوزيع"
   ].join("\n");
-  const html = buildBrandedEmailHtml(subject, text);
   const attachment = {
     filename: `safaqat-invoice-${invoice.number}.pdf`,
     content: bytesToBase64(pdfBytes)
   };
-  // مزود 1: Resend (سر RESEND_API_KEY + INVOICE_FROM_EMAIL في بيئة Worker)
-  if (env?.RESEND_API_KEY && env?.INVOICE_FROM_EMAIL) {
-    const res = await fetch("https://api.resend.com/emails", {
-      method: "POST",
-      headers: { Authorization: `Bearer ${env.RESEND_API_KEY}`, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        from: brandedFrom(env.INVOICE_FROM_EMAIL), reply_to: EMAIL_BRAND.fromEmail,
-        to: [invoice.customerEmail], subject, text, html, attachments: [attachment]
-      })
-    }).catch(() => null);
-    if (res && res.ok) return { status: "sent", message: "أُرسلت الفاتورة إلى بريد العميل." };
-    return { status: "failed", message: "رفض مزود البريد الإرسال؛ الفاتورة محفوظة ويمكن إعادة المحاولة." };
+  // كل مزودي البريد (Resend/Brevo/Mailjet/Webhook) عبر مسار واحد بحصة وطابور
+  const outcome = await dispatchNotificationEmail(env, null, {
+    to: invoice.customerEmail, subject, body: text, attachment
+  }).catch(() => ({ status: "failed", error: "email_provider_unreachable" }));
+  if (outcome.status === "sent") return { status: "sent", message: "أُرسلت الفاتورة إلى بريد العميل." };
+  if (outcome.status === "queued_provider") {
+    return {
+      status: "queued_provider",
+      message: "صدرت الفاتورة وحُفظت خاصة، والإرسال في طابور المزود حتى يهيئ المطور مزود بريد من بطاقة إعداد المزودين في الكنترول (مركز تحديثات العملاء > الإعدادات التلقائية) أو من بيئة Worker."
+    };
   }
-  // مزود 2: Webhook بريد عام (سر MAIL_WEBHOOK_TOKEN)
-  if (env?.MAIL_WEBHOOK_URL && env?.MAIL_WEBHOOK_TOKEN) {
-    const res = await fetch(String(env.MAIL_WEBHOOK_URL), {
-      method: "POST",
-      headers: { Authorization: `Bearer ${env.MAIL_WEBHOOK_TOKEN}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ from: brandedFrom(env.INVOICE_FROM_EMAIL), fromName: EMAIL_BRAND.name, replyTo: EMAIL_BRAND.fromEmail, to: invoice.customerEmail, subject, text, html, attachments: [attachment] })
-    }).catch(() => null);
-    if (res && res.ok) return { status: "sent", message: "أُرسلت الفاتورة إلى بريد العميل." };
-    return { status: "failed", message: "فشل Webhook البريد؛ الفاتورة محفوظة ويمكن إعادة المحاولة." };
-  }
-  return {
-    status: "queued_provider",
-    message: "صدرت الفاتورة وحُفظت خاصة، والإرسال بانتظار سر مزود بريد في بيئة Worker (RESEND_API_KEY + INVOICE_FROM_EMAIL أو MAIL_WEBHOOK_URL + MAIL_WEBHOOK_TOKEN)."
-  };
+  return { status: "failed", message: "رفض مزود البريد الإرسال؛ الفاتورة محفوظة ويمكن إعادة المحاولة." };
 }
 
 function bytesToBase64(bytes) {
@@ -3815,7 +3808,8 @@ function bytesToBase64(bytes) {
  * v3.6: مركز تحديثات العملاء — بريد + واتساب + إشعار داخل الحساب + سجل
  * القوالب الافتراضية في الكود وتُجاوز من settings/notification_templates،
  * وإعدادات الأحداث/القنوات في settings/notification_settings (غير سرية).
- * الأسرار في بيئة Worker فقط؛ غياب مزود = queued_provider بلا ادعاء إرسال.
+ * الأسرار في بيئة Worker أو مشفرة AES-GCM في R2 الخاص (بطاقة المطور)؛
+ * غياب مزود = queued_provider بلا ادعاء إرسال.
  * ========================================================================== */
 
 const NOTIFICATION_TEMPLATE_KEYS = [
@@ -3914,7 +3908,7 @@ function defaultNotificationSettings() {
   return {
     storeName: "دار صفقات كتابية للنشر والتوزيع",
     supportEmail: OFFICIAL_SUPPORT_EMAIL,
-    emailProvider: "auto", // auto | resend | webhook (اختيار غير سري)
+    emailProvider: "auto", // auto | resend | brevo | mailjet | webhook (اختيار غير سري)
     whatsappMode: "auto", // auto | template | text
     events
   };
@@ -3928,7 +3922,7 @@ function sanitizeNotificationSettings(raw) {
   }
   // إعداد واحد رسمي: أي support@ قديم في الإعدادات يُوحَّد إلى info@
   out.supportEmail = OFFICIAL_SUPPORT_EMAIL;
-  if (["auto", "resend", "webhook"].includes(raw.emailProvider)) out.emailProvider = raw.emailProvider;
+  if (["auto", "resend", "brevo", "mailjet", "webhook"].includes(raw.emailProvider)) out.emailProvider = raw.emailProvider;
   if (["auto", "template", "text"].includes(raw.whatsappMode)) out.whatsappMode = raw.whatsappMode;
   if (raw.events && typeof raw.events === "object") {
     for (const key of NOTIFICATION_TEMPLATE_KEYS) {
@@ -4076,17 +4070,276 @@ function eventTemplateKey(event) {
   return aliases[e] || null;
 }
 
-function notifyEmailConfigured(env, settings) {
-  const resend = Boolean(env?.RESEND_API_KEY && (env?.NOTIFY_FROM_EMAIL || env?.INVOICE_FROM_EMAIL));
-  const webhook = Boolean(env?.MAIL_WEBHOOK_URL && env?.MAIL_WEBHOOK_TOKEN);
-  const choice = settings?.emailProvider || "auto";
-  if (choice === "resend") return resend;
-  if (choice === "webhook") return webhook;
-  return resend || webhook;
+/* ============================================================================
+ * إعداد مزودي واتساب والبريد (بطاقة المطور في الكنترول)
+ * - الإعداد غير السري (معرّفات/قوالب/مفاتيح تشغيل/حصص) في R2 الخاص بالجسر:
+ *   private/settings/provider-config.json (لا يُخدم علناً أبداً).
+ * - الأسرار (توكن واتساب/مفاتيح البريد/verify/app secret) لا تُحفظ إلا
+ *   مشفرة AES-GCM-256 في private/settings/provider-secrets.enc.json،
+ *   بمفتاح مشتق من سر بيئة Worker واحد: PROVIDER_CONFIG_ENCRYPTION_KEY
+ *   (32 حرفاً فأكثر). بلا هذا السر يُرفض حفظ أي سر رفضاً صريحاً،
+ *   ولا يُكتب نص مكشوف في R2/Firestore/الكود/السجلات أبداً.
+ * - لا يعود أي سر للواجهة: فقط configured/source/last4 مقنّعة.
+ * - الإعداد المحفوظ يتقدم على متغيرات البيئة القديمة، وهي تبقى بديلاً.
+ * ========================================================================== */
+
+const PROVIDER_CONFIG_R2_KEY = "private/settings/provider-config.json";
+const PROVIDER_SECRETS_R2_KEY = "private/settings/provider-secrets.enc.json";
+const EMAIL_USAGE_R2_KEY = "private/settings/email-usage.json";
+const PROVIDER_ENCRYPTION_ENV = "PROVIDER_CONFIG_ENCRYPTION_KEY";
+const PROVIDER_SECRET_FIELDS = [
+  "whatsappToken", "whatsappVerifyToken", "whatsappAppSecret",
+  "resendApiKey", "brevoApiKey", "mailjetApiKey", "mailjetSecretKey",
+  "mailWebhookToken"
+];
+const EMAIL_PROVIDER_IDS = ["resend", "brevo", "mailjet", "mail_webhook"];
+// حدود الخطة المجانية الافتراضية (تُجاوز من بطاقة المطور؛ 0 = افتراضي المزود)
+const EMAIL_PROVIDER_DEFAULT_LIMITS = {
+  resend: { daily: 100, monthly: 3000 },
+  brevo: { daily: 300, monthly: 9000 },
+  mailjet: { daily: 200, monthly: 6000 },
+  mail_webhook: { daily: 0, monthly: 0 }
+};
+
+function defaultProviderConfig() {
+  return {
+    whatsapp: {
+      enabled: true, phoneNumberId: "", wabaId: "",
+      templateName: "", templateLang: "ar", templates: {},
+      templateIncludesInvoiceLink: false, apiVersion: ""
+    },
+    email: {
+      enabled: true, provider: "auto", fromEmail: "",
+      dailyLimit: 0, monthlyLimit: 0, mailWebhookUrl: ""
+    }
+  };
 }
-function notifyWhatsappConfigured(env) {
-  return Boolean(env?.WHATSAPP_TOKEN && env?.WHATSAPP_PHONE_NUMBER_ID);
+
+function sanitizeProviderConfig(raw) {
+  const out = defaultProviderConfig();
+  if (!raw || typeof raw !== "object") return out;
+  const w = raw.whatsapp && typeof raw.whatsapp === "object" ? raw.whatsapp : {};
+  const digits = (v, max) => String(v || "").replace(/\D/g, "").slice(0, max);
+  const tplName = (v) => String(v || "").trim().toLowerCase().replace(/[^a-z0-9_]/g, "").slice(0, 120);
+  out.whatsapp.enabled = w.enabled !== false;
+  out.whatsapp.phoneNumberId = digits(w.phoneNumberId, 32);
+  out.whatsapp.wabaId = digits(w.wabaId, 32);
+  out.whatsapp.templateName = tplName(w.templateName);
+  out.whatsapp.templateLang = /^[a-z]{2}(_[A-Z]{2})?$/.test(String(w.templateLang || ""))
+    ? String(w.templateLang) : "ar";
+  out.whatsapp.templateIncludesInvoiceLink = w.templateIncludesInvoiceLink === true;
+  out.whatsapp.apiVersion = /^v\d+\.\d+$/.test(String(w.apiVersion || "")) ? String(w.apiVersion) : "";
+  if (w.templates && typeof w.templates === "object") {
+    for (const key of NOTIFICATION_TEMPLATE_KEYS) {
+      const name = tplName(w.templates[key]);
+      if (name) out.whatsapp.templates[key] = name;
+    }
+  }
+  const e = raw.email && typeof raw.email === "object" ? raw.email : {};
+  out.email.enabled = e.enabled !== false;
+  out.email.provider = ["auto", "resend", "brevo", "mailjet", "webhook"].includes(e.provider)
+    ? e.provider : "auto";
+  const from = String(e.fromEmail || "").trim().toLowerCase();
+  out.email.fromEmail = isValidEmail(from) ? from.slice(0, 160) : "";
+  const lim = (v) => Math.min(1000000, Math.max(0, Math.floor(Number(v) || 0)));
+  out.email.dailyLimit = lim(e.dailyLimit);
+  out.email.monthlyLimit = lim(e.monthlyLimit);
+  const hook = String(e.mailWebhookUrl || "").trim();
+  out.email.mailWebhookUrl = /^https:\/\/[^\s<>"]+$/.test(hook) ? hook.slice(0, 500) : "";
+  return out;
 }
+
+function providerEncryptionSecret(env) {
+  const s = String(env?.[PROVIDER_ENCRYPTION_ENV] || "");
+  return s.length >= 32 ? s : "";
+}
+
+async function providerCryptoKey(env) {
+  const secret = providerEncryptionSecret(env);
+  if (!secret) return null;
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(secret));
+  return crypto.subtle.importKey("raw", digest, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+}
+
+function bytesToB64(bytes) {
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin);
+}
+function b64ToBytes(b64) {
+  const bin = atob(String(b64 || ""));
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+// تشفير الأسرار قبل أي كتابة؛ بلا سر بيئة يرمي خطأ صريحاً ولا يكتب شيئاً.
+async function encryptProviderSecrets(env, secrets) {
+  const key = await providerCryptoKey(env);
+  if (!key) throw new Error("ENCRYPTION_KEY_MISSING");
+  const clean = {};
+  for (const f of PROVIDER_SECRET_FIELDS) {
+    const v = String(secrets?.[f] || "").trim();
+    if (v) clean[f] = v.slice(0, 2000);
+  }
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv }, key, new TextEncoder().encode(JSON.stringify(clean))
+  ));
+  return {
+    v: 1, alg: "AES-GCM-256", iv: bytesToB64(iv), ct: bytesToB64(ct),
+    fields: Object.keys(clean), updatedAt: new Date().toISOString()
+  };
+}
+
+async function decryptProviderSecrets(env, blob) {
+  if (!blob || typeof blob !== "object" || !blob.ct || !blob.iv) return { secrets: {}, ok: true, stored: false };
+  const key = await providerCryptoKey(env);
+  if (!key) return { secrets: {}, ok: false, stored: true };
+  try {
+    const pt = await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv: b64ToBytes(blob.iv) }, key, b64ToBytes(blob.ct)
+    );
+    const parsed = JSON.parse(new TextDecoder().decode(pt));
+    const secrets = {};
+    for (const f of PROVIDER_SECRET_FIELDS) {
+      const v = String(parsed?.[f] || "").trim();
+      if (v) secrets[f] = v;
+    }
+    return { secrets, ok: true, stored: true };
+  } catch (_) {
+    return { secrets: {}, ok: false, stored: true };
+  }
+}
+
+function maskSecret(value) {
+  const s = String(value || "");
+  return s.length >= 4 ? `••••${s.slice(-4)}` : s ? "••••" : "";
+}
+
+async function readR2Json(bucket, key) {
+  if (!bucket) return null;
+  try {
+    const obj = await bucket.get(key);
+    if (!obj) return null;
+    const text = typeof obj.text === "function" ? await obj.text() : await new Response(obj.body).text();
+    const doc = JSON.parse(text);
+    return doc && typeof doc === "object" && !Array.isArray(doc) ? doc : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+/* تحميل إعداد المزود الفعّال: المحفوظ المشفر أولاً، ثم متغيرات البيئة.
+ * لا تُعاد الأسرار لأي واجهة؛ هذا للاستعمال الداخلي في الجسر فقط. */
+async function loadProviderConfig(env) {
+  const bucket = resolveR2Bucket(env);
+  const [plainDoc, secretsBlob] = await Promise.all([
+    readR2Json(bucket, PROVIDER_CONFIG_R2_KEY),
+    readR2Json(bucket, PROVIDER_SECRETS_R2_KEY)
+  ]);
+  const config = sanitizeProviderConfig(plainDoc?.config || plainDoc || {});
+  const decrypted = await decryptProviderSecrets(env, secretsBlob);
+  const envSecrets = {
+    whatsappToken: String(env?.WHATSAPP_TOKEN || ""),
+    whatsappVerifyToken: String(env?.WHATSAPP_VERIFY_TOKEN || ""),
+    whatsappAppSecret: String(env?.WHATSAPP_APP_SECRET || ""),
+    resendApiKey: String(env?.RESEND_API_KEY || ""),
+    brevoApiKey: String(env?.BREVO_API_KEY || ""),
+    mailjetApiKey: String(env?.MAILJET_API_KEY || ""),
+    mailjetSecretKey: String(env?.MAILJET_SECRET_KEY || ""),
+    mailWebhookToken: String(env?.MAIL_WEBHOOK_TOKEN || "")
+  };
+  const secrets = {};
+  const sources = {};
+  for (const f of PROVIDER_SECRET_FIELDS) {
+    if (decrypted.secrets[f]) { secrets[f] = decrypted.secrets[f]; sources[f] = "saved"; }
+    else if (envSecrets[f]) { secrets[f] = envSecrets[f]; sources[f] = "env"; }
+    else { secrets[f] = ""; sources[f] = "none"; }
+  }
+  return {
+    config, secrets, sources,
+    storage: { r2: Boolean(bucket) },
+    encryption: {
+      configured: Boolean(providerEncryptionSecret(env)),
+      envName: PROVIDER_ENCRYPTION_ENV,
+      secretsStored: decrypted.stored,
+      decryptOk: decrypted.ok
+    },
+    updatedAt: String(plainDoc?.updatedAt || ""),
+    updatedBy: String(plainDoc?.updatedBy || "")
+  };
+}
+
+function whatsappEffective(env, pc) {
+  const w = pc.config.whatsapp;
+  return {
+    enabled: w.enabled,
+    token: pc.secrets.whatsappToken,
+    phoneNumberId: w.phoneNumberId || String(env?.WHATSAPP_PHONE_NUMBER_ID || "").replace(/\D/g, ""),
+    wabaId: w.wabaId || String(env?.WHATSAPP_WABA_ID || "").replace(/\D/g, ""),
+    templateName: w.templateName || String(env?.WHATSAPP_TEMPLATE_NAME || "").trim().toLowerCase(),
+    templateLang: w.templateLang || String(env?.WHATSAPP_TEMPLATE_LANG || "ar"),
+    templates: w.templates || {},
+    templateIncludesInvoiceLink: w.templateIncludesInvoiceLink === true,
+    verifyToken: pc.secrets.whatsappVerifyToken,
+    appSecret: pc.secrets.whatsappAppSecret,
+    apiVersion: /^v\d+\.\d+$/.test(w.apiVersion || String(env?.WHATSAPP_API_VERSION || ""))
+      ? (w.apiVersion || String(env.WHATSAPP_API_VERSION)) : "v21.0"
+  };
+}
+
+function emailFromAddress(env, pc) {
+  return pc.config.email.fromEmail ||
+    String(env?.NOTIFY_FROM_EMAIL || env?.INVOICE_FROM_EMAIL || "").trim().toLowerCase() ||
+    EMAIL_BRAND.fromEmail;
+}
+
+function emailProviderAvailability(env, pc) {
+  const from = emailFromAddress(env, pc);
+  return {
+    resend: Boolean(pc.secrets.resendApiKey && from),
+    brevo: Boolean(pc.secrets.brevoApiKey && from),
+    mailjet: Boolean(pc.secrets.mailjetApiKey && pc.secrets.mailjetSecretKey && from),
+    mail_webhook: Boolean(
+      (pc.config.email.mailWebhookUrl || env?.MAIL_WEBHOOK_URL) && pc.secrets.mailWebhookToken
+    )
+  };
+}
+
+/* ترتيب محاولة مزودي البريد: اختيار البطاقة الصريح يلزم وحده،
+ * وauto يجرّب المتاح بالترتيب مع تجاوز المستنفد/المحدود إلى التالي. */
+function emailProviderOrder(settings, pc, availability) {
+  const cardChoice = pc.config.email.provider;
+  const legacy = settings?.emailProvider || "auto";
+  const choice = cardChoice !== "auto" ? cardChoice : legacy;
+  const map = { webhook: "mail_webhook" };
+  const wanted = map[choice] || choice;
+  if (EMAIL_PROVIDER_IDS.includes(wanted)) {
+    return availability[wanted] ? [wanted] : [];
+  }
+  return EMAIL_PROVIDER_IDS.filter((id) => availability[id]);
+}
+
+function notifyEmailConfigured(env, settings, pc) {
+  if (!pc) {
+    // مسار قديم بلا تحميل إعداد (فحص سريع): بيئة فقط
+    const resend = Boolean(env?.RESEND_API_KEY);
+    const brevo = Boolean(env?.BREVO_API_KEY);
+    const mailjet = Boolean(env?.MAILJET_API_KEY && env?.MAILJET_SECRET_KEY);
+    const webhook = Boolean(env?.MAIL_WEBHOOK_URL && env?.MAIL_WEBHOOK_TOKEN);
+    return resend || brevo || mailjet || webhook;
+  }
+  if (!pc.config.email.enabled) return false;
+  return emailProviderOrder(settings, pc, emailProviderAvailability(env, pc)).length > 0;
+}
+
+function notifyWhatsappConfigured(env, pc) {
+  if (!pc) return Boolean(env?.WHATSAPP_TOKEN && env?.WHATSAPP_PHONE_NUMBER_ID);
+  const wa = whatsappEffective(env, pc);
+  return Boolean(wa.enabled && wa.token && wa.phoneNumberId);
+}
+
 function invoiceLinkConfigured(env) {
   return String(env?.NOTIFY_LINK_SECRET || "").length >= 16;
 }
@@ -4095,58 +4348,197 @@ function shortProviderError(prefix, status) {
   return `${prefix}_http_${Number(status) || 0}`; // بلا جسم رد ولا أسرار
 }
 
-async function dispatchNotificationEmail(env, settings, msg) {
-  const resendReady = Boolean(env?.RESEND_API_KEY && (env?.NOTIFY_FROM_EMAIL || env?.INVOICE_FROM_EMAIL));
-  const webhookReady = Boolean(env?.MAIL_WEBHOOK_URL && env?.MAIL_WEBHOOK_TOKEN);
-  const choice = settings?.emailProvider || "auto";
-  const useResend = choice === "resend" ? resendReady : choice === "webhook" ? false : resendReady;
-  const useWebhook = choice === "webhook" ? webhookReady : choice === "resend" ? false : !resendReady && webhookReady;
-  if (!useResend && !useWebhook) {
+const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/* عدّاد حصة البريد اليومي/الشهري في R2 الخاص؛ تجاوز الحصة = طابور صريح. */
+async function emailUsageState(env, pc, provider) {
+  const bucket = resolveR2Bucket(env);
+  const now = new Date();
+  const day = now.toISOString().slice(0, 10);
+  const month = day.slice(0, 7);
+  const doc = (await readR2Json(bucket, EMAIL_USAGE_R2_KEY)) || {};
+  const usage = {
+    day, month,
+    dayCount: doc.day === day ? Number(doc.dayCount || 0) : 0,
+    monthCount: doc.month === month ? Number(doc.monthCount || 0) : 0
+  };
+  const defaults = EMAIL_PROVIDER_DEFAULT_LIMITS[provider] || { daily: 0, monthly: 0 };
+  const dailyLimit = pc.config.email.dailyLimit > 0 ? pc.config.email.dailyLimit : defaults.daily;
+  const monthlyLimit = pc.config.email.monthlyLimit > 0 ? pc.config.email.monthlyLimit : defaults.monthly;
+  return {
+    ...usage, dailyLimit, monthlyLimit,
+    exhausted: (dailyLimit > 0 && usage.dayCount >= dailyLimit) ||
+      (monthlyLimit > 0 && usage.monthCount >= monthlyLimit)
+  };
+}
+
+async function recordEmailSent(env) {
+  const bucket = resolveR2Bucket(env);
+  if (!bucket) return;
+  const now = new Date();
+  const day = now.toISOString().slice(0, 10);
+  const month = day.slice(0, 7);
+  const doc = (await readR2Json(bucket, EMAIL_USAGE_R2_KEY)) || {};
+  const next = {
+    day, month,
+    dayCount: (doc.day === day ? Number(doc.dayCount || 0) : 0) + 1,
+    monthCount: (doc.month === month ? Number(doc.monthCount || 0) : 0) + 1,
+    updatedAt: now.toISOString()
+  };
+  await bucket.put(EMAIL_USAGE_R2_KEY, JSON.stringify(next), {
+    httpMetadata: { contentType: "application/json" }
+  }).catch(() => {});
+}
+
+async function sendEmailViaProvider(env, pc, provider, msg, html) {
+  const from = emailFromAddress(env, pc);
+  const attachment = msg.attachment || null;
+  if (provider === "resend") {
+    const res = await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${pc.secrets.resendApiKey}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        from: brandedFrom(from), reply_to: EMAIL_BRAND.fromEmail,
+        to: [msg.to], subject: msg.subject, text: msg.body, html,
+        attachments: attachment ? [attachment] : undefined
+      })
+    });
+    const json = await res.json().catch(() => ({}));
+    return { res, id: String(json.id || "") };
+  }
+  if (provider === "brevo") {
+    const res = await fetch("https://api.brevo.com/v3/smtp/email", {
+      method: "POST",
+      headers: { "api-key": pc.secrets.brevoApiKey, "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({
+        sender: { name: EMAIL_BRAND.name, email: from },
+        replyTo: { email: EMAIL_BRAND.fromEmail, name: EMAIL_BRAND.name },
+        to: [{ email: msg.to }], subject: msg.subject,
+        textContent: msg.body, htmlContent: html,
+        attachment: attachment ? [{ name: attachment.filename, content: attachment.content }] : undefined
+      })
+    });
+    const json = await res.json().catch(() => ({}));
+    return { res, id: String(json.messageId || "") };
+  }
+  if (provider === "mailjet") {
+    const basic = btoa(`${pc.secrets.mailjetApiKey}:${pc.secrets.mailjetSecretKey}`);
+    const res = await fetch("https://api.mailjet.com/v3.1/send", {
+      method: "POST",
+      headers: { Authorization: `Basic ${basic}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        Messages: [{
+          From: { Email: from, Name: EMAIL_BRAND.name },
+          ReplyTo: { Email: EMAIL_BRAND.fromEmail, Name: EMAIL_BRAND.name },
+          To: [{ Email: msg.to }], Subject: msg.subject,
+          TextPart: msg.body, HTMLPart: html,
+          Attachments: attachment ? [{
+            ContentType: "application/pdf", Filename: attachment.filename,
+            Base64Content: attachment.content
+          }] : undefined
+        }]
+      })
+    });
+    const json = await res.json().catch(() => ({}));
+    return { res, id: String(json?.Messages?.[0]?.To?.[0]?.MessageID || "") };
+  }
+  const res = await fetch(String(pc.config.email.mailWebhookUrl || env.MAIL_WEBHOOK_URL), {
+    method: "POST",
+    headers: { Authorization: `Bearer ${pc.secrets.mailWebhookToken}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      from: brandedFrom(from), fromName: EMAIL_BRAND.name, replyTo: EMAIL_BRAND.fromEmail,
+      to: msg.to, subject: msg.subject, text: msg.body, html,
+      attachments: attachment ? [attachment] : undefined
+    })
+  });
+  const json = await res.json().catch(() => ({}));
+  return { res, id: String(json.id || json.messageId || "") };
+}
+
+async function dispatchNotificationEmail(env, settings, msg, pc = null) {
+  const cfg = pc || (await loadProviderConfig(env));
+  if (!cfg.config.email.enabled) {
+    return { status: "queued_provider", provider: "none", providerMessageId: "", error: "email_disabled" };
+  }
+  const order = emailProviderOrder(settings, cfg, emailProviderAvailability(env, cfg));
+  if (!order.length) {
     return { status: "queued_provider", provider: "none", providerMessageId: "", error: "email_provider_not_configured" };
   }
   const html = buildBrandedEmailHtml(msg.subject, msg.body);
-  const attachments = msg.attachment ? [msg.attachment] : undefined;
-  try {
-    if (useResend) {
-      const res = await fetch("https://api.resend.com/emails", {
-        method: "POST",
-        headers: { Authorization: `Bearer ${env.RESEND_API_KEY}`, "Content-Type": "application/json" },
-        body: JSON.stringify({
-          from: brandedFrom(env.NOTIFY_FROM_EMAIL || env.INVOICE_FROM_EMAIL),
-          reply_to: EMAIL_BRAND.fromEmail,
-          to: [msg.to], subject: msg.subject, text: msg.body, html, attachments
-        })
-      });
-      const json = await res.json().catch(() => ({}));
-      if (!res.ok) return { status: "failed", provider: "resend", providerMessageId: "", error: shortProviderError("resend", res.status) };
-      return { status: "sent", provider: "resend", providerMessageId: String(json.id || ""), error: "" };
+  let lastError = "email_provider_not_configured";
+  for (const provider of order) {
+    const usage = await emailUsageState(env, cfg, provider);
+    if (usage.exhausted) { lastError = "email_quota_exhausted"; continue; }
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const { res, id } = await sendEmailViaProvider(env, cfg, provider, msg, html);
+        if (res.ok) {
+          await recordEmailSent(env);
+          return { status: "sent", provider, providerMessageId: id, error: "" };
+        }
+        if (res.status === 429) { lastError = `${provider}_rate_limited`; break; }
+        if (res.status >= 500 && attempt === 0) { await sleepMs(700); continue; }
+        return { status: "failed", provider, providerMessageId: "", error: shortProviderError(provider, res.status) };
+      } catch (_) {
+        if (attempt === 0) { await sleepMs(700); continue; }
+        lastError = "email_provider_unreachable";
+      }
     }
-    const res = await fetch(String(env.MAIL_WEBHOOK_URL), {
-      method: "POST",
-      headers: { Authorization: `Bearer ${env.MAIL_WEBHOOK_TOKEN}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ to: msg.to, subject: msg.subject, text: msg.body, html, attachments })
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok) return { status: "failed", provider: "mail_webhook", providerMessageId: "", error: shortProviderError("mail_webhook", res.status) };
-    return { status: "sent", provider: "mail_webhook", providerMessageId: String(json.id || json.messageId || ""), error: "" };
-  } catch (_) {
-    return { status: "failed", provider: useResend ? "resend" : "mail_webhook", providerMessageId: "", error: "email_provider_unreachable" };
+    // 429/تعذر عند مزود في وضع auto: جرّب التالي، وإلا طابور قابل لإعادة المحاولة
+    if (order.length === 1) {
+      return { status: "queued_provider", provider, providerMessageId: "", error: lastError };
+    }
   }
+  return { status: "queued_provider", provider: "none", providerMessageId: "", error: lastError };
 }
 
-async function dispatchNotificationWhatsApp(env, settings, msg) {
-  if (!notifyWhatsappConfigured(env)) {
+/* نافذة خدمة واتساب 24 ساعة: تُتتبع من رسائل العميل الواردة في الـWebhook
+ * (مفتاح R2 بهاش الرقم، لا الرقم نفسه). بلا تفاعل معروف = خارج النافذة بصدق. */
+function whatsappWindowOpen(lastInboundAt, nowMs = Date.now()) {
+  const t = Date.parse(String(lastInboundAt || ""));
+  return Number.isFinite(t) && nowMs - t < 24 * 3600 * 1000 && t <= nowMs;
+}
+
+async function whatsappLastInbound(env, toE164) {
+  const bucket = resolveR2Bucket(env);
+  if (!bucket) return "";
+  const key = `private/whatsapp/windows/${(await sha256Hex(String(toE164).replace(/\D/g, ""))).slice(0, 40)}.json`;
+  const doc = await readR2Json(bucket, key);
+  return String(doc?.lastInboundAt || "");
+}
+
+async function recordWhatsappInbound(env, fromDigits) {
+  const bucket = resolveR2Bucket(env);
+  const digits = String(fromDigits || "").replace(/\D/g, "");
+  if (!bucket || !digits) return;
+  const key = `private/whatsapp/windows/${(await sha256Hex(digits)).slice(0, 40)}.json`;
+  await bucket.put(key, JSON.stringify({ lastInboundAt: new Date().toISOString() }), {
+    httpMetadata: { contentType: "application/json" }
+  }).catch(() => {});
+}
+
+async function dispatchNotificationWhatsApp(env, settings, msg, pc = null) {
+  const cfg = pc || (await loadProviderConfig(env));
+  const wa = whatsappEffective(env, cfg);
+  if (!wa.enabled) {
+    return { status: "queued_provider", provider: "none", providerMessageId: "", error: "whatsapp_disabled" };
+  }
+  if (!wa.token || !wa.phoneNumberId) {
     return { status: "queued_provider", provider: "none", providerMessageId: "", error: "whatsapp_provider_not_configured" };
   }
-  const version = /^v\d+\.\d+$/.test(String(env?.WHATSAPP_API_VERSION || "")) ? String(env.WHATSAPP_API_VERSION) : "v21.0";
-  const endpoint = `https://graph.facebook.com/${version}/${encodeURIComponent(String(env.WHATSAPP_PHONE_NUMBER_ID))}/messages`;
-  const headers = { Authorization: `Bearer ${env.WHATSAPP_TOKEN}`, "Content-Type": "application/json" };
+  const endpoint = `https://graph.facebook.com/${wa.apiVersion}/${encodeURIComponent(wa.phoneNumberId)}/messages`;
+  const headers = { Authorization: `Bearer ${wa.token}`, "Content-Type": "application/json" };
   const to = msg.toE164.replace(/^\+/, "");
   const mode = settings?.whatsappMode || "auto";
-  const templateName = String(env?.WHATSAPP_TEMPLATE_NAME || "").trim();
-  const useTemplate = mode === "template" || (mode === "auto" && Boolean(templateName));
-  if (mode === "template" && !templateName) {
+  const templateName = wa.templates[msg.templateKey] || wa.templateName;
+  const inWindow = whatsappWindowOpen(await whatsappLastInbound(env, msg.toE164));
+  // auto: نص حر داخل نافذة 24س، وقالب utility معتمد خارجها.
+  const useTemplate = mode === "template" || (mode === "auto" && !inWindow);
+  if (useTemplate && !templateName) {
     return { status: "queued_provider", provider: "none", providerMessageId: "", error: "whatsapp_template_not_configured" };
+  }
+  if (mode === "text" && !inWindow) {
+    return { status: "queued_provider", provider: "none", providerMessageId: "", error: "whatsapp_window_closed" };
   }
   const post = async (payload) => {
     const res = await fetch(endpoint, { method: "POST", headers, body: JSON.stringify(payload) });
@@ -4156,14 +4548,17 @@ async function dispatchNotificationWhatsApp(env, settings, msg) {
   try {
     let main;
     if (useTemplate) {
-      // قالب معتمد خارج نافذة 24 ساعة؛ المعاملات بترتيب موثق في README
+      // معاملات القالب بترتيب موثق: اسم العميل، رقم الطلب، الحالة،
+      // ورابع اختياري رابط الفاتورة إن فعّله المطور في البطاقة.
       const param = (v) => ({ type: "text", text: String(v || "—").replace(/[\r\n\t]+/g, " ").slice(0, 200) });
+      const parameters = [param(msg.vars?.customerName), param(msg.vars?.orderNumber), param(msg.vars?.status)];
+      if (wa.templateIncludesInvoiceLink) parameters.push(param(msg.invoiceLink || "—"));
       main = await post({
         messaging_product: "whatsapp", to, type: "template",
         template: {
           name: templateName,
-          language: { code: String(env?.WHATSAPP_TEMPLATE_LANG || "ar") },
-          components: [{ type: "body", parameters: [param(msg.vars?.customerName), param(msg.vars?.orderNumber), param(msg.vars?.status)] }]
+          language: { code: wa.templateLang },
+          components: [{ type: "body", parameters }]
         }
       });
     } else {
@@ -4172,28 +4567,146 @@ async function dispatchNotificationWhatsApp(env, settings, msg) {
         text: { body: msg.body.slice(0, 4000), preview_url: false }
       });
     }
+    if (main.res.status === 429) {
+      return { status: "queued_provider", provider: "whatsapp_cloud", providerMessageId: "", error: "whatsapp_rate_limited" };
+    }
     if (!main.res.ok) {
       return { status: "failed", provider: "whatsapp_cloud", providerMessageId: "", error: shortProviderError("whatsapp", main.res.status) };
     }
     let documentMessageId = "";
     let warning = "";
-    if (msg.attachInvoice && msg.invoiceLink) {
+    if (msg.attachInvoice && msg.invoiceLink && inWindow) {
       const doc = await post({
         messaging_product: "whatsapp", to, type: "document",
         document: { link: msg.invoiceLink, filename: `safaqat-invoice-${msg.vars?.invoiceNumber || "invoice"}.pdf` }
       }).catch(() => null);
       if (doc && doc.res.ok) documentMessageId = doc.id;
       else warning = "invoice_document_failed";
+    } else if (msg.attachInvoice && msg.invoiceLink && !inWindow && !wa.templateIncludesInvoiceLink) {
+      warning = "invoice_document_window_closed";
     } else if (msg.attachInvoice && !msg.invoiceLink) {
       warning = "invoice_link_unavailable";
     }
     return {
       status: "sent", provider: "whatsapp_cloud", providerMessageId: main.id,
-      documentProviderMessageId: documentMessageId, error: warning
+      documentProviderMessageId: documentMessageId, error: warning,
+      deliveryMode: useTemplate ? "template" : "text", inWindow
     };
   } catch (_) {
     return { status: "failed", provider: "whatsapp_cloud", providerMessageId: "", error: "whatsapp_provider_unreachable" };
   }
+}
+
+/* ملخص آمن للواجهة: لا أسرار، فقط حالة ومصدر وآخر 4 أرقام مقنّعة. */
+async function providerConfigSummary(env, pc, origin = "") {
+  const wa = whatsappEffective(env, pc);
+  const availability = emailProviderAvailability(env, pc);
+  const order = emailProviderOrder(null, pc, availability);
+  const usageProvider = order[0] || "resend";
+  const usage = await emailUsageState(env, pc, usageProvider).catch(() => null);
+  const secretState = {};
+  for (const f of PROVIDER_SECRET_FIELDS) {
+    secretState[f] = {
+      configured: Boolean(pc.secrets[f]),
+      source: pc.sources[f],
+      masked: maskSecret(pc.secrets[f])
+    };
+  }
+  return {
+    config: pc.config,
+    secrets: secretState,
+    encryption: pc.encryption,
+    storage: pc.storage,
+    updatedAt: pc.updatedAt,
+    updatedBy: pc.updatedBy,
+    webhookUrl: origin ? `${String(origin).replace(/\/+$/, "")}/webhooks/whatsapp` : "/webhooks/whatsapp",
+    effective: {
+      whatsapp: {
+        enabled: wa.enabled,
+        configured: Boolean(wa.token && wa.phoneNumberId),
+        phoneNumberIdConfigured: Boolean(wa.phoneNumberId),
+        wabaConfigured: Boolean(wa.wabaId),
+        templateConfigured: Boolean(wa.templateName || Object.keys(wa.templates).length),
+        webhookVerifyConfigured: Boolean(wa.verifyToken),
+        webhookSecretConfigured: Boolean(wa.appSecret)
+      },
+      email: {
+        enabled: pc.config.email.enabled,
+        configured: order.length > 0,
+        provider: order[0] || "none",
+        available: EMAIL_PROVIDER_IDS.filter((id) => availability[id]),
+        fromEmail: emailFromAddress(env, pc),
+        usage: usage ? {
+          day: usage.day, dayCount: usage.dayCount, dailyLimit: usage.dailyLimit,
+          month: usage.month, monthCount: usage.monthCount, monthlyLimit: usage.monthlyLimit,
+          exhausted: usage.exhausted
+        } : null
+      }
+    }
+  };
+}
+
+/* اختبار اتصال آمن: استعلام قراءة فقط عند المزود، لا رسالة لأي أحد. */
+async function testProviderConnection(env, pc, channel) {
+  if (channel === "whatsapp") {
+    const wa = whatsappEffective(env, pc);
+    if (!wa.token || !wa.phoneNumberId) {
+      return { ok: false, channel, code: "NOT_CONFIGURED", message: "أدخل مفتاح WhatsApp API وPhone Number ID واحفظهما أولاً." };
+    }
+    const res = await fetch(
+      `https://graph.facebook.com/${wa.apiVersion}/${encodeURIComponent(wa.phoneNumberId)}?fields=display_phone_number,verified_name,quality_rating`,
+      { headers: { Authorization: `Bearer ${wa.token}` } }
+    ).catch(() => null);
+    if (!res) return { ok: false, channel, code: "UNREACHABLE", message: "تعذر الوصول إلى Meta Graph API." };
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return { ok: false, channel, code: shortProviderError("whatsapp", res.status),
+        message: "رفضت Meta المفتاح أو معرّف الرقم؛ تحقق من المفتاح الدائم وPhone Number ID." };
+    }
+    const out = {
+      ok: true, channel,
+      displayPhoneNumber: String(json.display_phone_number || ""),
+      verifiedName: String(json.verified_name || ""),
+      qualityRating: String(json.quality_rating || ""),
+      message: "الاتصال بواتساب سليم؛ لم تُرسل أي رسالة."
+    };
+    if (wa.wabaId && wa.templateName) {
+      const tRes = await fetch(
+        `https://graph.facebook.com/${wa.apiVersion}/${encodeURIComponent(wa.wabaId)}/message_templates?name=${encodeURIComponent(wa.templateName)}&fields=name,status,language,category`,
+        { headers: { Authorization: `Bearer ${wa.token}` } }
+      ).catch(() => null);
+      const tJson = tRes ? await tRes.json().catch(() => ({})) : {};
+      const tpl = Array.isArray(tJson.data) ? tJson.data[0] : null;
+      out.template = tpl
+        ? { name: String(tpl.name || ""), status: String(tpl.status || ""), language: String(tpl.language || ""), category: String(tpl.category || "") }
+        : { name: wa.templateName, status: "not_found" };
+    }
+    return out;
+  }
+  const availability = emailProviderAvailability(env, pc);
+  const order = emailProviderOrder(null, pc, availability);
+  if (!order.length) {
+    return { ok: false, channel, code: "NOT_CONFIGURED", message: "أدخل مفتاح مزود بريد واحداً على الأقل واحفظه أولاً." };
+  }
+  const provider = order[0];
+  if (provider === "mail_webhook") {
+    return { ok: true, channel, provider, message: "Webhook البريد مهيأ؛ لا يُختبر بإرسال فعلي من هنا." };
+  }
+  const probes = {
+    resend: ["https://api.resend.com/domains", { Authorization: `Bearer ${pc.secrets.resendApiKey}` }],
+    brevo: ["https://api.brevo.com/v3/account", { "api-key": pc.secrets.brevoApiKey, Accept: "application/json" }],
+    mailjet: ["https://api.mailjet.com/v3/REST/user", {
+      Authorization: `Basic ${btoa(`${pc.secrets.mailjetApiKey}:${pc.secrets.mailjetSecretKey}`)}`
+    }]
+  };
+  const [probeUrl, probeHeaders] = probes[provider];
+  const res = await fetch(probeUrl, { headers: probeHeaders }).catch(() => null);
+  if (!res) return { ok: false, channel, provider, code: "UNREACHABLE", message: "تعذر الوصول إلى مزود البريد." };
+  if (!res.ok) {
+    return { ok: false, channel, provider, code: shortProviderError(provider, res.status),
+      message: "رفض مزود البريد المفتاح؛ تحقق منه ومن توثيق نطاق الإرسال." };
+  }
+  return { ok: true, channel, provider, message: "اتصال مزود البريد سليم؛ لم تُرسل أي رسالة." };
 }
 
 /* ---------- رابط فاتورة موقّع HMAC-SHA256 (72 ساعة) ---------- */
@@ -4387,7 +4900,7 @@ async function sendOrderNotification(env, projectId, user, bucket, origin, opts)
       outcome = await dispatchNotificationEmail(env, settings, { to: recipientEmail, subject, body, attachment });
     } else {
       outcome = await dispatchNotificationWhatsApp(env, settings, {
-        toE164: phone.e164, body, vars, attachInvoice, invoiceLink
+        toE164: phone.e164, body, vars, attachInvoice, invoiceLink, templateKey
       });
     }
     if (invoiceWarning && !outcome.error) outcome = { ...outcome, error: invoiceWarning };
@@ -4396,6 +4909,7 @@ async function sendOrderNotification(env, projectId, user, bucket, origin, opts)
       ...logBase, status: outcome.status, provider: outcome.provider || "none",
       providerMessageId: outcome.providerMessageId || "",
       documentProviderMessageId: outcome.documentProviderMessageId || "",
+      deliveryMode: outcome.deliveryMode || "",
       error: outcome.error || "", updatedAt: new Date().toISOString()
     };
     const patched = await patchFirestoreDoc(`notification_log/${logId}`, finalLog, writeToken, projectId).catch(() => false);
@@ -4481,16 +4995,18 @@ async function handleNotificationsRoute(request, env, projectId, bucket, url, pa
       const mode = url.searchParams.get("hub.mode");
       const verifyToken = url.searchParams.get("hub.verify_token");
       const challenge = url.searchParams.get("hub.challenge") || "";
-      if (mode === "subscribe" && env?.WHATSAPP_VERIFY_TOKEN && timingSafeEqualStr(verifyToken, String(env.WHATSAPP_VERIFY_TOKEN))) {
+      const waCfg = whatsappEffective(env, await loadProviderConfig(env));
+      if (mode === "subscribe" && waCfg.verifyToken && timingSafeEqualStr(verifyToken, waCfg.verifyToken)) {
         return new Response(challenge, { status: 200, headers: { "Content-Type": "text/plain" } });
       }
       return jsonResponse({ ok: false, message: "فشل تحقق Webhook واتساب." }, 403, corsHeaders);
     }
     if (method === "POST") {
       const raw = await request.text();
-      if (env?.WHATSAPP_APP_SECRET) {
+      const waCfg = whatsappEffective(env, await loadProviderConfig(env));
+      if (waCfg.appSecret) {
         const given = String(request.headers.get("X-Hub-Signature-256") || "").replace(/^sha256=/, "");
-        const expected = [...(await hmacBytes(env.WHATSAPP_APP_SECRET, raw))]
+        const expected = [...(await hmacBytes(waCfg.appSecret, raw))]
           .map((b) => b.toString(16).padStart(2, "0")).join("");
         if (!timingSafeEqualStr(given, expected)) {
           return jsonResponse({ ok: false, message: "توقيع Webhook غير صالح." }, 403, corsHeaders);
@@ -4502,6 +5018,10 @@ async function handleNotificationsRoute(request, env, projectId, bucket, url, pa
       for (const entry of payload.entry || []) {
         for (const change of entry.changes || []) {
           for (const st of change.value?.statuses || []) statuses.push(st);
+          // رسالة واردة من العميل تفتح نافذة خدمة 24 ساعة للنص الحر
+          for (const m of change.value?.messages || []) {
+            if (m.from) await recordWhatsappInbound(env, m.from);
+          }
         }
       }
       let updated = 0;
@@ -4544,21 +5064,29 @@ async function handleNotificationsRoute(request, env, projectId, bucket, url, pa
   if (pathname === "/notifications/status" && method === "GET") {
     if (!canNotify(roleInfo, "notifications.view")) return forbid("notifications.view");
     const { settings } = await getNotificationConfig(env, projectId, user);
+    const pc = await loadProviderConfig(env);
+    const summary = await providerConfigSummary(env, pc, url.origin);
     return jsonResponse({
       ok: true,
       providers: {
         email: {
-          configured: notifyEmailConfigured(env, settings),
-          provider: env?.RESEND_API_KEY && (env?.NOTIFY_FROM_EMAIL || env?.INVOICE_FROM_EMAIL)
-            ? "resend" : env?.MAIL_WEBHOOK_URL && env?.MAIL_WEBHOOK_TOKEN ? "mail_webhook" : "none"
+          configured: notifyEmailConfigured(env, settings, pc),
+          provider: summary.effective.email.provider,
+          available: summary.effective.email.available,
+          enabled: summary.effective.email.enabled,
+          usage: summary.effective.email.usage
         },
         whatsapp: {
-          configured: notifyWhatsappConfigured(env),
-          templateConfigured: Boolean(env?.WHATSAPP_TEMPLATE_NAME),
-          webhookVerifyConfigured: Boolean(env?.WHATSAPP_VERIFY_TOKEN)
+          configured: notifyWhatsappConfigured(env, pc),
+          enabled: summary.effective.whatsapp.enabled,
+          templateConfigured: summary.effective.whatsapp.templateConfigured,
+          webhookVerifyConfigured: summary.effective.whatsapp.webhookVerifyConfigured
         },
-        invoiceLinkConfigured: invoiceLinkConfigured(env)
+        invoiceLinkConfigured: invoiceLinkConfigured(env),
+        encryptionConfigured: pc.encryption.configured
       },
+      // بطاقة إعداد المزودين للمطور فقط: إعداد غير سري + حالة أسرار مقنّعة
+      ...(roleInfo.isDeveloper ? { providerConfig: summary } : {}),
       flags: {
         "kontrol.customer_updates": centerOn,
         "notifications.auto_email": flagOn(flags, "notifications.auto_email"),
@@ -4573,11 +5101,81 @@ async function handleNotificationsRoute(request, env, projectId, bucket, url, pa
         whatsappAutoOn: flagOn(flags, "notifications.auto_whatsapp"),
         bulkOn: flagOn(flags, "notifications.bulk"),
         bulkDefaultOn: false,
-        providersConfigured: { email: notifyEmailConfigured(env, settings), whatsapp: notifyWhatsappConfigured(env) }
+        providersConfigured: { email: notifyEmailConfigured(env, settings, pc), whatsapp: notifyWhatsappConfigured(env, pc) }
       },
       templateKeys: NOTIFICATION_TEMPLATE_KEYS,
       variables: NOTIFICATION_VARIABLES
     }, 200, { ...corsHeaders, "Cache-Control": "no-store" });
+  }
+
+  /* بطاقة إعداد مزودي واتساب والبريد — للمطور فقط، والأسرار لا تعود أبداً */
+  if (pathname === "/notifications/provider-config" && method === "GET") {
+    if (!roleInfo.isDeveloper) return jsonResponse({ ok: false, message: "إعداد المزودين للمطور فقط." }, 403, corsHeaders);
+    const pc = await loadProviderConfig(env);
+    return jsonResponse({ ok: true, ...(await providerConfigSummary(env, pc, url.origin)) },
+      200, { ...corsHeaders, "Cache-Control": "no-store" });
+  }
+  if (pathname === "/notifications/provider-config" && method === "PUT") {
+    if (!roleInfo.isDeveloper) return jsonResponse({ ok: false, message: "إعداد المزودين للمطور فقط." }, 403, corsHeaders);
+    if (!bucket) return jsonResponse({ ok: false, code: "R2_NOT_BOUND",
+      message: "خزنة R2 الخاصة بالجسر غير مربوطة؛ لا مكان آمن لحفظ إعداد المزودين." }, 502, corsHeaders);
+    const body = await request.json().catch(() => ({}));
+    const config = sanitizeProviderConfig(body.config || {});
+    const incoming = body.secrets && typeof body.secrets === "object" ? body.secrets : {};
+    const pc = await loadProviderConfig(env);
+    // حقل فارغ/غائب = إبقاء الحالي، وnull صريح = مسح، وقيمة = استبدال
+    const nextSecrets = {};
+    const changedFields = [];
+    let hasNewSecret = false;
+    for (const f of PROVIDER_SECRET_FIELDS) {
+      const v = incoming[f];
+      if (v === null) { nextSecrets[f] = ""; if (pc.sources[f] === "saved") changedFields.push(f); }
+      else if (typeof v === "string" && v.trim()) {
+        nextSecrets[f] = v.trim().slice(0, 2000);
+        changedFields.push(f); hasNewSecret = true;
+      } else if (pc.sources[f] === "saved") nextSecrets[f] = pc.secrets[f];
+      else nextSecrets[f] = "";
+    }
+    const anySavedSecret = PROVIDER_SECRET_FIELDS.some((f) => nextSecrets[f]);
+    if ((hasNewSecret || anySavedSecret) && !providerEncryptionSecret(env)) {
+      // بلا سر تشفير في بيئة Worker لا يُحفظ أي سر، ولا يُكتب نص مكشوف أبداً
+      return jsonResponse({ ok: false, code: "ENCRYPTION_KEY_MISSING",
+        message: `لم يُحفظ شيء: أضف سر التشفير ${PROVIDER_ENCRYPTION_ENV} (32 حرفاً فأكثر، قيمة عشوائية طويلة) في بيئة Worker في Cloudflare أولاً، ثم أعد لصق المفتاح هنا. الأسرار لا تُحفظ مكشوفة أبداً.` },
+        409, { ...corsHeaders, "Cache-Control": "no-store" });
+    }
+    if (anySavedSecret) {
+      const blob = await encryptProviderSecrets(env, nextSecrets);
+      await bucket.put(PROVIDER_SECRETS_R2_KEY, JSON.stringify(blob), {
+        httpMetadata: { contentType: "application/json" },
+        customMetadata: { updatedBy: user.email }
+      });
+    } else {
+      await bucket.delete(PROVIDER_SECRETS_R2_KEY).catch(() => {});
+    }
+    await bucket.put(PROVIDER_CONFIG_R2_KEY, JSON.stringify({
+      config, updatedBy: user.email, updatedAt: new Date().toISOString()
+    }), { httpMetadata: { contentType: "application/json" }, customMetadata: { updatedBy: user.email } });
+    // سجل تدقيق بأسماء الحقول فقط، بلا أي قيمة سرية
+    await writeAuditLog(env, projectId, user, "notifications.provider_config", {
+      changedSecretFields: changedFields,
+      whatsappEnabled: config.whatsapp.enabled, emailEnabled: config.email.enabled,
+      emailProvider: config.email.provider
+    }).catch(() => {});
+    const fresh = await loadProviderConfig(env);
+    return jsonResponse({ ok: true, message: "حُفظ إعداد المزودين في خادم الجسر مشفراً.",
+      ...(await providerConfigSummary(env, fresh, url.origin)) },
+      200, { ...corsHeaders, "Cache-Control": "no-store" });
+  }
+  if (pathname === "/notifications/provider-config/test" && method === "POST") {
+    if (!roleInfo.isDeveloper) return jsonResponse({ ok: false, message: "اختبار اتصال المزودين للمطور فقط." }, 403, corsHeaders);
+    const body = await request.json().catch(() => ({}));
+    const channel = body.channel === "whatsapp" ? "whatsapp" : "email";
+    const pc = await loadProviderConfig(env);
+    const result = await testProviderConnection(env, pc, channel);
+    await writeAuditLog(env, projectId, user, "notifications.provider_test", {
+      channel, ok: result.ok, code: result.code || ""
+    }).catch(() => {});
+    return jsonResponse(result, result.ok ? 200 : 502, { ...corsHeaders, "Cache-Control": "no-store" });
   }
 
   if (pathname === "/notifications/templates" && method === "GET") {
@@ -4785,7 +5383,7 @@ async function sendTestNotification(env, projectId, user, channel, existingLog) 
     }
     recipient = phone.e164;
     outcome = await dispatchNotificationWhatsApp(env, settings, {
-      toE164: phone.e164, body, attachInvoice: false, invoiceLink: "",
+      toE164: phone.e164, body, attachInvoice: false, invoiceLink: "", templateKey: "general",
       vars: { customerName: "المطور", orderNumber: "TEST", status: "اختبار", invoiceNumber: "TEST" }
     });
   }
@@ -5090,6 +5688,10 @@ export const __test = {
   sanitizeNotificationSettings, sanitizeNotificationTemplates, mergeNotificationTemplates, notificationVars, invoiceNumberOf, subscriptionEndOf, currencyCodeOf, buildInvoiceData, OFFICIAL_SUPPORT_EMAIL,
   DEFAULT_NOTIFICATION_TEMPLATES, NOTIFICATION_TEMPLATE_KEYS,
   createInvoiceLink, verifyInvoiceLinkToken,
+  sanitizeProviderConfig, defaultProviderConfig, encryptProviderSecrets,
+  decryptProviderSecrets, maskSecret, whatsappWindowOpen, emailProviderOrder,
+  emailProviderAvailability, loadProviderConfig, dispatchNotificationEmail,
+  dispatchNotificationWhatsApp, providerConfigSummary, PROVIDER_SECRET_FIELDS,
   buildMerchantXml, buildCatalogCsv, feedItemFromBook, sanitizePreviewSettings, buildSeoPage,
   cleanText, escapeXml, deriveAuthorsFromBooks, loadQuotes, FALLBACK_QUOTES
 };

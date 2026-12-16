@@ -222,7 +222,7 @@ const json = (t, body) => ({ method: "POST", headers: { ...auth(t), "Content-Typ
 
 test("health + robots + sitemap ديناميكي بكل المنشور فقط", async () => {
   const h = await (await call("/health")).json();
-  assert.equal(h.version, "3.8");
+  assert.equal(h.version, "3.9");
   assert.equal(h.featuresStorage, "r2");
   assert.equal(h.notificationsConfigured, false);
   assert.equal(h.whatsappConfigured, false);
@@ -611,6 +611,11 @@ test("واتساب: نص + مستند فاتورة برابط موقّع يخد�
     WHATSAPP_VERIFY_TOKEN: "verify-me", NOTIFY_LINK_SECRET: "test-link-secret-123456"
   };
   whatsappCapture.length = 0;
+  // رسالة واردة من العميل تفتح نافذة 24 ساعة فيُسمح بالنص الحر + المستند
+  await call("/webhooks/whatsapp", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ entry: [{ changes: [{ value: { messages: [{ from: "201001234567", type: "text", text: { body: "مرحبا" } }] } }] }] })
+  }, waEnv);
   const send = await (await call("/notifications/send", json(notifyStaff, {
     kind: "order", orderId: "o1", templateKey: "invoice_issued",
     channels: ["whatsapp"], attachInvoice: true, idempotencyKey: "test-wa-1"
@@ -736,6 +741,7 @@ test("هوية البريد: شعار دائم ومرسل مؤسسي وReply-To"
   assert.match(src, /api\.safaqatkitabiya\.com\/email\/safaqat-logo\.jpg/);
   assert.match(src, /دار صفقات كتابية للنشر والتوزيع/);
   assert.match(src, /reply_to: EMAIL_BRAND\.fromEmail/);
-  assert.match(src, /buildBrandedEmailHtml\(subject, text\)/);
+  // قالب الشعار يُبنى في مسار إرسال واحد لكل المزودين (فاتورة وتحديثات)
   assert.match(src, /buildBrandedEmailHtml\(msg\.subject, msg\.body\)/);
+  assert.match(src, /dispatchNotificationEmail\(env, null, \{/);
 });

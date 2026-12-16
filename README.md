@@ -62,7 +62,7 @@ Cloudflare Worker + R2 + Firebase Auth (RS256). لا أسرار في الكود�
   مرفقاً لبريد العميل إن هُيئ مزود بريد؛ وإلا ترجع `queued_provider`.
 - `GET /invoices/:orderId.pdf` — تحميل لصاحب الطلب أو `orders.view` فقط.
 
-### مركز تحديثات العملاء (v3.6) — بريد + واتساب + داخل الحساب
+### مركز تحديثات العملاء (v3.9) — بريد + واتساب + داخل الحساب
 صلاحيات دقيقة: `notifications.view/send_email/send_whatsapp/templates/bulk/log/settings`
 (المطور/الأدمن يمران دائماً). مفاتيح: `kontrol.customer_updates` و
 `notifications.auto_email` و`notifications.auto_whatsapp` مفعّلة افتراضياً،
@@ -85,11 +85,29 @@ Cloudflare Worker + R2 + Firebase Auth (RS256). لا أسرار في الكود�
   `POST /notifications/bulk` (خلف المفتاح+الصلاحية، 50 طلباً كحد أقصى)،
   `POST /notifications/test {channel}` للمطور فقط ولوجهته من
   `TEST_NOTIFY_EMAIL/PHONE` حصراً.
-- الإرسال: بريد Resend (`RESEND_API_KEY` + `NOTIFY_FROM_EMAIL` أو
-  `INVOICE_FROM_EMAIL`) مع مرفق PDF عند `attachInvoice`، أو `MAIL_WEBHOOK_*`؛
-  واتساب Meta Cloud API (`WHATSAPP_TOKEN` + `WHATSAPP_PHONE_NUMBER_ID`)،
-  قالب معتمد `WHATSAPP_TEMPLATE_NAME/LANG` إن ضُبط (معاملاته بالترتيب:
-  اسم العميل، رقم الطلب، الحالة) وإلا نص + مستند فاتورة برابط موقّع.
+- إعداد المزودين من بطاقة المطور فقط في الكنترول (مركز تحديثات العملاء >
+  الإعدادات التلقائية > إعداد مزودي واتساب والبريد):
+  `GET/PUT /notifications/provider-config` و
+  `POST /notifications/provider-config/test {channel}` (اختبار اتصال قراءة
+  فقط، لا رسالة لأحد). الإعداد غير السري في R2 الخاص
+  `private/settings/provider-config.json`، والأسرار (توكن واتساب، مفاتيح
+  Resend/Brevo/Mailjet، verify/app secret) مشفرة AES-GCM-256 في
+  `private/settings/provider-secrets.enc.json` بمفتاح مشتق من سر بيئة
+  Worker واحد `PROVIDER_CONFIG_ENCRYPTION_KEY` (32 حرفاً فأكثر). بلا هذا
+  السر يُرفض حفظ أي سر (`ENCRYPTION_KEY_MISSING`) ولا يُكتب نص مكشوف أبداً،
+  ولا يعود أي سر للواجهة (فقط configured/source/آخر 4 مقنّعة). المحفوظ
+  يتقدم على متغيرات البيئة القديمة التي تبقى بديلاً.
+- الإرسال: بريد قابل للتبديل Resend/Brevo/Mailjet/`MAIL_WEBHOOK_*`
+  (اختيار صريح أو auto بترتيبها مع تجاوز المستنفد)، مرسل افتراضي
+  `info@safaqatkitabiya.com` بقالب الشعار الرسمي ومرفق PDF عند
+  `attachInvoice`، حصص يومية/شهرية (افتراضي الخطة المجانية أو من البطاقة)
+  وعدّاد في R2 الخاص؛ نفاد الحصة أو 429 = `queued_provider` قابل لإعادة
+  المحاولة من السجل، ومفتاح إيقاف بريد/واتساب في البطاقة.
+  واتساب Meta Cloud API: داخل نافذة خدمة 24 ساعة (تُتتبع من رسائل العميل
+  الواردة في الـWebhook بهاش الرقم) نص حر + مستند فاتورة برابط موقّع،
+  وخارجها قالب utility معتمد (اسم عام أو لكل حدث، معاملاته بالترتيب:
+  اسم العميل، رقم الطلب، الحالة، ورابع اختياري رابط الفاتورة إن فُعّل في
+  البطاقة)؛ بلا قالب خارج النافذة = `queued_provider` بصدق.
   غياب المزود = `queued_provider` محفوظ في `notification_log` بحمولة إعادة
   محاولة، وفشل المزود = `failed` بخطأ مختصر بلا أسرار.
 - `GET /invoices/link/:token` — رابط فاتورة HMAC-SHA256 بسر
@@ -144,14 +162,18 @@ Cloudflare Worker + R2 + Firebase Auth (RS256). لا أسرار في الكود�
    تنبيه: فتح حساب PayPal للاستلام والسحب قد يتطلب تحقق هوية/حساباً
    بنكياً حسب البلد، والاستلام غير متاح في كل الدول؛ وPayPal يخصم عمولة
    عن كل عملية. تأكد من أهلية حساب الاستلام قبل قلب المفتاح.
-4. **مركز تحديثات العملاء** (v3.6): `NOTIFY_FROM_EMAIL` (اختياري، وإلا
-   `INVOICE_FROM_EMAIL`)، واتساب: `WHATSAPP_TOKEN` (Secret) +
-   `WHATSAPP_PHONE_NUMBER_ID` + اختيارياً `WHATSAPP_TEMPLATE_NAME` /
-   `WHATSAPP_TEMPLATE_LANG` / `WHATSAPP_VERIFY_TOKEN` (Secret) /
-   `WHATSAPP_APP_SECRET` (Secret) / `WHATSAPP_API_VERSION`، ورابط الفاتورة:
-   `NOTIFY_LINK_SECRET` (Secret، 16 حرفاً فأكثر)، واختبار المطور:
-   `TEST_NOTIFY_EMAIL` / `TEST_NOTIFY_PHONE`. بلا مزود تبقى الرسائل
-   `queued_provider` في السجل ولا تُدّعى مرسلة.
+4. **مركز تحديثات العملاء** (v3.9): الطريق الأساسي بطاقة المطور في الكنترول،
+   وتحتاج سر بيئة واحداً فقط: `PROVIDER_CONFIG_ENCRYPTION_KEY` (Secret،
+   32 حرفاً فأكثر، قيمة عشوائية طويلة) لتشفير الأسرار المحفوظة من البطاقة.
+   بديل البيئة الكامل ما زال يعمل: `NOTIFY_FROM_EMAIL`/`INVOICE_FROM_EMAIL`،
+   `RESEND_API_KEY`/`BREVO_API_KEY`/`MAILJET_API_KEY`+`MAILJET_SECRET_KEY`/
+   `MAIL_WEBHOOK_URL`+`MAIL_WEBHOOK_TOKEN`، واتساب `WHATSAPP_TOKEN` (Secret)
+   + `WHATSAPP_PHONE_NUMBER_ID` + اختيارياً `WHATSAPP_WABA_ID` /
+   `WHATSAPP_TEMPLATE_NAME` / `WHATSAPP_TEMPLATE_LANG` /
+   `WHATSAPP_VERIFY_TOKEN` (Secret) / `WHATSAPP_APP_SECRET` (Secret) /
+   `WHATSAPP_API_VERSION`، ورابط الفاتورة `NOTIFY_LINK_SECRET` (Secret،
+   16 حرفاً فأكثر)، واختبار المطور `TEST_NOTIFY_EMAIL` / `TEST_NOTIFY_PHONE`.
+   بلا مزود تبقى الرسائل `queued_provider` في السجل ولا تُدّعى مرسلة.
 5. متغيرات عادية: `FIREBASE_PROJECT_ID`، `STORE_ORIGIN` (في wrangler.toml).
 
 ## ربط الفهرسة بنطاق المتجر (Cloudflare، بلا كود)
