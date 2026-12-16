@@ -156,19 +156,39 @@ export default {
       /* جلسة موحّدة بين المتجر وصفحة التطبيق: توكن Firebase المتحقق منه
        * يُحفظ كوكي HttpOnly على النطاق الأم، ولا يصل لJavaScript أبداً. */
       if (pathname === "/session/bridge" && (request.method === "POST" || request.method === "DELETE")) {
+        const cookie = request.headers.get("Cookie") || "";
+        const cm = cookie.match(/(?:^|;\s*)safaqat_session=([^;]+)/);
         if (request.method === "DELETE") {
+          if (bucket && cm && !cm[1].includes(".")) await bucket.delete(`private/sessions/${cm[1]}.json`).catch(() => {});
           return jsonResponse({ ok: true }, 200, { ...corsHeaders, "Cache-Control": "no-store",
             "Set-Cookie": "safaqat_session=; Domain=.safaqatkitabiya.com; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0" });
         }
         const sessionUser = await requireFirebaseUser(request, projectId);
         if (!sessionUser) return jsonResponse({ ok: false }, 401, corsHeaders);
-        return jsonResponse({ ok: true }, 200, { ...corsHeaders, "Cache-Control": "no-store",
-          "Set-Cookie": `safaqat_session=${sessionUser.token}; Domain=.safaqatkitabiya.com; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=3600` });
+        const body = await request.json().catch(() => ({}));
+        const profile = await fetchFirestoreDoc(`users/${encodeURIComponent(sessionUser.uid)}`, sessionUser.token, projectId).catch(() => null);
+        const ap = (profile && profile.assistantPrefs) || {};
+        const persona = body.persona === "rawi" || body.persona === "mai" ? body.persona : (ap.persona === "rawi" ? "rawi" : "mai");
+        const sid = crypto.randomUUID().replace(/-/g, "");
+        const rec = { uid: sessionUser.uid, email: sessionUser.email, name: sessionUser.name || "", photo: sessionUser.photo || "",
+          persona, visible: body.visible !== false && ap.visible !== false, exp: Date.now() + 30 * 24 * 3600 * 1000 };
+        if (bucket) await bucket.put(`private/sessions/${sid}.json`, JSON.stringify(rec), { httpMetadata: { contentType: "application/json" } });
+        return jsonResponse({ ok: true, assistant: { persona, visible: rec.visible } }, 200, { ...corsHeaders, "Cache-Control": "no-store",
+          "Set-Cookie": `safaqat_session=${bucket ? sid : sessionUser.token}; Domain=.safaqatkitabiya.com; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${30 * 24 * 3600}` });
       }
       if (pathname === "/session/me" && request.method === "GET") {
         const cookie = request.headers.get("Cookie") || "";
         const match = cookie.match(/(?:^|;\s*)safaqat_session=([^;]+)/);
-        const sessionUser = match ? await requireFirebaseUser(request, projectId, decodeURIComponent(match[1])) : null;
+        if (!match) return jsonResponse({ ok: false, user: null }, 401, { ...corsHeaders, "Cache-Control": "no-store" });
+        if (!match[1].includes(".") && bucket) {
+          const obj = await bucket.get(`private/sessions/${match[1]}.json`).catch(() => null);
+          const rec = obj ? await obj.json().catch(() => null) : null;
+          if (!rec || rec.exp < Date.now()) return jsonResponse({ ok: false, user: null }, 401, { ...corsHeaders, "Cache-Control": "no-store" });
+          return jsonResponse({ ok: true, user: { uid: rec.uid, email: rec.email, name: rec.name || "", photo: rec.photo || "" },
+            assistant: { persona: rec.persona === "rawi" ? "rawi" : "mai", visible: rec.visible !== false } },
+            200, { ...corsHeaders, "Cache-Control": "no-store" });
+        }
+        const sessionUser = await requireFirebaseUser(request, projectId, decodeURIComponent(match[1]));
         if (!sessionUser) return jsonResponse({ ok: false, user: null }, 401, { ...corsHeaders, "Cache-Control": "no-store" });
         const profile = await fetchFirestoreDoc(`users/${encodeURIComponent(sessionUser.uid)}`, sessionUser.token, projectId).catch(() => null);
         const ap = (profile && profile.assistantPrefs) || {};
