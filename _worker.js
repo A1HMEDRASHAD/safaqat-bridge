@@ -1126,6 +1126,27 @@ export default {
       }
 
 
+      /* Android App Links لنطاق api: حتى تفتح روابط الجسر الخادمية
+         (/book و/author و/bundle) تطبيق صاد مباشرة عند تثبيته.
+         البصمات نفسها المنشورة على نطاقي المتجر والتطبيق (علنية). */
+      if (pathname === "/.well-known/assetlinks.json" && (request.method === "GET" || request.method === "HEAD")) {
+        const body = JSON.stringify([{
+          relation: ["delegate_permission/common.handle_all_urls"],
+          target: {
+            namespace: "android_app",
+            package_name: "com.safaqatkitabiya.saad",
+            sha256_cert_fingerprints: [
+              "41:33:4B:56:D4:EC:1F:62:0A:2F:22:52:AC:5E:6B:51:C8:97:4F:8C:1C:2A:2D:DC:7F:30:02:64:4A:1A:27:4F",
+              "B2:4C:CD:CE:9A:55:5F:E5:17:E9:6C:43:DD:8A:70:43:3E:DF:AE:11:D4:69:AF:75:6B:A8:41:27:4C:FD:C7:A6"
+            ]
+          }
+        }]);
+        return new Response(request.method === "HEAD" ? null : body, {
+          status: 200,
+          headers: { ...corsHeaders, "Content-Type": "application/json", "Cache-Control": "public, max-age=3600, s-maxage=3600" }
+        });
+      }
+
       /* خلاصات كتالوج للمنصات (Google Merchant / Meta / TikTok / YouTube):
          من نفس محمّل الكتالوج (Firestore books+authors، المنشور فقط، حقول بيضاء).
          YouTube Shopping يستخدم صيغة Google Merchant نفسها. */
@@ -4779,6 +4800,15 @@ ${jsonLd ? `<script type="application/ld+json">${JSON.stringify(jsonLd).replace(
 </head><body>${body}</body></html>`;
 }
 
+/* رابط «افتح في تطبيق صاد» لصفحات الجسر الخادمية: intent أندرويد بالحزمة
+ * يفتح التطبيق المثبت على نفس المستوى (كتاب/مؤلف/باكج)، وإن لم يكن
+ * مثبتاً يرجع المتصفح لصفحة المتجر بدل صفحة خطأ. */
+function saadAppLinkHtml(path, fallbackUrl, label) {
+  const cleanPath = String(path || "").replace(/^\/+/, "");
+  const href = `intent://${cleanPath}#Intent;scheme=saad;package=com.safaqatkitabiya.saad;S.browser_fallback_url=${encodeURIComponent(fallbackUrl)};end`;
+  return `<p><a href="${escapeHtml(href)}">${escapeHtml(label)}</a></p>`;
+}
+
 function buildSeoPage(kind, doc, id, storeOrigin, bridgeOrigin, preview = null, currencyCfg = null, shipZone = null) {
   const baseCurrency = currencyCfg?.baseCurrency || "EGP";
   const baseSymbol = currencyCfg?.baseSymbol || STORE_CURRENCIES[baseCurrency]?.symbol || baseCurrency;
@@ -4820,7 +4850,9 @@ function buildSeoPage(kind, doc, id, storeOrigin, bridgeOrigin, preview = null, 
       price: price > 0 ? { amount: price, currency: baseCurrency, availability: outOfStock ? "out of stock" : "in stock" } : null,
       body: `<main><h1>${escapeHtml(title)}</h1>${author ? `<p>${escapeHtml(author)}</p>` : ""}` +
         (image ? `<img src="${escapeHtml(image)}" alt="${escapeHtml(title)}" width="400">` : "") +
-        `<p>${escapeHtml(desc)}</p><p><a href="${escapeHtml(canonical)}">شراء الكتاب من متجر صفقات كتابية</a></p></main>`
+        `<p>${escapeHtml(desc)}</p>` +
+        saadAppLinkHtml(`book/${encodeURIComponent(id)}`, canonical, "افتح الكتاب في تطبيق صاد") +
+        `<p><a href="${escapeHtml(canonical)}">شراء الكتاب من متجر صفقات كتابية</a></p></main>`
     });
   }
   if (kind === "author") {
@@ -4831,7 +4863,9 @@ function buildSeoPage(kind, doc, id, storeOrigin, bridgeOrigin, preview = null, 
     return seoHtmlPage({
       title: `${name} | صفقات كتابية`, description: desc, canonical, image, ogType: "profile",
       jsonLd: { "@context": "https://schema.org", "@type": "Person", name, url: canonical, image: image || undefined },
-      body: `<main><h1>${escapeHtml(name)}</h1><p>${escapeHtml(desc)}</p><p><a href="${escapeHtml(canonical)}">صفحة المؤلف وكتبه</a></p></main>`
+      body: `<main><h1>${escapeHtml(name)}</h1><p>${escapeHtml(desc)}</p>` +
+        saadAppLinkHtml(`author/${encodeURIComponent(id)}`, canonical, "افتح صفحة المؤلف في تطبيق صاد") +
+        `<p><a href="${escapeHtml(canonical)}">صفحة المؤلف وكتبه</a></p></main>`
     });
   }
   const c = publicContract({ ...doc, id }, storeOrigin, bridgeOrigin);
@@ -4981,7 +5015,9 @@ function buildBundlePage({ title, description, books, price, oldPrice, canonical
     body: `<main><h1>${escapeHtml(title)}</h1><p>${escapeHtml(description)}</p>` +
       (price !== null && price !== undefined
         ? `<p>سعر الباكج: ${fmtPrice(price)} ${escapeHtml(baseSymbol)}${oldPrice > price ? ` <s>${fmtPrice(oldPrice)} ${escapeHtml(baseSymbol)}</s>` : ""}</p>` : "") +
-      `<ul>${list}</ul><p><a href="${escapeHtml(storeUrl)}">اطلب الباكج من متجر صفقات كتابية</a></p></main>`
+      `<ul>${list}</ul>` +
+      saadAppLinkHtml(`bundle/${ids.map(encodeURIComponent).join(",")}`, storeUrl, "افتح الباكج في تطبيق صاد") +
+      `<p><a href="${escapeHtml(storeUrl)}">اطلب الباكج من متجر صفقات كتابية</a></p></main>`
   });
 }
 
