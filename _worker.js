@@ -820,11 +820,12 @@ export default {
           // (النموذج قد لا يكون متاحاً لهذا المفتاح/الحصة، فنجرّب التالي عند خطأ نموذج/حصة فقط)
           const models = configuredModel.startsWith("gemini")
             ? [configuredModel]
-            : ["gemini-2.5-flash-lite", "gemini-2.0-flash-lite", "gemini-flash-lite-latest", "gemini-2.5-flash", "gemini-2.0-flash"];
+            : ["gemini-flash-lite-latest", "gemini-flash-lite-latest", "gemini-flash-lite-latest", "gemini-flash-latest"];
           let upstreamStatus = 0;
           let lastModel = models[models.length - 1];
           const attempts = [];
           for (const model of models) {
+            if (attempts.length) await new Promise((r) => setTimeout(r, 1500));
             lastModel = model;
             const generationConfig = { maxOutputTokens: 500 };
             if (model.includes("2.5")) generationConfig.thinkingConfig = { thinkingBudget: 0 };
