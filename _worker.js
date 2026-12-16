@@ -234,7 +234,7 @@ export default {
         const subKey = `private/subscriptions/${sessionUser.uid}.json`;
         if (subscription && bucket) await bucket.put(subKey, JSON.stringify(subscription), { httpMetadata: { contentType: "application/json" } }).catch(() => {});
         if (!subscription && bucket) { const o = await bucket.get(subKey).catch(() => null); subscription = o ? await o.json().catch(() => null) : null; }
-        const rec = { uid: sessionUser.uid, email: sessionUser.email, name: sessionUser.name || "", photo: sessionUser.photo || "",
+        const rec = { uid: sessionUser.uid, email: sessionUser.email, name: profile?.displayName || sessionUser.name || "", photo: profile?.avatarUrl || profile?.photoURL || sessionUser.photo || "",
           persona, personaUpdatedAt, visible: body.visible !== false && ap.visible !== false, subscription: subscription || null, exp: Date.now() + 30 * 24 * 3600 * 1000 };
         if (bucket) await bucket.put(`private/sessions/${sid}.json`, JSON.stringify(rec), { httpMetadata: { contentType: "application/json" } });
         return jsonResponse({ ok: true, assistant: { persona, visible: rec.visible }, subscription: rec.subscription }, 200, { ...corsHeaders, "Cache-Control": "no-store",
@@ -256,7 +256,7 @@ export default {
         if (!sessionUser) return jsonResponse({ ok: false, user: null }, 401, { ...corsHeaders, "Cache-Control": "no-store" });
         const profile = await fetchFirestoreDoc(`users/${encodeURIComponent(sessionUser.uid)}`, sessionUser.token, projectId).catch(() => null);
         const ap = (profile && profile.assistantPrefs) || {};
-        return jsonResponse({ ok: true, user: { uid: sessionUser.uid, email: sessionUser.email, name: sessionUser.name || "", photo: sessionUser.photo || "" },
+        return jsonResponse({ ok: true, user: { uid: sessionUser.uid, email: sessionUser.email, name: sessionUser.name || "", photo: profile?.avatarUrl || profile?.photoURL || sessionUser.photo || "" },
           assistant: { persona: ap.persona === "rawi" ? "rawi" : "mai", visible: ap.visible !== false } },
           200, { ...corsHeaders, "Cache-Control": "no-store" });
       }
