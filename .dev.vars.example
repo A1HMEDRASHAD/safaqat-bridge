@@ -24,3 +24,16 @@ WHATSAPP_API_VERSION=v21.0
 NOTIFY_LINK_SECRET=
 TEST_NOTIFY_EMAIL=
 TEST_NOTIFY_PHONE=
+
+# بريد مجاني قابل للتبديل (أسماء فقط؛ الأسرار في Cloudflare Secrets)
+EMAIL_PROVIDER=auto
+EMAIL_ENABLED=true
+EMAIL_DAILY_LIMIT=
+EMAIL_MONTHLY_LIMIT=
+BREVO_API_KEY=
+MAILJET_API_KEY=
+MAILJET_SECRET_KEY=
+PROVIDER_CONFIG_ENCRYPTION_KEY=
+# تنبيهات داخلية للموظفين (بريد + كنترول فقط)
+INTERNAL_ALERTS_ENABLED=true
+KONTROL_ORIGIN=https://kontrol.safaqatkitabiya.com

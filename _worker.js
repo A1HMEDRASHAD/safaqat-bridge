@@ -1,6 +1,6 @@
 /**
  * ============================================================================
- * Safaqat Bridge v3.9 — الجسر السحابي الموحّد لدار صفقات كتابية ومنصة «ص»
+ * Safaqat Bridge v3.10 — الجسر السحابي الموحّد لدار صفقات كتابية ومنصة «ص»
  * v3.7: مفاتيح الميزات تُحفظ في R2 الخاص بالجسر بعد تحقق المطور خادمياً،
  * فلا تتوقف على سر حساب خدمة Firebase ولا على قاعدة Firestore منشورة.
  * v3.6: مركز تحديثات عملاء (بريد/واتساب/داخل الحساب/سجل/قوالب/رابط فاتورة موقّع).
@@ -146,7 +146,7 @@ export default {
           {
             ok: true,
             service: "safaqat-bridge",
-            version: "3.9",
+            version: "3.10",
             // هل أسرار PayPal وسعر التحويل مهيأة في البيئة (بلا قيم)
             // هل سر حساب خدمة Firebase مهيأ (قيمة منطقية فقط، بلا أي سر).
             // لم يعد شرطاً لمفاتيح الميزات: مصدرها R2 الخاص بالجسر (أدناه)،
@@ -167,8 +167,11 @@ export default {
             invoiceEmailConfigured: healthProviders.email,
             // مركز تحديثات العملاء: تهيئة فقط بلا قيم أسرار (محفوظ مشفر أو بيئة)
             notificationsConfigured: healthProviders.email || healthProviders.whatsapp,
-            whatsappConfigured: healthProviders.whatsapp,
+            whatsappConfigured: false, // واتساب يدوي بالكامل بقرار أحمد: لا API ولا ربط
+            whatsappManual: true,
             providerEncryptionConfigured: healthProviders.encryption,
+            // تنبيهات داخلية للموظفين (بريد + كنترول فقط، بلا واتساب)
+            internalAlertsEnabled: String(env?.INTERNAL_ALERTS_ENABLED || "").trim().toLowerCase() !== "false",
             providerSecretsStored: healthProviders.secretsStored,
             invoiceLinkConfigured: String(env?.NOTIFY_LINK_SECRET || "").length >= 16,
             r2Connected,
@@ -1237,11 +1240,18 @@ export default {
         const body = await request.json().catch(() => ({}));
         const result = await createBookOrder(env, projectId, user, body, request.headers.get("Idempotency-Key"));
         if (!result.ok) return jsonResponse(result, result.status || 400, corsHeaders);
-        let invoice = null;
-        if (body.sendInvoice !== false && flagOn(flags, "store.invoice_email")) {
-          invoice = await issueInvoice(env, projectId, user, "order", result.orderId, bucket).catch(() => ({
-            status: "failed"
-          }));
+        // الفاتورة تُحفظ في حساب العميل دائماً وتُرسل بريداً في الوقت نفسه؛
+        // غياب المزود/نفاد الحصة = queued_provider محفوظة عنده وفي الطابور
+        const invoice = await issueInvoice(env, projectId, user, "order", result.orderId, bucket, {
+          sendEmail: body.sendInvoice !== false && flagOn(flags, "store.invoice_email")
+        }).catch(() => ({ status: "failed" }));
+        if (!result.duplicate) {
+          await dispatchInternalAlert(env, projectId, user, {
+            event: "new_order", kind: "order", orderId: result.orderId,
+            orderNumber: result.orderNumber, total: result.total, currency: "EGP",
+            itemsCount: Array.isArray(result.items) ? result.items.length : null,
+            status: "pending", paymentStatus: "unpaid"
+          }).catch(() => null);
         }
         return jsonResponse({ ...result, invoice }, 201, corsHeaders);
       }
@@ -1262,11 +1272,16 @@ export default {
         const body = await request.json().catch(() => ({}));
         const result = await createSubscriptionOrder(env, projectId, user, body, request.headers.get("Idempotency-Key"));
         if (!result.ok) return jsonResponse(result, result.status || 400, corsHeaders);
-        let invoice = null;
-        if (body.sendInvoice !== false && flagOn(flags, "store.invoice_email")) {
-          invoice = await issueInvoice(env, projectId, user, "subscription", result.orderId, bucket).catch(() => ({
-            status: "failed"
-          }));
+        const invoice = await issueInvoice(env, projectId, user, "subscription", result.orderId, bucket, {
+          sendEmail: body.sendInvoice !== false && flagOn(flags, "store.invoice_email")
+        }).catch(() => ({ status: "failed" }));
+        if (!result.duplicate) {
+          await dispatchInternalAlert(env, projectId, user, {
+            event: "new_subscription", kind: "subscription", orderId: result.orderId,
+            orderNumber: result.ticketCode, total: result.total, currency: "EGP",
+            packageName: result.packageName, durationDays: result.durationDays,
+            status: "pending", paymentStatus: "unpaid"
+          }).catch(() => null);
         }
         return jsonResponse({ ...result, invoice }, 201, corsHeaders);
       }
@@ -1323,13 +1338,18 @@ export default {
           pathname === "/payments/paypal/create"
             ? await createPaypalPayment(env, projectId, user, body)
             : await capturePaypalPayment(env, projectId, user, body);
-        // بعد دفع مؤكد: إعادة إصدار الفاتورة بحالة «مدفوع» وإرسالها للعميل
-        if (
-          pathname === "/payments/paypal/capture" && result.ok && !result.duplicate &&
-          body.sendInvoice !== false && flagOn(flags, "store.invoice_email")
-        ) {
-          result.invoice = await issueInvoice(env, projectId, user, result.kind, result.orderId, bucket)
-            .catch(() => ({ status: "failed" }));
+        // بعد دفع مؤكد: فاتورة محفوظة في حساب العميل + بريد متزامن،
+        // وتنبيه داخلي فوري للموظفين (بريد + كنترول فقط)
+        if (pathname === "/payments/paypal/capture" && result.ok && !result.duplicate) {
+          result.invoice = await issueInvoice(env, projectId, user, result.kind, result.orderId, bucket, {
+            sendEmail: body.sendInvoice !== false && flagOn(flags, "store.invoice_email")
+          }).catch(() => ({ status: "failed" }));
+          await dispatchInternalAlert(env, projectId, user, {
+            event: "payment_confirmed", kind: result.kind, orderId: result.orderId,
+            orderNumber: result.invoice?.orderNumber || result.orderId,
+            total: result.egpTotal ?? result.amount, currency: result.egpTotal ? "EGP" : (result.currency || "EGP"),
+            status: "paid", paymentStatus: "paid", paymentId: result.paymentId
+          }).catch(() => null);
         }
         return jsonResponse(result, result.httpStatus || (result.ok ? 200 : 400), corsHeaders);
       }
@@ -2237,6 +2257,9 @@ const PERMISSION_CATALOG = {
   "notifications.bulk": "إرسال تحديثات جماعي",
   "notifications.log": "سجل إرسال التحديثات",
   "notifications.settings": "إعدادات تحديثات العملاء",
+  "notifications.alerts_view": "عرض التنبيهات الداخلية ومستلميها",
+  "notifications.alerts_edit": "تحرير مستلمي التنبيهات الداخلية وإغلاقها",
+  "notifications.alerts_test": "إرسال اختبار تنبيه داخلي",
   "features.toggle": "تبديل مفاتيح الميزات",
   "settings.branding": "هوية الموقع", "settings.labels": "تسميات", "settings.visibility": "إظهار الأقسام",
   "audit.view": "سجل التدقيق", "files.upload_public": "رفع ملفات عامة", "files.delete": "حذف ملفات",
@@ -2327,7 +2350,7 @@ const FEATURE_CATALOG = {
   // الدفع الإلكتروني مطفأ افتراضياً بقرار أحمد؛ الإطفاء يرفض نقاط PayPal فعلياً
   "payments.online": { scope: "public", label: "الدفع الإلكتروني (PayPal)", def: false },
   "payments.cod": { scope: "public", label: "الدفع عند الاستلام", def: true },
-  "store.invoice_email": { scope: "public", label: "فاتورة PDF لبريد العميل", def: false },
+  "store.invoice_email": { scope: "public", label: "فاتورة PDF لبريد العميل", def: true },
   "seo.sitemap": { scope: "public", label: "خريطة الموقع الديناميكية", def: true },
   "app.landing": { scope: "public", label: "صفحة التطبيق التعريفية", def: true },
   "design.glass_v2": { scope: "public", label: "اللوك الزجاجي الجديد", def: false },
@@ -2338,6 +2361,8 @@ const FEATURE_CATALOG = {
   // مركز تحديثات العملاء: طلبه أحمد صراحة فيعمل افتراضياً؛ الأحداث/القنوات
   // التفصيلية في settings/notification_settings لا في هذا الكتالوج
   "kontrol.customer_updates": { scope: "kontrol", label: "مركز تحديثات العملاء", def: true },
+  // تنبيهات داخلية فورية (طلب/دفع/اشتراك) بريداً وإشعار كنترول فقط — أمر أحمد
+  "kontrol.internal_alerts": { scope: "kontrol", label: "التنبيهات الداخلية للموظفين", def: true },
   "notifications.auto_email": { scope: "kontrol", label: "إشعارات بريد تلقائية عند تغير الحالة", def: true },
   "notifications.auto_whatsapp": { scope: "kontrol", label: "إشعارات واتساب تلقائية عند تغير الحالة", def: true },
   "notifications.bulk": { scope: "kontrol", label: "إرسال تحديثات جماعي", def: false },
@@ -3176,7 +3201,7 @@ async function createSubscriptionOrder(env, projectId, user, body, idempotencyKe
     return { ok: false, status: 502, code: "ORDER_WRITE_FAILED", message: "تعذر حفظ طلب الاشتراك؛ غالباً قواعد Firestore أو سر حساب الخدمة." };
   }
   await writeAuditLog(env, projectId, user, "subscriptions.order", { orderId, packageId, total }).catch(() => {});
-  return { ok: true, orderId, ticketCode: payload.ticketCode, packageId, durationDays, subtotal: price, discount: couponInfo.discount, total };
+  return { ok: true, orderId, ticketCode: payload.ticketCode, packageId, packageName: payload.packageName, durationDays, subtotal: price, discount: couponInfo.discount, total };
 }
 
 /* ============================================================================
@@ -3607,12 +3632,13 @@ function invoiceR2Key(order, orderId) {
   return `private/invoices/${uid}/${sanitizeSegment(orderId) || "order"}.pdf`;
 }
 
-async function issueInvoice(env, projectId, user, kind, orderId, bucket) {
+async function issueInvoice(env, projectId, user, kind, orderId, bucket, opts = {}) {
   const order = await fetchOrderDoc(env, projectId, user, kind, orderId);
   if (!order) return { status: "not_found", httpStatus: 404, message: "الطلب غير موجود." };
   const roleInfo = await resolveUserRole(user, projectId);
   const isOwner = order.userId === user.uid || String(order.userEmail || "").toLowerCase() === user.email;
-  if (!isOwner && !roleInfo.isDeveloper && !roleInfo.isAdmin && !hasPermission(roleInfo, "orders.view")) {
+  // staffRetry: إعادة محاولة من السجل بصلاحية إشعارات تحقق منها المسار قبلاً
+  if (!opts.staffRetry && !isOwner && !roleInfo.isDeveloper && !roleInfo.isAdmin && !hasPermission(roleInfo, "orders.view")) {
     return { status: "forbidden", httpStatus: 403, message: "هذه الفاتورة لصاحب الطلب فقط." };
   }
   // بيانات تسجيل العميل من ملفه (إن وُجد) + بريده الموثّق من التوكن
@@ -3627,12 +3653,18 @@ async function issueInvoice(env, projectId, user, kind, orderId, bucket) {
       customMetadata: { orderId, ownerUid: String(order.userId || user.uid), issuedBy: user.email }
     });
   }
-  const sent = await sendInvoiceEmail(env, invoice, pdfBytes);
+  const sent = opts.sendEmail === false
+    ? { status: "saved", provider: "none", error: "invoice_email_disabled",
+        message: "صدرت الفاتورة وحُفظت في حساب العميل؛ إرسال البريد موقوف بمفتاحه ويمكن إرسالها من مركز التحديثات." }
+    : await sendInvoiceEmail(env, invoice, pdfBytes);
+  const delivery = await recordInvoiceDelivery(env, projectId, user, kind, orderId, order, invoice, sent)
+    .catch(() => ({ logId: "", savedToAccount: false }));
   await writeAuditLog(env, projectId, user, "invoices.issue", { orderId, kind, emailStatus: sent.status }).catch(() => {});
   return {
-    status: sent.status, // sent | queued_provider | failed
+    status: sent.status, // sent | queued_provider | failed | saved
     httpStatus: sent.status === "failed" ? 502 : 200,
-    orderId, invoiceNumber: invoice.number, to: customerEmail,
+    orderId, orderNumber: invoice.orderNumber, invoiceNumber: invoice.number, to: customerEmail,
+    logId: delivery.logId, savedToAccount: delivery.savedToAccount,
     downloadPath: `/invoices/${encodeURIComponent(orderId)}.pdf${kind === "subscription" ? "?kind=subscription" : ""}`,
     message: sent.message
   };
@@ -3725,7 +3757,7 @@ function brandedFrom(rawFrom) {
 /* قالب HTML بريدي عربي RTL: جداول + أنماط مضمّنة لتوافق Gmail/Outlook/Apple Mail،
  * ترويسة كريمية بشعار الدار الرسمي (خلفية الصورة نفسها كريمية مزخرفة)،
  * جسم فاتح مقروء، تذييل رسمي. النسخة النصية ترافق دائماً في حقل text. */
-function buildBrandedEmailHtml(subject, bodyText) {
+function buildBrandedEmailHtml(subject, bodyText, cta = null) {
   const paras = String(bodyText || "").split("\n")
     .map((l) => l.trim()
       ? `<p style="margin:0 0 12px;font-size:16px;line-height:1.9;color:${EMAIL_BRAND.ink}">${escapeHtml(l)}</p>`
@@ -3752,7 +3784,7 @@ function buildBrandedEmailHtml(subject, bodyText) {
     `<h1 style="margin:0 0 18px;font-family:Tahoma,Arial,sans-serif;font-size:20px;line-height:1.6;color:${EMAIL_BRAND.ink}">${escapeHtml(String(subject || ""))}</h1>` +
     `<div class="sf-text" style="font-family:Tahoma,Arial,sans-serif">${paras}</div>` +
     `<table role="presentation" cellpadding="0" cellspacing="0" style="margin:22px auto 4px"><tr>` +
-    `<td style="border-radius:999px;background:${EMAIL_BRAND.red}"><a href="${EMAIL_BRAND.accountUrl}" style="display:inline-block;padding:12px 28px;font-family:Tahoma,Arial,sans-serif;font-size:15px;font-weight:bold;color:#ffffff;text-decoration:none">متابعة حسابي وطلباتي</a></td>` +
+    `<td style="border-radius:999px;background:${EMAIL_BRAND.red}"><a href="${escapeHtml(cta?.url || EMAIL_BRAND.accountUrl)}" style="display:inline-block;padding:12px 28px;font-family:Tahoma,Arial,sans-serif;font-size:15px;font-weight:bold;color:#ffffff;text-decoration:none">${escapeHtml(cta?.label || "متابعة حسابي وطلباتي")}</a></td>` +
     `</tr></table></td></tr>` +
     `<tr><td class="sf-foot" align="center" style="background:${EMAIL_BRAND.cream};padding:20px 24px;font-family:Tahoma,Arial,sans-serif;font-size:13px;line-height:1.9;color:${EMAIL_BRAND.muted}">` +
     `${EMAIL_BRAND.name}<br>` +
@@ -3784,14 +3816,14 @@ async function sendInvoiceEmail(env, invoice, pdfBytes) {
   const outcome = await dispatchNotificationEmail(env, null, {
     to: invoice.customerEmail, subject, body: text, attachment
   }).catch(() => ({ status: "failed", error: "email_provider_unreachable" }));
-  if (outcome.status === "sent") return { status: "sent", message: "أُرسلت الفاتورة إلى بريد العميل." };
+  if (outcome.status === "sent") return { status: "sent", provider: outcome.provider || "", providerMessageId: outcome.providerMessageId || "", message: "أُرسلت الفاتورة إلى بريد العميل." };
   if (outcome.status === "queued_provider") {
     return {
-      status: "queued_provider",
+      status: "queued_provider", provider: outcome.provider || "none", error: outcome.error || "",
       message: "صدرت الفاتورة وحُفظت خاصة، والإرسال في طابور المزود حتى يهيئ المطور مزود بريد من بطاقة إعداد المزودين في الكنترول (مركز تحديثات العملاء > الإعدادات التلقائية) أو من بيئة Worker."
     };
   }
-  return { status: "failed", message: "رفض مزود البريد الإرسال؛ الفاتورة محفوظة ويمكن إعادة المحاولة." };
+  return { status: "failed", provider: outcome.provider || "none", error: outcome.error || "", message: "رفض مزود البريد الإرسال؛ الفاتورة محفوظة ويمكن إعادة المحاولة." };
 }
 
 function bytesToBase64(bytes) {
@@ -4307,12 +4339,48 @@ function emailProviderAvailability(env, pc) {
   };
 }
 
-/* ترتيب محاولة مزودي البريد: اختيار البطاقة الصريح يلزم وحده،
- * وauto يجرّب المتاح بالترتيب مع تجاوز المستنفد/المحدود إلى التالي. */
-function emailProviderOrder(settings, pc, availability) {
+/* تحكم بيئة Worker بالبريد (بلا أي سر في الكود/الكنترول):
+ * EMAIL_PROVIDER=auto|resend|brevo|mailjet|webhook|none يلزم وحده ويتقدم
+ * على بطاقة المطور وإعدادات المركز؛ EMAIL_ENABLED=false مفتاح إيقاف فوري؛
+ * EMAIL_DAILY_LIMIT/EMAIL_MONTHLY_LIMIT يتقدمان على حد البطاقة.
+ * الأسرار نفسها: RESEND_API_KEY / BREVO_API_KEY / MAILJET_API_KEY+
+ * MAILJET_SECRET_KEY / MAIL_WEBHOOK_TOKEN في بيئة Worker فقط (أو مشفرة
+ * من بطاقة المطور القائمة — لا خانة مفتاح جديدة). */
+function emailEnvConfig(env) {
+  const rawProvider = String(env?.EMAIL_PROVIDER || "").trim().toLowerCase();
+  const provider = ["auto", "resend", "brevo", "mailjet", "webhook"].includes(rawProvider)
+    ? rawProvider
+    : ["none", "off", "disabled"].includes(rawProvider) ? "none" : null;
+  const rawEnabled = String(env?.EMAIL_ENABLED ?? "").trim().toLowerCase();
+  const enabled = ["false", "0", "off", "no"].includes(rawEnabled) ? false
+    : ["true", "1", "on", "yes"].includes(rawEnabled) ? true : null;
+  const lim = (v) => {
+    const n = Math.floor(Number(v));
+    return Number.isFinite(n) && n > 0 ? Math.min(1000000, n) : 0;
+  };
+  return {
+    provider, enabled,
+    dailyLimit: lim(env?.EMAIL_DAILY_LIMIT),
+    monthlyLimit: lim(env?.EMAIL_MONTHLY_LIMIT)
+  };
+}
+
+function emailEnabledEffective(env, pc) {
+  const envCfg = emailEnvConfig(env);
+  if (envCfg.enabled !== null) return envCfg.enabled;
+  if (envCfg.provider === "none") return false;
+  return pc ? pc.config.email.enabled !== false : true;
+}
+
+/* ترتيب محاولة مزودي البريد: اختيار البيئة الصريح يلزم وحده، ثم بطاقة
+ * المطور، ثم إعداد المركز؛ وauto يجرّب المتاح بالترتيب مع تجاوز
+ * المستنفد/المحدود إلى التالي. */
+function emailProviderOrder(settings, pc, availability, env = null) {
+  const envCfg = emailEnvConfig(env);
+  if (envCfg.provider === "none" || !emailEnabledEffective(env, pc)) return [];
   const cardChoice = pc.config.email.provider;
   const legacy = settings?.emailProvider || "auto";
-  const choice = cardChoice !== "auto" ? cardChoice : legacy;
+  const choice = envCfg.provider || (cardChoice !== "auto" ? cardChoice : legacy);
   const map = { webhook: "mail_webhook" };
   const wanted = map[choice] || choice;
   if (EMAIL_PROVIDER_IDS.includes(wanted)) {
@@ -4322,22 +4390,26 @@ function emailProviderOrder(settings, pc, availability) {
 }
 
 function notifyEmailConfigured(env, settings, pc) {
+  if (!emailEnabledEffective(env, pc)) return false;
   if (!pc) {
-    // مسار قديم بلا تحميل إعداد (فحص سريع): بيئة فقط
-    const resend = Boolean(env?.RESEND_API_KEY);
-    const brevo = Boolean(env?.BREVO_API_KEY);
-    const mailjet = Boolean(env?.MAILJET_API_KEY && env?.MAILJET_SECRET_KEY);
-    const webhook = Boolean(env?.MAIL_WEBHOOK_URL && env?.MAIL_WEBHOOK_TOKEN);
-    return resend || brevo || mailjet || webhook;
+    // مسار قديم بلا تحميل إعداد (فحص سريع): بيئة فقط، مع احترام EMAIL_PROVIDER
+    const avail = {
+      resend: Boolean(env?.RESEND_API_KEY),
+      brevo: Boolean(env?.BREVO_API_KEY),
+      mailjet: Boolean(env?.MAILJET_API_KEY && env?.MAILJET_SECRET_KEY),
+      mail_webhook: Boolean(env?.MAIL_WEBHOOK_URL && env?.MAIL_WEBHOOK_TOKEN)
+    };
+    const choice = emailEnvConfig(env).provider;
+    if (choice && choice !== "auto") return Boolean(avail[choice === "webhook" ? "mail_webhook" : choice]);
+    return Object.values(avail).some(Boolean);
   }
-  if (!pc.config.email.enabled) return false;
-  return emailProviderOrder(settings, pc, emailProviderAvailability(env, pc)).length > 0;
+  return emailProviderOrder(settings, pc, emailProviderAvailability(env, pc), env).length > 0;
 }
 
 function notifyWhatsappConfigured(env, pc) {
-  if (!pc) return Boolean(env?.WHATSAPP_TOKEN && env?.WHATSAPP_PHONE_NUMBER_ID);
-  const wa = whatsappEffective(env, pc);
-  return Boolean(wa.enabled && wa.token && wa.phoneNumberId);
+  // واتساب يدوي بالكامل بقرار أحمد 2026-12-16: لا تنفيذ API ولا ربط،
+  // مهما وُجدت إعدادات قديمة. الإرسال من الكنترول عبر wa.me بيد الموظف.
+  return false;
 }
 
 function invoiceLinkConfigured(env) {
@@ -4350,39 +4422,60 @@ function shortProviderError(prefix, status) {
 
 const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
 
-/* عدّاد حصة البريد اليومي/الشهري في R2 الخاص؛ تجاوز الحصة = طابور صريح. */
+/* عدّاد حصة البريد اليومي/الشهري لكل مزود على حدة في R2 الخاص؛
+ * تجاوز حصة مزود = تجاوزه في auto أو طابور صريح إن كان وحده.
+ * الصيغة القديمة (عدّاد عام واحد) تُقرأ كاستهلاك للمزود المطلوب توافقاً. */
+function emailUsageFromDoc(doc, provider, day, month) {
+  const per = doc?.providers?.[provider];
+  const src = per && typeof per === "object" ? per : (doc?.providers ? {} : doc || {});
+  return {
+    day, month,
+    dayCount: src.day === day ? Number(src.dayCount || 0) : 0,
+    monthCount: src.month === month ? Number(src.monthCount || 0) : 0
+  };
+}
+
 async function emailUsageState(env, pc, provider) {
   const bucket = resolveR2Bucket(env);
   const now = new Date();
   const day = now.toISOString().slice(0, 10);
   const month = day.slice(0, 7);
   const doc = (await readR2Json(bucket, EMAIL_USAGE_R2_KEY)) || {};
-  const usage = {
-    day, month,
-    dayCount: doc.day === day ? Number(doc.dayCount || 0) : 0,
-    monthCount: doc.month === month ? Number(doc.monthCount || 0) : 0
-  };
+  const usage = emailUsageFromDoc(doc, provider, day, month);
   const defaults = EMAIL_PROVIDER_DEFAULT_LIMITS[provider] || { daily: 0, monthly: 0 };
-  const dailyLimit = pc.config.email.dailyLimit > 0 ? pc.config.email.dailyLimit : defaults.daily;
-  const monthlyLimit = pc.config.email.monthlyLimit > 0 ? pc.config.email.monthlyLimit : defaults.monthly;
+  const envCfg = emailEnvConfig(env);
+  const dailyLimit = envCfg.dailyLimit > 0 ? envCfg.dailyLimit
+    : pc.config.email.dailyLimit > 0 ? pc.config.email.dailyLimit : defaults.daily;
+  const monthlyLimit = envCfg.monthlyLimit > 0 ? envCfg.monthlyLimit
+    : pc.config.email.monthlyLimit > 0 ? pc.config.email.monthlyLimit : defaults.monthly;
   return {
-    ...usage, dailyLimit, monthlyLimit,
+    provider, ...usage, dailyLimit, monthlyLimit,
     exhausted: (dailyLimit > 0 && usage.dayCount >= dailyLimit) ||
       (monthlyLimit > 0 && usage.monthCount >= monthlyLimit)
   };
 }
 
-async function recordEmailSent(env) {
+async function recordEmailSent(env, provider = "") {
   const bucket = resolveR2Bucket(env);
   if (!bucket) return;
   const now = new Date();
   const day = now.toISOString().slice(0, 10);
   const month = day.slice(0, 7);
   const doc = (await readR2Json(bucket, EMAIL_USAGE_R2_KEY)) || {};
+  const providers = {};
+  for (const id of EMAIL_PROVIDER_IDS) {
+    const u = emailUsageFromDoc(doc, id, day, month);
+    providers[id] = { day, month, dayCount: u.dayCount, monthCount: u.monthCount };
+  }
+  if (EMAIL_PROVIDER_IDS.includes(provider)) {
+    providers[provider].dayCount += 1;
+    providers[provider].monthCount += 1;
+  }
   const next = {
     day, month,
-    dayCount: (doc.day === day ? Number(doc.dayCount || 0) : 0) + 1,
-    monthCount: (doc.month === month ? Number(doc.monthCount || 0) : 0) + 1,
+    dayCount: EMAIL_PROVIDER_IDS.reduce((sum, id) => sum + providers[id].dayCount, 0),
+    monthCount: EMAIL_PROVIDER_IDS.reduce((sum, id) => sum + providers[id].monthCount, 0),
+    providers,
     updatedAt: now.toISOString()
   };
   await bucket.put(EMAIL_USAGE_R2_KEY, JSON.stringify(next), {
@@ -4457,14 +4550,14 @@ async function sendEmailViaProvider(env, pc, provider, msg, html) {
 
 async function dispatchNotificationEmail(env, settings, msg, pc = null) {
   const cfg = pc || (await loadProviderConfig(env));
-  if (!cfg.config.email.enabled) {
+  if (!emailEnabledEffective(env, cfg)) {
     return { status: "queued_provider", provider: "none", providerMessageId: "", error: "email_disabled" };
   }
-  const order = emailProviderOrder(settings, cfg, emailProviderAvailability(env, cfg));
+  const order = emailProviderOrder(settings, cfg, emailProviderAvailability(env, cfg), env);
   if (!order.length) {
     return { status: "queued_provider", provider: "none", providerMessageId: "", error: "email_provider_not_configured" };
   }
-  const html = buildBrandedEmailHtml(msg.subject, msg.body);
+  const html = buildBrandedEmailHtml(msg.subject, msg.body, msg.cta || null);
   let lastError = "email_provider_not_configured";
   for (const provider of order) {
     const usage = await emailUsageState(env, cfg, provider);
@@ -4473,7 +4566,7 @@ async function dispatchNotificationEmail(env, settings, msg, pc = null) {
       try {
         const { res, id } = await sendEmailViaProvider(env, cfg, provider, msg, html);
         if (res.ok) {
-          await recordEmailSent(env);
+          await recordEmailSent(env, provider);
           return { status: "sent", provider, providerMessageId: id, error: "" };
         }
         if (res.status === 429) { lastError = `${provider}_rate_limited`; break; }
@@ -4518,6 +4611,8 @@ async function recordWhatsappInbound(env, fromDigits) {
 }
 
 async function dispatchNotificationWhatsApp(env, settings, msg, pc = null) {
+  // حارس قرار أحمد: واتساب يدوي فقط — لا يُنفَّذ أي API مهما كانت الإعدادات
+  return { status: "skipped", provider: "manual_wa_me", providerMessageId: "", error: "whatsapp_manual_only" };
   const cfg = pc || (await loadProviderConfig(env));
   const wa = whatsappEffective(env, cfg);
   if (!wa.enabled) {
@@ -4601,9 +4696,23 @@ async function dispatchNotificationWhatsApp(env, settings, msg, pc = null) {
 async function providerConfigSummary(env, pc, origin = "") {
   const wa = whatsappEffective(env, pc);
   const availability = emailProviderAvailability(env, pc);
-  const order = emailProviderOrder(null, pc, availability);
+  const order = emailProviderOrder(null, pc, availability, env);
   const usageProvider = order[0] || "resend";
   const usage = await emailUsageState(env, pc, usageProvider).catch(() => null);
+  const providerUsages = [];
+  for (const id of EMAIL_PROVIDER_IDS) {
+    const u = await emailUsageState(env, pc, id).catch(() => null);
+    providerUsages.push({
+      id, available: Boolean(availability[id]),
+      defaultDailyLimit: EMAIL_PROVIDER_DEFAULT_LIMITS[id].daily,
+      defaultMonthlyLimit: EMAIL_PROVIDER_DEFAULT_LIMITS[id].monthly,
+      usage: u ? {
+        dayCount: u.dayCount, dailyLimit: u.dailyLimit,
+        monthCount: u.monthCount, monthlyLimit: u.monthlyLimit,
+        exhausted: u.exhausted
+      } : null
+    });
+  }
   const secretState = {};
   for (const f of PROVIDER_SECRET_FIELDS) {
     secretState[f] = {
@@ -4631,10 +4740,17 @@ async function providerConfigSummary(env, pc, origin = "") {
         webhookSecretConfigured: Boolean(wa.appSecret)
       },
       email: {
-        enabled: pc.config.email.enabled,
+        enabled: emailEnabledEffective(env, pc),
         configured: order.length > 0,
         provider: order[0] || "none",
         available: EMAIL_PROVIDER_IDS.filter((id) => availability[id]),
+        providers: providerUsages,
+        envOverride: {
+          provider: emailEnvConfig(env).provider,
+          enabled: emailEnvConfig(env).enabled,
+          dailyLimit: emailEnvConfig(env).dailyLimit || null,
+          monthlyLimit: emailEnvConfig(env).monthlyLimit || null
+        },
         fromEmail: emailFromAddress(env, pc),
         usage: usage ? {
           day: usage.day, dayCount: usage.dayCount, dailyLimit: usage.dailyLimit,
@@ -4649,6 +4765,8 @@ async function providerConfigSummary(env, pc, origin = "") {
 /* اختبار اتصال آمن: استعلام قراءة فقط عند المزود، لا رسالة لأي أحد. */
 async function testProviderConnection(env, pc, channel) {
   if (channel === "whatsapp") {
+    return { ok: false, channel, code: "WHATSAPP_MANUAL_ONLY",
+      message: "واتساب يدوي بالكامل من الكنترول عبر wa.me؛ لا اختبار اتصال API ولا ربط." };
     const wa = whatsappEffective(env, pc);
     if (!wa.token || !wa.phoneNumberId) {
       return { ok: false, channel, code: "NOT_CONFIGURED", message: "أدخل مفتاح WhatsApp API وPhone Number ID واحفظهما أولاً." };
@@ -4684,9 +4802,12 @@ async function testProviderConnection(env, pc, channel) {
     return out;
   }
   const availability = emailProviderAvailability(env, pc);
-  const order = emailProviderOrder(null, pc, availability);
+  const order = emailProviderOrder(null, pc, availability, env);
   if (!order.length) {
-    return { ok: false, channel, code: "NOT_CONFIGURED", message: "أدخل مفتاح مزود بريد واحداً على الأقل واحفظه أولاً." };
+    return { ok: false, channel, code: "NOT_CONFIGURED",
+      message: emailEnabledEffective(env, pc)
+        ? "لا مزود بريد مهيأ: ضع سر مزود واحد على الأقل في بيئة Worker (RESEND_API_KEY أو BREVO_API_KEY أو MAILJET_API_KEY+MAILJET_SECRET_KEY) أو احفظه من بطاقة المطور."
+        : "إرسال البريد موقوف بمفتاح الإيقاف (EMAIL_ENABLED أو بطاقة المطور)." };
   }
   const provider = order[0];
   if (provider === "mail_webhook") {
@@ -4855,9 +4976,8 @@ async function sendOrderNotification(env, projectId, user, bucket, origin, opts)
       else if (marketing && (prefs.marketing === false || prefs.email === false)) skipReason = "marketing_opt_out";
       else if (!marketing && templateKey === "general" && prefs.email === false) skipReason = "email_opt_out";
     } else {
-      if (!phone.valid) skipReason = "invalid_phone";
-      else if (prefs.whatsapp === false || prefs.whatsappOptIn === false) skipReason = "whatsapp_opt_out";
-      else if (marketing && prefs.marketing === false) skipReason = "marketing_opt_out";
+      // واتساب يدوي من الكنترول (wa.me بيد الموظف) — لا إرسال API من الجسر
+      skipReason = "whatsapp_manual_only";
     }
 
     const recipient = channel === "email" ? recipientEmail : phone.e164;
@@ -4955,6 +5075,347 @@ async function sendOrderNotification(env, projectId, user, bucket, origin, opts)
   return { ok: true, kind, orderId, orderNumber: vars.orderNumber, templateKey, idempotencyKey, results };
 }
 
+
+/* ============================================================================
+ * تنبيهات داخلية فورية للموظفين المسؤولين — بريد + إشعار كنترول فقط
+ * (لا واتساب API ولا ربط واتساب في هذا المسار إطلاقاً؛ واتساب العملاء
+ * يدوي من الكنترول كما قرر أحمد 2026-12-16).
+ * - المستلمون (بريد/أحداث/تفعيل) في R2 الخاص بالجسر، لا أسرار فيه؛
+ *   بلا إعداد محفوظ: إدارة الدار + المطور افتراضياً، وأي حفظ يستبدلهم.
+ * - إشعار الكنترول يُكتب دائماً (R2 + مرآة admin_alerts عند الإمكان)
+ *   حتى بلا مزود بريد أو بلا مستلمين؛ البريد queued_provider عند غياب
+ *   المزود/نفاد الحصة بلا ادعاء إرسال، ويُعاد من السجل.
+ * - منع تكرار حتمي: حدث+نوع+طلب (+دفعة) لكل مستلم، وإشعار واحد للحدث.
+ * - بيانات لازمة فقط: رقم الطلب/الإجمالي/الحالة/الباقة ورابط الكنترول؛
+ *   لا هاتف ولا عنوان ولا بريد عميل في التنبيه الداخلي.
+ * ========================================================================== */
+
+const INTERNAL_ALERT_EVENTS = ["new_order", "payment_confirmed", "new_subscription"];
+const INTERNAL_ALERT_EVENT_LABELS = {
+  new_order: "طلب جديد",
+  payment_confirmed: "دفع مؤكد",
+  new_subscription: "اشتراك جديد",
+  test: "اختبار تنبيه داخلي"
+};
+const INTERNAL_ALERT_RECIPIENTS_R2_KEY = "private/settings/internal-alert-recipients.json";
+const INTERNAL_ALERTS_R2_PREFIX = "private/internal-alerts/alerts/";
+const INTERNAL_ALERT_LOG_R2_PREFIX = "private/internal-alerts/log/";
+const EMAIL_QUEUE_R2_PREFIX = "private/email-queue/";
+
+function kontrolOrderUrl(env, kind, orderId) {
+  const origin = String(env?.KONTROL_ORIGIN || "https://kontrol.safaqatkitabiya.com").replace(/\/+$/, "");
+  const view = kind === "subscription" ? "subscriptions" : kind === "customer-updates" ? "customer-updates" : "orders";
+  return orderId
+    ? `${origin}/?view=${view}&focus=${encodeURIComponent(orderId)}`
+    : `${origin}/?view=${view}`;
+}
+
+function sanitizeInternalAlertRecipients(raw) {
+  const list = Array.isArray(raw) ? raw.slice(0, 50) : [];
+  const seen = new Set();
+  const out = [];
+  let dropped = 0;
+  for (const item of list) {
+    const email = String(item?.email || "").trim().toLowerCase().slice(0, 160);
+    if (!isValidEmail(email) || seen.has(email)) { dropped++; continue; }
+    seen.add(email);
+    const eventsRaw = item?.events && typeof item.events === "object" ? item.events : null;
+    const events = {};
+    for (const ev of INTERNAL_ALERT_EVENTS) {
+      events[ev] = eventsRaw ? eventsRaw[ev] === true : true;
+    }
+    out.push({
+      id: String(item?.id || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64) || `r_${email.replace(/[^a-z0-9]/g, "_")}`,
+      name: String(item?.name || "").replace(/[\r\n<>]/g, " ").trim().slice(0, 80),
+      email,
+      enabled: item?.enabled !== false,
+      events
+    });
+  }
+  return { recipients: out, dropped };
+}
+
+function defaultInternalAlertRecipients() {
+  return sanitizeInternalAlertRecipients([
+    { name: "إدارة الدار", email: PRIMARY_ADMIN_EMAIL },
+    { name: "المطور", email: PRIMARY_DEV_EMAIL }
+  ]).recipients;
+}
+
+async function loadInternalAlertRecipients(env) {
+  const bucket = resolveR2Bucket(env);
+  const doc = await readR2Json(bucket, INTERNAL_ALERT_RECIPIENTS_R2_KEY);
+  if (!doc || !Array.isArray(doc.recipients)) {
+    return { recipients: defaultInternalAlertRecipients(), source: "default", updatedBy: "", updatedAt: "" };
+  }
+  return {
+    recipients: sanitizeInternalAlertRecipients(doc.recipients).recipients,
+    source: "saved",
+    updatedBy: String(doc.updatedBy || ""),
+    updatedAt: String(doc.updatedAt || "")
+  };
+}
+
+async function putR2Json(env, key, doc) {
+  const bucket = resolveR2Bucket(env);
+  if (!bucket) return false;
+  try {
+    await bucket.put(key, JSON.stringify(doc), { httpMetadata: { contentType: "application/json" } });
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+async function listR2JsonPrefix(env, prefix, limit = 200) {
+  const bucket = resolveR2Bucket(env);
+  if (!bucket || typeof bucket.list !== "function") return [];
+  try {
+    const listed = await bucket.list({ prefix, limit });
+    const keys = (listed?.objects || []).map((o) => o.key).filter(Boolean).slice(0, limit);
+    const docs = await Promise.all(keys.map(async (key) => {
+      const doc = await readR2Json(bucket, key);
+      return doc ? { ...doc, _r2Key: key } : null;
+    }));
+    return docs.filter(Boolean)
+      .sort((a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")));
+  } catch (_) {
+    return [];
+  }
+}
+
+function internalAlertContent(env, event, data) {
+  const label = INTERNAL_ALERT_EVENT_LABELS[event] || "تنبيه داخلي";
+  const orderNumber = String(data.orderNumber || data.orderId || "");
+  const kontrolUrl = data.kontrolUrl || kontrolOrderUrl(env, data.kind, data.orderId);
+  if (event === "test") {
+    return {
+      subject: "اختبار تنبيه داخلي — دار صفقات كتابية",
+      body: [
+        "هذا اختبار لتنبيهات الموظفين الداخلية في دار صفقات كتابية.",
+        "إن وصلك هذا البريد فمزود البريد والمستلم مضبوطان؛ التنبيهات الحقيقية تصل عند طلب جديد أو دفع مؤكد أو اشتراك جديد، وتظهر أيضاً في الكنترول.",
+        `رابط الكنترول: ${kontrolUrl}`,
+        "",
+        "دار صفقات كتابية للنشر والتوزيع"
+      ].join("\n"),
+      kontrolUrl
+    };
+  }
+  const lines = [
+    `${label} في دار صفقات كتابية.`,
+    `رقم ${data.kind === "subscription" ? "الاشتراك" : "الطلب"}: ${orderNumber}`,
+    data.total !== undefined && data.total !== null && data.total !== ""
+      ? `الإجمالي: ${money(data.total).toFixed(2)} ${currencyLabel(data.currency || "EGP")}` : "",
+    data.packageName ? `الباقة: ${data.packageName}${data.durationDays ? ` (${data.durationDays} يوم)` : ""}` : "",
+    data.itemsCount ? `عدد المنتجات: ${data.itemsCount}` : "",
+    data.status ? `الحالة: ${NOTIFICATION_STATUS_LABELS[data.status] || data.status}` : "",
+    data.paymentStatus ? `حالة الدفع: ${NOTIFICATION_STATUS_LABELS[data.paymentStatus] || data.paymentStatus}` : "",
+    `فتح الطلب في الكنترول: ${kontrolUrl}`,
+    "",
+    "تنبيه داخلي آلي — لا يُرسل للعميل."
+  ].filter(Boolean);
+  return {
+    subject: `${label} ${orderNumber} — دار صفقات كتابية`,
+    body: lines.join("\n"),
+    kontrolUrl
+  };
+}
+
+async function dispatchInternalAlert(env, projectId, actor, data, opts = {}) {
+  const event = INTERNAL_ALERT_EVENTS.includes(data.event) || data.event === "test" ? data.event : null;
+  if (!event) return { ok: false, skipped: true, reason: "unknown_event" };
+  if (String(env?.INTERNAL_ALERTS_ENABLED || "").trim().toLowerCase() === "false" && !opts.force) {
+    return { ok: true, skipped: true, reason: "internal_alerts_disabled_env" };
+  }
+  if (event !== "test" && !opts.force) {
+    const flags = await getFeatureFlags(projectId, actor?.token || null, false, env).catch(() => ({}));
+    if (!flagOn(flags, "kontrol.internal_alerts")) {
+      return { ok: true, skipped: true, reason: "internal_alerts_feature_off" };
+    }
+  }
+  const kind = data.kind === "subscription" ? "subscription" : "order";
+  const orderId = String(data.orderId || "").trim();
+  const orderNumber = String(data.orderNumber || orderId);
+  const idempotencyKey = String(
+    opts.idempotencyKey ||
+    `internal:${event}:${kind}:${orderId}${data.paymentId ? `:${data.paymentId}` : ""}`
+  ).slice(0, 220);
+  const content = internalAlertContent(env, event, { ...data, kind, orderId, orderNumber });
+  const nowIso = new Date().toISOString();
+  const writeToken = (await getServiceAccountToken(env)) || actor?.token || null;
+
+  // إشعار الكنترول أولاً ودائماً (حتى بلا بريد/مستلمين) — عدا الاختبار
+  let alertId = "";
+  let alertDoc = null;
+  if (event !== "test") {
+    alertId = "ia_" + (await sha256Hex(idempotencyKey)).slice(0, 36);
+    const existingAlert = await readR2Json(resolveR2Bucket(env), `${INTERNAL_ALERTS_R2_PREFIX}${alertId}.json`);
+    alertDoc = existingAlert || {
+      id: alertId, type: `internal_${event}`, event, kind, orderId, orderNumber,
+      total: data.total ?? null, currency: data.currency || "EGP",
+      packageName: String(data.packageName || ""), status: String(data.status || ""),
+      paymentStatus: String(data.paymentStatus || ""),
+      kontrolUrl: content.kontrolUrl, title: content.subject,
+      resolved: false, createdAt: nowIso, updatedAt: nowIso,
+      emailSummary: { sent: 0, queued_provider: 0, failed: 0, duplicate: 0, recipients: 0 }
+    };
+    await putR2Json(env, `${INTERNAL_ALERTS_R2_PREFIX}${alertId}.json`, alertDoc);
+    if (writeToken) {
+      await createFirestoreDoc("admin_alerts", alertId, {
+        type: alertDoc.type, event, kind, orderId, orderNumber,
+        total: alertDoc.total, currency: alertDoc.currency, kontrolUrl: content.kontrolUrl,
+        title: content.subject, resolved: false, createdAt: alertDoc.createdAt
+      }, writeToken, projectId).catch(() => null);
+    }
+  }
+
+  const { recipients } = await loadInternalAlertRecipients(env);
+  const targets = recipients.filter((r) =>
+    r.enabled && (event === "test" || r.events[event]) &&
+    (!opts.onlyEmail || r.email === opts.onlyEmail));
+  const summary = { sent: 0, queued_provider: 0, failed: 0, duplicate: 0, recipients: targets.length };
+  const results = [];
+
+  for (const recipient of targets) {
+    const logId = "ial_" + (await sha256Hex(`${idempotencyKey}:${recipient.email}`)).slice(0, 36);
+    const existing = await readR2Json(resolveR2Bucket(env), `${INTERNAL_ALERT_LOG_R2_PREFIX}${logId}.json`);
+    if (existing && !opts.forceRetry &&
+        ["sent", "queued_provider", "failed"].includes(existing.status)) {
+      summary.duplicate++;
+      results.push({ logId, status: existing.status, duplicate: true, recipientMasked: maskRecipient("email", recipient.email) });
+      continue;
+    }
+    const outcome = await dispatchNotificationEmail(env, null, {
+      to: recipient.email, subject: content.subject, body: content.body, attachment: null,
+      cta: { label: event === "test" ? "فتح الكنترول" : "فتح الطلب في الكنترول", url: content.kontrolUrl }
+    }).catch(() => ({ status: "failed", provider: "none", error: "email_provider_unreachable" }));
+    const logDoc = {
+      id: logId, alertId, event, kind, orderId, orderNumber,
+      channel: "email", templateKey: event,
+      recipientEmail: recipient.email,
+      recipientMasked: maskRecipient("email", recipient.email),
+      subject: content.subject, bodyPreview: content.body.slice(0, 500),
+      status: outcome.status, provider: outcome.provider || "none",
+      providerMessageId: outcome.providerMessageId || "", error: outcome.error || "",
+      idempotencyKey, attempts: Number(existing?.attempts || 0) + 1,
+      payload: {
+        event, kind, orderId, orderNumber, total: data.total ?? null,
+        currency: data.currency || "EGP", packageName: String(data.packageName || ""),
+        durationDays: data.durationDays || null, itemsCount: data.itemsCount || null,
+        status: String(data.status || ""), paymentStatus: String(data.paymentStatus || ""),
+        paymentId: String(data.paymentId || ""), kontrolUrl: content.kontrolUrl
+      },
+      createdAt: existing?.createdAt || nowIso, updatedAt: new Date().toISOString()
+    };
+    await putR2Json(env, `${INTERNAL_ALERT_LOG_R2_PREFIX}${logId}.json`, logDoc);
+    if (writeToken) {
+      const mirror = {
+        actorEmail: actor?.email || "bridge", kind: "internal_alert", orderId, orderNumber,
+        invoiceNumber: "", userId: "", channel: "email", templateKey: event, event,
+        marketing: false, recipientMasked: logDoc.recipientMasked,
+        subject: content.subject, bodyPreview: logDoc.bodyPreview,
+        idempotencyKey, attachInvoice: false,
+        payload: { internalAlertLogId: logId, event, kind, orderId },
+        attempts: logDoc.attempts, createdAt: logDoc.createdAt, updatedAt: logDoc.updatedAt,
+        status: outcome.status, provider: logDoc.provider,
+        providerMessageId: logDoc.providerMessageId, error: logDoc.error
+      };
+      const created = await createFirestoreDoc("notification_log", logId, mirror, writeToken, projectId).catch(() => null);
+      if (created && !created.ok && created.exists) {
+        await patchFirestoreDoc(`notification_log/${logId}`, mirror, writeToken, projectId).catch(() => false);
+      }
+    }
+    if (summary[outcome.status] !== undefined) summary[outcome.status]++;
+    results.push({ logId, status: outcome.status, provider: logDoc.provider, error: logDoc.error, recipientMasked: logDoc.recipientMasked });
+  }
+
+  if (alertDoc) {
+    alertDoc = { ...alertDoc, emailSummary: summary, updatedAt: new Date().toISOString() };
+    await putR2Json(env, `${INTERNAL_ALERTS_R2_PREFIX}${alertId}.json`, alertDoc);
+  }
+  return { ok: true, event, kind, orderId, alertId, summary, results };
+}
+
+async function retryInternalAlertLog(env, projectId, actor, logId) {
+  const log = await readR2Json(resolveR2Bucket(env), `${INTERNAL_ALERT_LOG_R2_PREFIX}${logId}.json`);
+  if (!log) return { ok: false, httpStatus: 404, message: "سجل التنبيه الداخلي غير موجود." };
+  if (log.status === "sent") return { ok: true, duplicate: true, logId, status: "sent" };
+  const p = log.payload || {};
+  const result = await dispatchInternalAlert(env, projectId, actor, {
+    event: log.event, kind: p.kind || log.kind, orderId: p.orderId || log.orderId,
+    orderNumber: p.orderNumber || log.orderNumber, total: p.total, currency: p.currency,
+    packageName: p.packageName, durationDays: p.durationDays, itemsCount: p.itemsCount,
+    status: p.status, paymentStatus: p.paymentStatus, paymentId: p.paymentId,
+    kontrolUrl: p.kontrolUrl
+  }, {
+    idempotencyKey: log.idempotencyKey, onlyEmail: log.recipientEmail,
+    forceRetry: true, force: log.event === "test"
+  });
+  const mine = (result.results || [])[0] || {};
+  return {
+    ok: true, logId, status: mine.status || "queued_provider",
+    results: [{ channel: "email", logId, status: mine.status || "queued_provider", provider: mine.provider || "none", error: mine.error || "" }]
+  };
+}
+
+/* فاتورة: حفظ في حساب العميل بالموقع + سجل/طابور بريد قابل لإعادة
+ * المحاولة، حتى عند غياب المزود أو نفاد الحصة (queued_provider). */
+async function recordInvoiceDelivery(env, projectId, user, kind, orderId, order, invoice, outcome) {
+  const nowIso = new Date().toISOString();
+  const logId = "inv_" + (await sha256Hex(`invoice:${kind}:${orderId}:${invoice.number}`)).slice(0, 36);
+  const writeToken = (await getServiceAccountToken(env)) || user.token;
+  const subject = `فاتورة دار صفقات كتابية رقم ${invoice.number}`;
+  const existing = await readR2Json(resolveR2Bucket(env), `${EMAIL_QUEUE_R2_PREFIX}${logId}.json`);
+  const logDoc = {
+    id: logId, actorEmail: user.email, kind: "invoice", orderKind: kind, orderId,
+    orderNumber: invoice.orderNumber, invoiceNumber: invoice.number,
+    userId: String(order.userId || user.uid || ""), channel: "email",
+    templateKey: "invoice_issued", event: "invoice_issued", marketing: false,
+    recipientMasked: maskRecipient("email", invoice.customerEmail),
+    subject, bodyPreview: `فاتورة ${invoice.number} — الإجمالي ${invoice.total.toFixed(2)} ${currencyLabel(invoice.currency)}`,
+    idempotencyKey: `invoice:${kind}:${orderId}:${invoice.number}`,
+    attachInvoice: true,
+    payload: { kind, orderId, invoiceEmail: true, templateKey: "invoice_issued", channel: "email" },
+    attempts: Number(existing?.attempts || 0) + 1,
+    createdAt: existing?.createdAt || nowIso, updatedAt: nowIso,
+    status: outcome.status, provider: outcome.provider || "none",
+    providerMessageId: outcome.providerMessageId || "", error: outcome.error || ""
+  };
+  await putR2Json(env, `${EMAIL_QUEUE_R2_PREFIX}${logId}.json`, logDoc);
+  if (writeToken) {
+    const created = await createFirestoreDoc("notification_log", logId, logDoc, writeToken, projectId).catch(() => null);
+    if (created && !created.ok && created.exists) {
+      await patchFirestoreDoc(`notification_log/${logId}`, logDoc, writeToken, projectId).catch(() => false);
+    }
+  }
+  // نسخة محفوظة في حساب العميل بالموقع دائماً، أياً كانت حالة البريد
+  let savedToAccount = false;
+  const uid = String(order.userId || user.uid || "");
+  if (uid && writeToken) {
+    const ntfId = "ntf_inv_" + (await sha256Hex(`${kind}:${orderId}:${invoice.number}`)).slice(0, 28);
+    const ntf = {
+      title: subject,
+      body: `صدرت فاتورة طلبكم رقم ${invoice.number} بإجمالي ${invoice.total.toFixed(2)} ${currencyLabel(invoice.currency)}. تجدونها محفوظة في حسابكم، وتصلكم بالبريد${outcome.status === "sent" ? "" : " عند اكتمال تهيئة مزود البريد أو تجدد حصته"}.`,
+      type: "invoice", kind, orderId, orderNumber: invoice.orderNumber,
+      invoiceNumber: invoice.number,
+      downloadPath: `/invoices/${encodeURIComponent(orderId)}.pdf${kind === "subscription" ? "?kind=subscription" : ""}`,
+      channel: "email", deliveryStatus: outcome.status,
+      read: false, createdAt: existing?.createdAt || nowIso, updatedAt: nowIso
+    };
+    const created = await createFirestoreDoc(
+      `users/${encodeURIComponent(uid)}/notifications`, ntfId, ntf, writeToken, projectId
+    ).catch(() => null);
+    if (created?.ok) savedToAccount = true;
+    else if (created?.exists) {
+      savedToAccount = await patchFirestoreDoc(
+        `users/${encodeURIComponent(uid)}/notifications/${ntfId}`, ntf, writeToken, projectId
+      ).catch(() => false);
+    }
+  }
+  return { logId, savedToAccount };
+}
+
+
 /* ---------- نقاط مركز التحديثات ---------- */
 
 async function handleNotificationsRoute(request, env, projectId, bucket, url, pathname, corsHeaders) {
@@ -4989,8 +5450,12 @@ async function handleNotificationsRoute(request, env, projectId, bucket, url, pa
     return new Response(method === "HEAD" ? null : obj.body, { status: 200, headers });
   }
 
-  // Webhook واتساب (تحقق Meta + تحديث حالة التسليم)
+  // Webhook واتساب موقوف: واتساب يدوي بالكامل، لا ربط ولا API
   if (pathname === "/webhooks/whatsapp") {
+    return jsonResponse({ ok: false, code: "WHATSAPP_MANUAL_ONLY",
+      message: "واتساب يدوي بالكامل من الكنترول؛ لا Webhook ولا ربط API." }, 410, corsHeaders);
+  }
+  if (false && pathname === "/webhooks/whatsapp-legacy") {
     if (method === "GET") {
       const mode = url.searchParams.get("hub.mode");
       const verifyToken = url.searchParams.get("hub.verify_token");
@@ -5073,11 +5538,13 @@ async function handleNotificationsRoute(request, env, projectId, bucket, url, pa
           configured: notifyEmailConfigured(env, settings, pc),
           provider: summary.effective.email.provider,
           available: summary.effective.email.available,
+          providers: summary.effective.email.providers,
+          envOverride: summary.effective.email.envOverride,
           enabled: summary.effective.email.enabled,
           usage: summary.effective.email.usage
         },
         whatsapp: {
-          configured: notifyWhatsappConfigured(env, pc),
+          configured: false, mode: "manual",
           enabled: summary.effective.whatsapp.enabled,
           templateConfigured: summary.effective.whatsapp.templateConfigured,
           webhookVerifyConfigured: summary.effective.whatsapp.webhookVerifyConfigured
@@ -5087,8 +5554,21 @@ async function handleNotificationsRoute(request, env, projectId, bucket, url, pa
       },
       // بطاقة إعداد المزودين للمطور فقط: إعداد غير سري + حالة أسرار مقنّعة
       ...(roleInfo.isDeveloper ? { providerConfig: summary } : {}),
+      internalAlerts: await (async () => {
+        const [alerts, recip] = await Promise.all([
+          listR2JsonPrefix(env, INTERNAL_ALERTS_R2_PREFIX, 200),
+          loadInternalAlertRecipients(env)
+        ]);
+        return {
+          enabled: flagOn(flags, "kontrol.internal_alerts"),
+          unresolved: alerts.filter((a) => !a.resolved).length,
+          recipients: recip.recipients.filter((r) => r.enabled).length,
+          recipientsSource: recip.source
+        };
+      })(),
       flags: {
         "kontrol.customer_updates": centerOn,
+        "kontrol.internal_alerts": flagOn(flags, "kontrol.internal_alerts"),
         "notifications.auto_email": flagOn(flags, "notifications.auto_email"),
         "notifications.auto_whatsapp": flagOn(flags, "notifications.auto_whatsapp"),
         "notifications.bulk": flagOn(flags, "notifications.bulk")
@@ -5176,6 +5656,180 @@ async function handleNotificationsRoute(request, env, projectId, bucket, url, pa
       channel, ok: result.ok, code: result.code || ""
     }).catch(() => {});
     return jsonResponse(result, result.ok ? 200 : 502, { ...corsHeaders, "Cache-Control": "no-store" });
+  }
+
+
+  /* تنبيهات داخلية للموظفين: مستلمون/إشعارات كنترول/سجل — بريد فقط */
+  if (pathname === "/notifications/internal-alerts" && method === "GET") {
+    if (!canNotify(roleInfo, "notifications.alerts_view")) return forbid("notifications.alerts_view");
+    const [recip, alerts, log, pc] = await Promise.all([
+      loadInternalAlertRecipients(env),
+      listR2JsonPrefix(env, INTERNAL_ALERTS_R2_PREFIX, 100),
+      listR2JsonPrefix(env, INTERNAL_ALERT_LOG_R2_PREFIX, 100),
+      loadProviderConfig(env)
+    ]);
+    const summary = await providerConfigSummary(env, pc, url.origin);
+    return jsonResponse({
+      ok: true,
+      enabled: flagOn(flags, "kontrol.internal_alerts"),
+      events: INTERNAL_ALERT_EVENTS.map((id) => ({ id, label: INTERNAL_ALERT_EVENT_LABELS[id] })),
+      recipients: recip.recipients, recipientsSource: recip.source,
+      recipientsUpdatedBy: recip.updatedBy, recipientsUpdatedAt: recip.updatedAt,
+      alerts: alerts.map(({ _r2Key, ...a }) => a),
+      unresolved: alerts.filter((a) => !a.resolved).length,
+      log: log.map(({ _r2Key, recipientEmail, payload, ...l }) => l),
+      email: {
+        configured: summary.effective.email.configured,
+        enabled: summary.effective.email.enabled,
+        provider: summary.effective.email.provider,
+        providers: summary.effective.email.providers,
+        envOverride: summary.effective.email.envOverride,
+        usage: summary.effective.email.usage
+      },
+      permissions: {
+        view: canNotify(roleInfo, "notifications.alerts_view"),
+        edit: canNotify(roleInfo, "notifications.alerts_edit"),
+        test: canNotify(roleInfo, "notifications.alerts_test")
+      }
+    }, 200, { ...corsHeaders, "Cache-Control": "no-store" });
+  }
+  if (pathname === "/notifications/internal-alerts/recipients" && method === "PUT") {
+    if (!canNotify(roleInfo, "notifications.alerts_edit")) return forbid("notifications.alerts_edit");
+    if (!centerOn) return featureOff();
+    if (!bucket) return jsonResponse({ ok: false, code: "R2_NOT_BOUND", message: "خزنة R2 الخاصة بالجسر غير مربوطة." }, 502, corsHeaders);
+    const body = await request.json().catch(() => ({}));
+    const rawList = Array.isArray(body.recipients) ? body.recipients : null;
+    if (!rawList) return jsonResponse({ ok: false, message: "يلزم قائمة مستلمين." }, 400, corsHeaders);
+    const { recipients, dropped } = sanitizeInternalAlertRecipients(rawList);
+    if (rawList.length && !recipients.length) {
+      return jsonResponse({ ok: false, message: "لا بريد صالحاً في القائمة؛ لم يُحفظ شيء." }, 400, corsHeaders);
+    }
+    const doc = { recipients, updatedBy: user.email, updatedAt: new Date().toISOString() };
+    if (!(await putR2Json(env, INTERNAL_ALERT_RECIPIENTS_R2_KEY, doc))) {
+      return jsonResponse({ ok: false, message: "تعذر حفظ المستلمين في الجسر." }, 502, corsHeaders);
+    }
+    await writeAuditLog(env, projectId, user, "notifications.internal_alert_recipients", {
+      count: recipients.length, dropped
+    }).catch(() => {});
+    return jsonResponse({ ok: true, recipients, dropped, recipientsSource: "saved",
+      message: "حُفظ مستلمو التنبيهات الداخلية في الجسر." }, 200, { ...corsHeaders, "Cache-Control": "no-store" });
+  }
+  if (pathname === "/notifications/internal-alerts/test" && method === "POST") {
+    if (!canNotify(roleInfo, "notifications.alerts_test")) return forbid("notifications.alerts_test");
+    if (!centerOn) return featureOff();
+    const body = await request.json().catch(() => ({}));
+    const { recipients } = await loadInternalAlertRecipients(env);
+    const target = recipients.find((r) =>
+      r.id === String(body.recipientId || "") ||
+      r.email === String(body.email || "").trim().toLowerCase());
+    if (!target) {
+      return jsonResponse({ ok: false, message: "اختر مستلماً من القائمة المحفوظة؛ الاختبار لا يُرسل لعنوان خارجها." }, 400, corsHeaders);
+    }
+    const result = await dispatchInternalAlert(env, projectId, user, {
+      event: "test", kind: "order", orderId: "", orderNumber: "TEST",
+      kontrolUrl: kontrolOrderUrl(env, "customer-updates", "")
+    }, {
+      onlyEmail: target.email, force: true,
+      idempotencyKey: `internal:test:${target.email}:${crypto.randomUUID()}`
+    });
+    await writeAuditLog(env, projectId, user, "notifications.internal_alert_test", {
+      recipientMasked: maskRecipient("email", target.email), summary: result.summary
+    }).catch(() => {});
+    return jsonResponse({ ok: true, ...result,
+      message: result.summary?.sent ? "أُرسل اختبار التنبيه الداخلي."
+        : "حُفظ الاختبار في الطابور؛ لم يُرسل بعد حتى يهيأ مزود بريد أو تتجدد الحصة." },
+      200, { ...corsHeaders, "Cache-Control": "no-store" });
+  }
+  if (pathname === "/notifications/internal-alerts/retry" && method === "POST") {
+    if (!canNotify(roleInfo, "notifications.alerts_edit") && !canNotify(roleInfo, "notifications.log")) {
+      return forbid("notifications.alerts_edit");
+    }
+    if (!centerOn) return featureOff();
+    const body = await request.json().catch(() => ({}));
+    const logId = String(body.logId || "").trim();
+    if (!logId) return jsonResponse({ ok: false, message: "يلزم معرّف السجل." }, 400, corsHeaders);
+    const result = await retryInternalAlertLog(env, projectId, user, logId);
+    return jsonResponse(result, result.httpStatus || 200, { ...corsHeaders, "Cache-Control": "no-store" });
+  }
+  if (pathname === "/notifications/internal-alerts/ack" && method === "POST") {
+    if (!canNotify(roleInfo, "notifications.alerts_edit")) return forbid("notifications.alerts_edit");
+    const body = await request.json().catch(() => ({}));
+    const alertId = String(body.alertId || "").replace(/[^a-zA-Z0-9_-]/g, "");
+    if (!alertId) return jsonResponse({ ok: false, message: "يلزم معرّف الإشعار." }, 400, corsHeaders);
+    const key = `${INTERNAL_ALERTS_R2_PREFIX}${alertId}.json`;
+    const alert = await readR2Json(bucket, key);
+    if (!alert) return jsonResponse({ ok: false, message: "إشعار الكنترول غير موجود." }, 404, corsHeaders);
+    const next = { ...alert, resolved: true, resolvedBy: user.email, resolvedAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
+    await putR2Json(env, key, next);
+    await patchFirestoreDoc(`admin_alerts/${alertId}`,
+      { resolved: true, resolvedBy: user.email, resolvedAt: next.resolvedAt }, writeToken, projectId).catch(() => false);
+    return jsonResponse({ ok: true, alertId, resolved: true }, 200, corsHeaders);
+  }
+
+  /* تسجيل واتساب يدوي اختياري: الموظف فتح wa.me وضغط إرسال بنفسه؛
+   * السجل يقول manual_sent/manual_opened بصدق، لا إرسال تلقائي ولا API. */
+  if (pathname === "/notifications/manual-log" && method === "POST") {
+    if (!centerOn) return featureOff();
+    if (!canNotify(roleInfo, "notifications.send_whatsapp")) return forbid("notifications.send_whatsapp");
+    const body = await request.json().catch(() => ({}));
+    const kind = body.kind === "subscription" ? "subscription" : "order";
+    const orderId = String(body.orderId || "").trim();
+    const templateKey = NOTIFICATION_TEMPLATE_KEYS.includes(body.templateKey) ? body.templateKey : "general";
+    if (!orderId) return jsonResponse({ ok: false, message: "يلزم رقم الطلب." }, 400, corsHeaders);
+    const order = await fetchOrderDoc(env, projectId, user, kind, orderId);
+    if (!order) return jsonResponse({ ok: false, message: "الطلب غير موجود." }, 404, corsHeaders);
+    const { settings, templates } = await getNotificationConfig(env, projectId, user);
+    const profile = order.userId
+      ? await fetchFirestoreDoc(`users/${encodeURIComponent(order.userId)}`, writeToken, projectId).catch(() => null)
+      : null;
+    const vars = notificationVars(order, kind, orderId, profile, settings, env);
+    const subject = renderNotificationTemplate(templates[templateKey].subject, vars).replace(/[\r\n]+/g, " ").slice(0, 300);
+    const text = renderNotificationTemplate(
+      typeof body.customBody === "string" && body.customBody.trim() ? body.customBody : templates[templateKey].body, vars
+    ).slice(0, 6000);
+    const customer = order.customer && typeof order.customer === "object" ? order.customer : {};
+    const phone = normalizePhone(customer.phone || order.customerPhone || profile?.phone || "");
+    if (!phone.valid) return jsonResponse({ ok: false, message: "لا رقم جوال دولي صالح للعميل." }, 400, corsHeaders);
+    const confirmedSent = body.confirmedSent === true;
+    const status = confirmedSent ? "manual_sent" : "manual_opened";
+    const idempotencyKey = String(body.idempotencyKey || `manual:${crypto.randomUUID()}`).slice(0, 200);
+    const logId = "n_" + (await sha256Hex(`${idempotencyKey}:whatsapp_manual`)).slice(0, 40);
+    const existing = await fetchFirestoreDoc(`notification_log/${logId}`, writeToken, projectId).catch(() => null);
+    if (existing) return jsonResponse({ ok: true, duplicate: true, logId, status: existing.status }, 200, corsHeaders);
+    const nowIso = new Date().toISOString();
+    const logDoc = {
+      actorEmail: user.email, kind, orderId, orderNumber: vars.orderNumber,
+      invoiceNumber: vars.invoiceNumber, userId: String(order.userId || ""),
+      channel: "whatsapp_manual", templateKey, event: "manual_whatsapp", marketing: false,
+      recipientMasked: maskRecipient("whatsapp", phone.e164),
+      subject, bodyPreview: text.slice(0, 500), idempotencyKey, attachInvoice: false,
+      payload: { kind, orderId, templateKey, channel: "whatsapp_manual", manual: true, confirmedSent },
+      attempts: 1, createdAt: nowIso, updatedAt: nowIso,
+      status, provider: "manual_wa_me", providerMessageId: "", error: ""
+    };
+    const created = await createFirestoreDoc("notification_log", logId, logDoc, writeToken, projectId).catch(() => null);
+    if (created && !created.ok && created.exists) {
+      return jsonResponse({ ok: true, duplicate: true, logId, status }, 200, corsHeaders);
+    }
+    // نسخة التحديث في حساب العميل عند تأكيد الموظف الإرسال اليدوي
+    let savedToAccount = false;
+    if (confirmedSent && order.userId) {
+      const ntf = await createFirestoreDoc(
+        `users/${encodeURIComponent(String(order.userId))}/notifications`,
+        "ntf_" + (await sha256Hex(logId)).slice(0, 32),
+        { title: subject, body: text.slice(0, 1000), type: "order_update", kind, orderId,
+          orderNumber: vars.orderNumber, channel: "whatsapp_manual",
+          deliveryStatus: status, read: false, createdAt: nowIso },
+        writeToken, projectId
+      ).catch(() => null);
+      savedToAccount = Boolean(ntf?.ok || ntf?.exists);
+    }
+    await writeAuditLog(env, projectId, user, "notifications.manual_whatsapp", {
+      kind, orderId, templateKey, status
+    }).catch(() => {});
+    return jsonResponse({ ok: true, logId, status, savedToAccount,
+      message: confirmedSent ? "سُجّل الإرسال اليدوي في السجل وحساب العميل."
+        : "سُجّل فتح واتساب يدوياً فقط؛ لم يُدّعَ إرسال." }, 200, corsHeaders);
   }
 
   if (pathname === "/notifications/templates" && method === "GET") {
@@ -5271,7 +5925,14 @@ async function handleNotificationsRoute(request, env, projectId, bucket, url, pa
     if (!canNotify(roleInfo, "notifications.log")) return forbid("notifications.log");
     const limit = Math.min(200, Math.max(1, Number(url.searchParams.get("limit")) || 50));
     const search = String(url.searchParams.get("search") || "").trim().toLowerCase();
-    const logs = await listFirestoreCollection("notification_log", projectId, writeToken, 1000).catch(() => []);
+    const [fsLogs, queueLogs] = await Promise.all([
+      listFirestoreCollection("notification_log", projectId, writeToken, 1000).catch(() => []),
+      listR2JsonPrefix(env, EMAIL_QUEUE_R2_PREFIX, 200)
+    ]);
+    const byId = new Map();
+    for (const l of fsLogs) byId.set(l.id, l);
+    for (const l of queueLogs) byId.set(l.id, { ...byId.get(l.id), ...l }); // طابور R2 أحدث حالة
+    const logs = [...byId.values()];
     const items = logs
       .filter((l) => !search || [l.orderId, l.orderNumber, l.invoiceNumber, l.channel, l.templateKey, l.status, l.actorEmail, l.recipientMasked]
         .join(" ").toLowerCase().includes(search))
@@ -5294,11 +5955,30 @@ async function handleNotificationsRoute(request, env, projectId, bucket, url, pa
     const body = await request.json().catch(() => ({}));
     const logId = String(body.logId || "").trim();
     if (!logId) return jsonResponse({ ok: false, message: "يلزم معرّف السجل." }, 400, corsHeaders);
-    const log = await fetchFirestoreDoc(`notification_log/${encodeURIComponent(logId)}`, writeToken, projectId).catch(() => null);
+    let log = await fetchFirestoreDoc(`notification_log/${encodeURIComponent(logId)}`, writeToken, projectId).catch(() => null);
+    if (!log) {
+      log = await readR2Json(bucket, `${EMAIL_QUEUE_R2_PREFIX}${logId}.json`);
+    }
     if (!log) return jsonResponse({ ok: false, message: "سجل الإشعار غير موجود." }, 404, corsHeaders);
-    const channelPerm = log.channel === "whatsapp" ? "notifications.send_whatsapp" : "notifications.send_email";
+    const channelPerm = log.channel === "whatsapp" || log.channel === "whatsapp_manual"
+      ? "notifications.send_whatsapp" : "notifications.send_email";
     if (!canNotify(roleInfo, "notifications.log") && !canNotify(roleInfo, channelPerm)) return forbid("notifications.log");
-    if (log.status === "sent") return jsonResponse({ ok: true, duplicate: true, logId, status: "sent" }, 200, corsHeaders);
+    if (log.status === "sent" || log.status === "manual_sent") {
+      return jsonResponse({ ok: true, duplicate: true, logId, status: log.status }, 200, corsHeaders);
+    }
+    if (log.kind === "internal_alert" && log.payload?.internalAlertLogId) {
+      const result = await retryInternalAlertLog(env, projectId, user, log.payload.internalAlertLogId);
+      return jsonResponse(result, result.httpStatus || 200, corsHeaders);
+    }
+    if (log.payload?.invoiceEmail) {
+      const invoice = await issueInvoice(env, projectId, user, log.payload.kind, log.payload.orderId, bucket,
+        { staffRetry: true, sendEmail: true });
+      return jsonResponse({
+        ok: invoice.status !== "forbidden" && invoice.status !== "not_found",
+        logId: invoice.logId || logId, status: invoice.status, invoice,
+        results: [{ channel: "email", logId: invoice.logId || logId, status: invoice.status }]
+      }, invoice.httpStatus || 200, corsHeaders);
+    }
     if (log.kind === "test") {
       return jsonResponse(await sendTestNotification(env, projectId, user, log.channel, log), 200, corsHeaders);
     }
@@ -5691,6 +6371,9 @@ export const __test = {
   sanitizeProviderConfig, defaultProviderConfig, encryptProviderSecrets,
   decryptProviderSecrets, maskSecret, whatsappWindowOpen, emailProviderOrder,
   emailProviderAvailability, loadProviderConfig, dispatchNotificationEmail,
+  emailEnvConfig, emailEnabledEffective, emailUsageState, recordEmailSent,
+  sanitizeInternalAlertRecipients, loadInternalAlertRecipients, dispatchInternalAlert,
+  retryInternalAlertLog, internalAlertContent, kontrolOrderUrl, recordInvoiceDelivery,
   dispatchNotificationWhatsApp, providerConfigSummary, PROVIDER_SECRET_FIELDS,
   buildMerchantXml, buildCatalogCsv, feedItemFromBook, sanitizePreviewSettings, buildSeoPage,
   cleanText, escapeXml, deriveAuthorsFromBooks, loadQuotes, FALLBACK_QUOTES

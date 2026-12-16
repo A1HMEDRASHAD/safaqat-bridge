@@ -222,7 +222,7 @@ const json = (t, body) => ({ method: "POST", headers: { ...auth(t), "Content-Typ
 
 test("health + robots + sitemap ديناميكي بكل المنشور فقط", async () => {
   const h = await (await call("/health")).json();
-  assert.equal(h.version, "3.9");
+  assert.equal(h.version, "3.10");
   assert.equal(h.featuresStorage, "r2");
   assert.equal(h.notificationsConfigured, false);
   assert.equal(h.whatsappConfigured, false);
@@ -605,53 +605,48 @@ test("مركز التحديثات: حالة/قوالب/إعدادات بصلاح
   assert.match(resendCapture.html, /SQ-1001/);
 });
 
-test("واتساب: نص + مستند فاتورة برابط موقّع يخدم PDF، وحدث تلقائي بلا تكرار، وWebhook تسليم", async () => {
-  const waEnv = {
-    ...env, WHATSAPP_TOKEN: "test-wa-token", WHATSAPP_PHONE_NUMBER_ID: "123456",
-    WHATSAPP_VERIFY_TOKEN: "verify-me", NOTIFY_LINK_SECRET: "test-link-secret-123456"
-  };
+test("واتساب يدوي فقط: قناة API تُتخطى، وتسجيل يدوي صادق في السجل وحساب العميل", async () => {
   whatsappCapture.length = 0;
-  // رسالة واردة من العميل تفتح نافذة 24 ساعة فيُسمح بالنص الحر + المستند
-  await call("/webhooks/whatsapp", {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ entry: [{ changes: [{ value: { messages: [{ from: "201001234567", type: "text", text: { body: "مرحبا" } }] } }] }] })
-  }, waEnv);
   const send = await (await call("/notifications/send", json(notifyStaff, {
     kind: "order", orderId: "o1", templateKey: "invoice_issued",
-    channels: ["whatsapp"], attachInvoice: true, idempotencyKey: "test-wa-1"
-  }), waEnv)).json();
-  assert.equal(send.results[0].status, "sent");
-  assert.equal(whatsappCapture[0].type, "text");
-  assert.equal(whatsappCapture[0].to, "201001234567");
-  assert.equal(whatsappCapture[1].type, "document");
-  const linkPath = new URL(whatsappCapture[1].document.link).pathname;
-  const pdfRes = await call(linkPath, {}, waEnv);
-  assert.equal(pdfRes.status, 200);
-  assert.equal(new TextDecoder().decode(new Uint8Array(await pdfRes.arrayBuffer()).slice(0, 5)), "%PDF-");
-  assert.equal((await call(linkPath + "x", {}, waEnv)).status, 403);
+    channels: ["whatsapp"], attachInvoice: true, idempotencyKey: "test-wa-manual-1"
+  }))).json();
+  assert.equal(send.results[0].status, "skipped");
+  assert.equal(send.results[0].error, "whatsapp_manual_only");
+  assert.equal(whatsappCapture.length, 0); // لا أي نداء Meta API
 
-  // حدث تلقائي: بريد فقط (واتساب delayed مطفأ في الإعدادات أعلاه) وبمفتاح حدث+طلب+حالة
+  const hook = await call("/webhooks/whatsapp?hub.mode=subscribe&hub.verify_token=x&hub.challenge=CH42");
+  assert.equal(hook.status, 410);
+
+  const manual = await (await call("/notifications/manual-log", json(notifyStaff, {
+    kind: "order", orderId: "o1", templateKey: "shipped",
+    confirmedSent: true, idempotencyKey: "manual-test-1"
+  }))).json();
+  assert.equal(manual.status, "manual_sent");
+  assert.equal(manual.savedToAccount, true);
+  assert.equal(db.notification_log[manual.logId].channel, "whatsapp_manual");
+  assert.equal(db.notification_log[manual.logId].provider, "manual_wa_me");
+  const dup = await (await call("/notifications/manual-log", json(notifyStaff, {
+    kind: "order", orderId: "o1", templateKey: "shipped",
+    confirmedSent: true, idempotencyKey: "manual-test-1"
+  }))).json();
+  assert.equal(dup.duplicate, true);
+  const opened = await (await call("/notifications/manual-log", json(notifyStaff, {
+    kind: "order", orderId: "o1", templateKey: "preparing",
+    confirmedSent: false, idempotencyKey: "manual-test-2"
+  }))).json();
+  assert.equal(opened.status, "manual_opened"); // فُتح فقط، لا ادعاء إرسال
+
+  // حدث تلقائي: بريد فقط وبمفتاح حدث+طلب+حالة بلا تكرار
   const ev = await (await call("/notifications/event", json(notifyStaff, {
-    kind: "order", orderId: "o1", event: "delayed"
+    kind: "order", orderId: "o1", event: "delayed", channels: ["email"]
   }))).json();
   assert.equal(ev.results.length, 1);
   assert.equal(ev.results[0].channel, "email");
   const evDup = await (await call("/notifications/event", json(notifyStaff, {
-    kind: "order", orderId: "o1", event: "delayed"
+    kind: "order", orderId: "o1", event: "delayed", channels: ["email"]
   }))).json();
   assert.equal(evDup.results[0].duplicate, true);
-
-  // Webhook: تحقق ثم تحديث حالة تسليم بالمعرّف — يحتاج حساب خدمة للكتابة
-  const verify = await call("/webhooks/whatsapp?hub.mode=subscribe&hub.verify_token=verify-me&hub.challenge=CH42", {}, waEnv);
-  assert.equal(await verify.text(), "CH42");
-  assert.equal((await call("/webhooks/whatsapp?hub.mode=subscribe&hub.verify_token=wrong&hub.challenge=CH42", {}, waEnv)).status, 403);
-  const waLogId = send.results[0].logId;
-  const hook = await (await call("/webhooks/whatsapp", {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ entry: [{ changes: [{ value: { statuses: [{ id: db.notification_log[waLogId].providerMessageId, status: "delivered" }] } }] }] })
-  }, { ...waEnv, ...payEnv, WHATSAPP_TOKEN: "test-wa-token", WHATSAPP_PHONE_NUMBER_ID: "123456" })).json();
-  assert.equal(hook.updated, 1);
-  assert.equal(db.notification_log[waLogId].deliveryStatus, "delivered");
 });
 
 test("تفضيلات/تسويقي/جماعي/اختبار مطور: حدود صارمة", async () => {
@@ -668,8 +663,8 @@ test("تفضيلات/تسويقي/جماعي/اختبار مطور: حدود ص�
     idempotencyKey: "test-tx-1"
   }))).json();
   assert.equal(transactional.results[0].status, "queued_provider"); // بريد معاملة يمر (بلا مزود)
-  assert.equal(transactional.results[1].status, "skipped"); // واتساب: موافقة صريحة false تُحترم
-  assert.equal(transactional.results[1].error, "whatsapp_opt_out");
+  assert.equal(transactional.results[1].status, "skipped"); // واتساب: يدوي فقط، لا API
+  assert.equal(transactional.results[1].error, "whatsapp_manual_only");
   db.users.u1 = { ...db.users.u1, notificationPrefs: {} };
 
   // جماعي خلف مفتاح مطفأ افتراضياً ثم يعمل بعد تفعيل المطور
@@ -742,6 +737,6 @@ test("هوية البريد: شعار دائم ومرسل مؤسسي وReply-To"
   assert.match(src, /دار صفقات كتابية للنشر والتوزيع/);
   assert.match(src, /reply_to: EMAIL_BRAND\.fromEmail/);
   // قالب الشعار يُبنى في مسار إرسال واحد لكل المزودين (فاتورة وتحديثات)
-  assert.match(src, /buildBrandedEmailHtml\(msg\.subject, msg\.body\)/);
+  assert.match(src, /buildBrandedEmailHtml\(msg\.subject, msg\.body, msg\.cta \|\| null\)/);
   assert.match(src, /dispatchNotificationEmail\(env, null, \{/);
 });

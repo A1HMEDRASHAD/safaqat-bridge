@@ -1,4 +1,4 @@
-# جسر صفقات كتابية (safaqat-bridge) — v3.7
+# جسر صفقات كتابية (safaqat-bridge) — v3.10
 
 Cloudflare Worker + R2 + Firebase Auth (RS256). لا أسرار في الكود؛ الأسرار
 تُضبط في بيئة Worker فقط (انظر «التهيئة المطلوبة»).
@@ -62,7 +62,7 @@ Cloudflare Worker + R2 + Firebase Auth (RS256). لا أسرار في الكود�
   مرفقاً لبريد العميل إن هُيئ مزود بريد؛ وإلا ترجع `queued_provider`.
 - `GET /invoices/:orderId.pdf` — تحميل لصاحب الطلب أو `orders.view` فقط.
 
-### مركز تحديثات العملاء (v3.9) — بريد + واتساب + داخل الحساب
+### مركز تحديثات العملاء (v3.10) — بريد + واتساب يدوي + داخل الحساب + تنبيهات داخلية
 صلاحيات دقيقة: `notifications.view/send_email/send_whatsapp/templates/bulk/log/settings`
 (المطور/الأدمن يمران دائماً). مفاتيح: `kontrol.customer_updates` و
 `notifications.auto_email` و`notifications.auto_whatsapp` مفعّلة افتراضياً،
@@ -120,6 +120,43 @@ Cloudflare Worker + R2 + Firebase Auth (RS256). لا أسرار في الكود�
   (تطبيع محلي مصري/سعودي/يمني) وموافقة صريحة `false` تُحترم دائماً.
   كل إرسال/طابور يكتب `users/{uid}/notifications`، وكل فشل/طابور يكتب
   `admin_alerts`. الكتابة المميزة تحتاج حساب خدمة Firebase كما أعلاه.
+
+### تنبيهات داخلية للموظفين + واتساب يدوي (v3.10)
+- عند إنشاء طلب (`POST /orders/create`) أو اشتراك (`POST /subscriptions/order`)
+  أو التقاط دفع مؤكد (`POST /payments/paypal/capture`) يُطلق تنبيه داخلي فوري
+  للموظفين المسؤولين **بريداً وإشعار كنترول فقط** (لا واتساب API في هذا المسار):
+  إشعار الكنترول يُحفظ دائماً في R2 الخاص `private/internal-alerts/alerts/`
+  (+ مرآة `admin_alerts` عند الإمكان) حتى بلا مزود بريد، والبريد
+  `queued_provider` عند غياب المزود/نفاد الحصة بلا ادعاء إرسال ويُعاد من السجل.
+  منع تكرار حتمي حدث+طلب(+دفعة) لكل مستلم، وبيانات لازمة فقط
+  (رقم/إجمالي/حالة/باقة + رابط الطلب في الكنترول `?view=orders|subscriptions&focus=`).
+- المستلمون في R2 الخاص `private/settings/internal-alert-recipients.json`
+  (بريد/أحداث/تفعيل، بلا أسرار)؛ بلا إعداد محفوظ: إدارة الدار + المطور
+  افتراضياً وأي حفظ يستبدلهم. نقاط الكنترول:
+  `GET /notifications/internal-alerts` (صلاحية `notifications.alerts_view`)،
+  `PUT .../recipients` (`alerts_edit`)، `POST .../test` (`alerts_test`،
+  لمستلم من القائمة فقط)، `POST .../retry`، `POST .../ack` (إغلاق الإشعار).
+  مفتاح ميزة `kontrol.internal_alerts` (مفعّل افتراضياً) وإيقاف بيئة
+  `INTERNAL_ALERTS_ENABLED=false`.
+- مزود البريد من البيئة وحدها إن شئت: `EMAIL_PROVIDER=auto|resend|brevo|mailjet|webhook|none`
+  يلزم ويتقدم على البطاقة/الإعدادات، `EMAIL_ENABLED=false` مفتاح إيقاف فوري،
+  `EMAIL_DAILY_LIMIT`/`EMAIL_MONTHLY_LIMIT` يتقدمان على حد البطاقة، والأسرار
+  `RESEND_API_KEY`/`BREVO_API_KEY`/`MAILJET_API_KEY`+`MAILJET_SECRET_KEY`
+  في بيئة Worker فقط. عدّاد الحصة لكل مزود على حدة (افتراضي المجاني:
+  Resend ‏100/يوم 3000/شهر، Brevo ‏300/يوم 9000/شهر، Mailjet ‏200/يوم
+  6000/شهر)؛ نفاد مزود في auto يتجاوزه للتالي، ووحده = طابور.
+- الفاتورة تُحفظ في حساب العميل بالموقع (`users/{uid}/notifications` + PDF خاص)
+  وتُرسل بريداً في الوقت نفسه عند إنشاء الطلب/الاشتراك/الدفع؛ عند غياب
+  المزود أو نفاد الحصة تبقى `queued_provider` في سجل/طابور
+  (`private/email-queue/` + مرآة `notification_log`) قابلة لإعادة المحاولة
+  من تبويب السجل، ونسختها محفوظة عند العميل. مفتاح `store.invoice_email`
+  مفعّل افتراضياً وإطفاؤه يوقف البريد فقط لا الحفظ في الحساب.
+- واتساب العملاء **يدوي بالكامل** بقرار أحمد: زر لكل تحديث/حالة في الكنترول
+  يفتح `wa.me` برقم العميل والنص المؤسسي جاهزاً ببيانات الطلب والفاتورة
+  والموظف يضغط إرسال بنفسه؛ التسجيل اختياري عبر
+  `POST /notifications/manual-log` بصلاحية `notifications.send_whatsapp`
+  وبحالة صادقة `manual_sent` (أكّد الموظف) أو `manual_opened` (فُتح فقط)،
+  مع نسخة التحديث في حساب العميل عند التأكيد. لا ربط ولا API جديد.
 
 ### ملفات وصلاحيات دقيقة
 - `POST /upload` — الموظف يحتاج فعل وحدته (مثلاً `books.ebook_file` لملفات
@@ -183,7 +220,7 @@ Cloudflare Worker + R2 + Firebase Auth (RS256). لا أسرار في الكود�
 (واختيارياً `www.` مثلهما)، ثم أرسل الخريطة في Search Console وBing.
 
 ## اختبارات
-`node --test tests/bridge.test.mjs` — محاكاة Firestore/R2/بريد/PayPal وJWT
+`node --test tests/bridge.test.mjs tests/provider-config.test.mjs tests/internal-alerts.test.mjs` — محاكاة Firestore/R2/بريد/PayPal وJWT
 حقيقي: sitemap، كتالوج/تعاقدات، تسعير وكوبون ذرّي، اشتراك، دفع PayPal
 (رفض والمفتاح مطفأ، تحويل خادمي، منع تكرار، عدم تطابق مبلغ)، فاتورة PDF
 وبريد، صلاحيات دقيقة، إيصالات خاصة، مفاتيح ميزات، مركز تحديثات العملاء

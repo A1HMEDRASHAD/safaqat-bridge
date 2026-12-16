@@ -135,67 +135,27 @@ test("بريد Brevo: إرسال ناجح، و429 طابور، وحصة مستن
   }
 });
 
-test("واتساب: قالب خارج النافذة، نص داخلها، وطابور صادق بلا قالب/عند الإيقاف", async () => {
+test("واتساب يدوي فقط: لا تنفيذ API مهما كانت الإعدادات القديمة", async () => {
   const bucket = fakeBucket();
   const env = { PROVIDER_CONFIG_ENCRYPTION_KEY: ENC, SAFAQAT_BUCKET: bucket };
   const blob = await __test.encryptProviderSecrets(env, { whatsappToken: "wa-token-1234" });
   await bucket.put("private/settings/provider-secrets.enc.json", JSON.stringify(blob));
   await bucket.put("private/settings/provider-config.json", JSON.stringify({
-    config: { whatsapp: { phoneNumberId: "123456", templateName: "order_update", templateLang: "ar" } }
+    config: { whatsapp: { enabled: true, phoneNumberId: "123456", templateName: "order_update" } }
   }));
   const pc = await __test.loadProviderConfig(env);
-  const msg = {
-    toE164: "+201001234567", body: "نص التحديث", templateKey: "shipped",
-    vars: { customerName: "عميل", orderNumber: "SFQ-1", status: "تم الشحن", invoiceNumber: "INV-1" },
-    attachInvoice: false, invoiceLink: ""
-  };
   const realFetch = globalThis.fetch;
-  const payloads = [];
+  let fetched = false;
   try {
-    globalThis.fetch = async (url, opts) => {
-      payloads.push(JSON.parse(opts.body));
-      return new Response(JSON.stringify({ messages: [{ id: "wamid.1" }] }), { status: 200 });
-    };
-    const outside = await __test.dispatchNotificationWhatsApp(env, null, msg, pc);
-    assert.equal(outside.status, "sent");
-    assert.equal(outside.deliveryMode, "template");
-    assert.equal(payloads[0].type, "template");
-    assert.equal(payloads[0].template.name, "order_update");
-    assert.equal(payloads[0].template.components[0].parameters.length, 3);
-
-    // محاكاة رسالة واردة حديثة: مفتاح النافذة بهاش الرقم
-    const { createHash } = await import("node:crypto");
-    const hash = createHash("sha256").update("201001234567").digest("hex").slice(0, 40);
-    await bucket.put(`private/whatsapp/windows/${hash}.json`,
-      JSON.stringify({ lastInboundAt: new Date().toISOString() }));
-    const inside = await __test.dispatchNotificationWhatsApp(env, null, msg, pc);
-    assert.equal(inside.deliveryMode, "text");
-    assert.equal(payloads[1].type, "text");
-  } finally {
-    globalThis.fetch = realFetch;
-  }
-
-  // بلا قالب وخارج النافذة: طابور، لا ادعاء إرسال
-  const bucket2 = fakeBucket();
-  const env2 = { PROVIDER_CONFIG_ENCRYPTION_KEY: ENC, SAFAQAT_BUCKET: bucket2 };
-  await bucket2.put("private/settings/provider-secrets.enc.json", JSON.stringify(
-    await __test.encryptProviderSecrets(env2, { whatsappToken: "wa-token-1234" })));
-  await bucket2.put("private/settings/provider-config.json", JSON.stringify({
-    config: { whatsapp: { phoneNumberId: "123456" } }
-  }));
-  const pc2 = await __test.loadProviderConfig(env2);
-  const queued = await __test.dispatchNotificationWhatsApp(env2, null, msg, pc2);
-  assert.equal(queued.status, "queued_provider");
-  assert.equal(queued.error, "whatsapp_template_not_configured");
-
-  // مفتاح إيقاف واتساب
-  await bucket2.put("private/settings/provider-config.json", JSON.stringify({
-    config: { whatsapp: { enabled: false, phoneNumberId: "123456", templateName: "order_update" } }
-  }));
-  const pc3 = await __test.loadProviderConfig(env2);
-  const off = await __test.dispatchNotificationWhatsApp(env2, null, msg, pc3);
-  assert.equal(off.status, "queued_provider");
-  assert.equal(off.error, "whatsapp_disabled");
+    globalThis.fetch = async () => { fetched = true; return new Response("{}", { status: 200 }); };
+    const out = await __test.dispatchNotificationWhatsApp(env, null, {
+      toE164: "+201001234567", body: "نص", templateKey: "shipped",
+      vars: { customerName: "عميل", orderNumber: "SFQ-1", status: "تم الشحن" }
+    }, pc);
+    assert.equal(out.status, "skipped");
+    assert.equal(out.error, "whatsapp_manual_only");
+    assert.equal(fetched, false);
+  } finally { globalThis.fetch = realFetch; }
 });
 
 test("تقنيع الأسرار", () => {
