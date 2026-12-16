@@ -757,9 +757,18 @@ export default {
 
       // عبارات الكتّاب الموثقين فقط (منشورة من kontrol) للعبارات المتداولة
       if (pathname === "/catalog/quotes.json" && request.method === "GET") {
-        const quotes = await listFirestoreCollection("author_quotes", projectId, null).catch(() => []);
-        const items = quotes.filter((q) => q.published !== false && q.verified === true && q.text && q.author)
-          .slice(0, 100).map((q) => ({ text: String(q.text).slice(0, 400), author: String(q.author), verified: true, kind: "مقتطف كاتب" }));
+        const [snips, manual, authors] = await Promise.all([
+          listFirestoreCollection("author_snippets", projectId, null).catch(() => []),
+          listFirestoreCollection("author_quotes", projectId, null).catch(() => []),
+          listFirestoreCollection("authors", projectId, null).catch(() => [])
+        ]);
+        const verifiedIds = new Set(authors.filter((a) => a.isVerified === true || a.linkedEmail).map((a) => a.id));
+        const items = [
+          ...snips.filter((q) => q.hiddenByAdmin !== true && q.text && verifiedIds.has(q.authorId))
+            .map((q) => ({ text: String(q.text).slice(0, 400), author: String(q.authorName || ""), verified: true, kind: "مقتطف كاتب" })),
+          ...manual.filter((q) => q.published !== false && q.verified === true && q.text && q.author)
+            .map((q) => ({ text: String(q.text).slice(0, 400), author: String(q.author), verified: true, kind: "مقتطف كاتب" }))
+        ].filter((q) => q.author).slice(0, 100);
         return jsonResponse({ ok: true, count: items.length, quotes: items }, 200, { ...corsHeaders, "Cache-Control": "public, max-age=600, s-maxage=600" });
       }
 
