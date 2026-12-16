@@ -135,6 +135,7 @@ export default {
             podcastProxy: true,
             podcastAudioProxy: true,
             saadCompatible: true,
+            serviceAccountConfigured: Boolean(env?.FIREBASE_SA_CLIENT_EMAIL && env?.FIREBASE_SA_PRIVATE_KEY),
             timestamp: new Date().toISOString()
           },
           200,
@@ -910,35 +911,47 @@ export default {
         }
         const body = await request.json().catch(() => ({}));
         const key = String(body.key || "").trim();
-        if (!FEATURE_CATALOG[key] || key === "store.guest_checkout") {
+        // كتالوج الجسر جزء من كتالوج الكنترول الأوسع: المطور وحده يصل هنا،
+        // فنقبل أي مفتاح كنترول بصيغة سليمة مع scope/label منه، عدا الملغي نهائياً.
+        // هذا هو مسار الكتابة الرسمي لأن قواعد Firestore الحية تمنع كتابة
+        // settings/features مباشرة من الكنترول (Missing or insufficient permissions).
+        const catalogEntry = FEATURE_CATALOG[key] || null;
+        const scope = catalogEntry ? catalogEntry.scope
+          : (["public", "kontrol", "design"].includes(String(body.scope || "")) ? String(body.scope) : "kontrol");
+        const label = catalogEntry ? catalogEntry.label : String(body.label || key).slice(0, 160);
+        if (!/^[a-z][a-z0-9_]*(\.[a-zA-Z0-9_]+)+$/.test(key) || key === "store.guest_checkout") {
           return jsonResponse({ ok: false, message: "مفتاح ميزة غير معروف أو ملغي بقرار الإدارة." }, 400, corsHeaders);
         }
         const on = body.on === true;
-        const current = (await fetchFirestoreDoc("settings/features", user.token, projectId)) || {};
+        const saToken = await getServiceAccountToken(env);
+        const current = (await fetchFirestoreDoc("settings/features", saToken || user.token, projectId)) || {};
         const flags = { ...(current.flags || {}) };
         flags[key] = {
           ...(typeof flags[key] === "object" && flags[key] ? flags[key] : {}),
           on,
-          scope: FEATURE_CATALOG[key].scope,
-          label: FEATURE_CATALOG[key].label
+          scope,
+          label,
+          updatedBy: user.email,
+          updatedAt: new Date().toISOString()
         };
-        const writeToken = (await getServiceAccountToken(env)) || user.token;
         const okWrite = await patchFirestoreDoc(
           "settings/features",
           { version: Number(current.version || 0) + 1, flags, updatedBy: user.email, updatedAt: new Date().toISOString() },
-          writeToken,
+          saToken || user.token,
           projectId
         );
         if (!okWrite) {
           return jsonResponse(
-            { ok: false, code: "FEATURE_WRITE_FAILED", message: "تعذر حفظ المفتاح؛ غالباً قواعد Firestore تمنع الكتابة أو يلزم سر حساب خدمة للجسر." },
+            { ok: false, code: "FEATURE_WRITE_FAILED", serviceAccountConfigured: Boolean(saToken), message: saToken
+              ? "تعذر حفظ المفتاح رغم حساب خدمة الجسر؛ راجع صلاحيات حساب الخدمة في Firebase."
+              : "تعذر حفظ المفتاح: قواعد Firestore تمنع الكتابة المباشرة، ويلزم ضبط سرّي FIREBASE_SA_CLIENT_EMAIL وFIREBASE_SA_PRIVATE_KEY في الجسر ليكتب بحساب خدمة." },
             502,
             corsHeaders
           );
         }
         featureFlagsCache = { flags: null, expiresAt: 0 };
         await writeAuditLog(env, projectId, user, "features.toggle", { key, on }).catch(() => {});
-        return jsonResponse({ ok: true, key, on }, 200, corsHeaders);
+        return jsonResponse({ ok: true, key, on, flags }, 200, corsHeaders);
       }
 
       if (pathname === "/admin/permissions" && request.method === "GET") {
