@@ -173,9 +173,9 @@ test("تحقق: تفعيل غير مضبوط مرفوض، ومعرّف مكرر 
   assert.ok(bad.errors.length >= 2);
 });
 
-test("API: config عام فارغ، quote يرفض غير المضبوط ويتجاهل مبلغ العميل، إدارة وجماعي وبحث", async () => {
+test("API: config عام بكل المناطق للبحث، quote يرفض غير المضبوط ويتجاهل مبلغ العميل، إدارة وجماعي وبحث", async () => {
   let r = await call("/shipping/config");
-  assert.equal(r.status, 200); assert.equal(r.data.configured, false); assert.equal(r.data.count, 0);
+  assert.equal(r.status, 200); assert.equal(r.data.configured, false); assert.equal(r.data.count, 610); assert.equal(r.data.configuredCount, 0);
   assert.ok(r.data.summary.total >= 450);
   r = await call("/shipping/quote", { method: "POST", body: {
     country: "EG", region: "القاهرة", city: "مدينة نصر",
@@ -277,4 +277,18 @@ test("SA: تحقق الشكل، JWT موقّع بنطاق datastore، ولا س�
   assert.ok(!JSON.stringify(r.data).includes("PRIVATE KEY"));
   const noSa = await call("/health", { envOverride: { FIREBASE_PROJECT_ID: "safaqat-kitabiya", SAFAQAT_BUCKET: bucket } });
   assert.equal(noSa.data.serviceAccountConfigured, false);
+});
+
+test("الفاتورة تذكر طريقة الدفع وحالتها ورقم PayPal", () => {
+  const inv = __test.buildInvoiceData("order", "o-pay", {
+    orderNumber: "SFQ-1", invoiceNumber: "INV-1", total: 100, subtotal: 100,
+    paymentMode: "paypal_online", paymentStatus: "paid", paypalCaptureId: "CAP123",
+    items: [{ title: "كتاب", qty: 1, unitPrice: 100 }]
+  }, null, "c@example.com");
+  assert.deepEqual(inv.payment, { method: "PayPal", status: "مدفوع", txn: "CAP123", mode: "paypal_online" });
+  const cod = __test.paymentInfoOf({ paymentMode: "whatsapp_cod", paymentStatus: "unpaid" });
+  assert.equal(cod.method, "الدفع عند الاستلام");
+  assert.equal(cod.status, "يُدفع عند الاستلام");
+  const pdf = new TextDecoder("latin1").decode(__test.buildInvoicePdf(inv));
+  assert.ok(pdf.startsWith("%PDF"));
 });

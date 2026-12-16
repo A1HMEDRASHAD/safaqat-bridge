@@ -5751,14 +5751,15 @@ async function handleShippingRoute(request, env, projectId, url, pathname, corsH
 
   if (pathname === "/shipping/config" && method === "GET") {
     const doc = await readShippingDoc(env, projectId);
-    const zones = zonesOn ? doc.zones.filter((z) => z.configured && z.enabled && !z.blocked)
-      .map(publicShippingZone) : [];
+    // كل المناطق للبحث الأنيق؛ السعر لا يُعتمد إلا مضبوطاً مفعّلاً خادمياً
+    const zones = zonesOn ? doc.zones.map(publicShippingZone) : [];
+    const configuredZones = zones.filter((z) => z.configured && z.enabled && !z.blocked);
     return jsonResponse({ ok: true, enabled: zonesOn, requireZone: doc.requireZone === true,
       currency, currencySymbol: currencyCfg.baseSymbol,
-      configured: zones.length > 0, zones, count: zones.length,
+      configured: configuredZones.length > 0, zones, count: zones.length, configuredCount: configuredZones.length,
       summary: shippingSummary(doc), version: doc.version, source: doc.source,
       message: !zonesOn ? "مناطق الشحن موقوفة من الإدارة."
-        : zones.length ? "" : "أسعار الشحن لم تُضبط بعد من الإدارة لأي منطقة." },
+         : configuredZones.length ? "" : "أسعار الشحن لم تُضبط بعد من الإدارة لأي منطقة." },
       200, { ...corsHeaders, "Cache-Control": "no-store" });
   }
   if (pathname === "/shipping/quote" && method === "POST") {
@@ -6892,6 +6893,19 @@ function subscriptionEndOf(order) {
   const base = baseRaw ? Date.parse(String(baseRaw)) : NaN;
   return days > 0 && Number.isFinite(base) ? new Date(base + days * 864e5).toISOString().slice(0, 10) : "";
 }
+function paymentInfoOf(order) {
+  const mode = String(order?.paymentMode || order?.paymentMethod || order?.payment?.method || "").toLowerCase();
+  const name = String(order?.paymentMethodName || "").trim();
+  const isPaypal = mode.includes("paypal") || /paypal/i.test(name);
+  const isCod = mode.includes("cod") || mode.includes("whatsapp") || /عند الاستلام/.test(name);
+  const isBank = mode.includes("bank") || mode.includes("transfer") || (!isPaypal && !isCod && !!name);
+  const method = isPaypal ? "PayPal" : isCod ? "الدفع عند الاستلام" : isBank ? (name || "تحويل بنكي") : "غير مسجلة";
+  const rawStatus = String(order?.paymentStatus || order?.payment?.status || order?.status || "").toLowerCase();
+  const paid = rawStatus === "paid" || rawStatus === "captured" || order?.status === "paid";
+  const status = paid ? "مدفوع" : isCod ? "يُدفع عند الاستلام" : "قيد الانتظار";
+  const txn = isPaypal ? String(order?.paypalCaptureId || order?.paymentId || order?.paypalOrderId || "").trim().slice(0, 64) : "";
+  return { method, status, txn, mode };
+}
 function buildInvoiceData(kind, orderId, order, profile, customerEmail) {
   const customer = order.customer && typeof order.customer === "object" ? order.customer : {};
   const items = Array.isArray(order.items) && order.items.length
@@ -6922,6 +6936,7 @@ function buildInvoiceData(kind, orderId, order, profile, customerEmail) {
     items, subtotal, discount, shipping, total,
     shippingZone: order.shippingZone || null, shippingStatus: order.shippingStatus || "",
     couponCode: String(order.couponCode || ""),
+    payment: paymentInfoOf(order),
     status: String(order.status || "")
   };
 }
@@ -6992,6 +7007,7 @@ async function sendInvoiceEmail(env, invoice, pdfBytes) {
     "تحية طيبة وبعد،",
     "يسرّ دار صفقات كتابية للنشر والتوزيع أن ترفق لكم فاتورة طلبكم بصيغة PDF،",
     `رقم الفاتورة: ${invoice.number} — الإجمالي: ${invoice.total.toFixed(2)} ${currencyLabel(invoice.currency)}.`,
+    `طريقة الدفع: ${invoice.payment?.method || "غير مسجلة"} — حالة الدفع: ${invoice.payment?.status || "قيد الانتظار"}${invoice.payment?.txn ? ` — رقم عملية PayPal: ${invoice.payment.txn}` : ""}.`,
     `بيانات التسجيل: البريد ${invoice.customerEmail}${invoice.registeredAt ? ` — تاريخ إنشاء الحساب ${invoice.registeredAt}` : ""}.`,
     `لأي استفسار عن طلبكم، راسلونا على ${OFFICIAL_SUPPORT_EMAIL} مع ذكر رقم الفاتورة.`,
     "",
@@ -7043,7 +7059,7 @@ const NOTIFICATION_TEMPLATE_KEYS = [
 
 const NOTIFICATION_VARIABLES = [
   "customerName", "orderNumber", "invoiceNumber", "total", "currency",
-  "status", "paymentStatus", "trackingUrl", "trackingLine", "storeName",
+  "status", "paymentStatus", "paymentMethod", "paymentTxn", "trackingUrl", "trackingLine", "storeName",
   "supportEmail", "subscriptionEnd", "subscriptionEndLine", "packageName",
   "orderId", "storeUrl"
 ];
@@ -7078,7 +7094,7 @@ const DEFAULT_NOTIFICATION_TEMPLATES = {
   ),
   invoice_issued: notifyTemplate(
     "فاتورة طلبكم رقم {{invoiceNumber}} — {{storeName}}",
-    "صدرت فاتورة طلبكم رقم {{invoiceNumber}}، وتجدونها مرفقة أو عبر الرابط المرفق إن وُجد."
+    "صدرت فاتورة طلبكم رقم {{invoiceNumber}}، وتجدونها مرفقة أو عبر الرابط المرفق إن وُجد. طريقة الدفع: {{paymentMethod}} — حالة الدفع: {{paymentStatus}}."
   ),
   preparing: notifyTemplate(
     "طلبكم رقم {{orderNumber}} قيد التجهيز — {{storeName}}",
@@ -7257,7 +7273,9 @@ const subscriptionEnd = subscriptionEndOf(order);
     total: `${money(order.total ?? 0).toFixed(2)} ${currencyLabel(currency)}`,
     currency,
     status: NOTIFICATION_STATUS_LABELS[statusRaw] || statusRaw || "—",
-    paymentStatus: NOTIFICATION_STATUS_LABELS[payRaw] || payRaw || "—",
+    paymentStatus: paymentInfoOf(order).status,
+    paymentMethod: paymentInfoOf(order).method,
+    paymentTxn: paymentInfoOf(order).txn || "—",
     trackingUrl,
     trackingLine: trackingUrl ? `رابط تتبع الشحنة: ${trackingUrl}` : "",
     storeName: settings.storeName,
@@ -9470,7 +9488,11 @@ function buildInvoicePdf(inv) {
   newPageIfNeeded(30);
   text(`الإجمالي المستحق (${currencyLabel(inv.currency)})`, W - M, 14, "right", brand);
   text(inv.total.toFixed(2), M, 14, "left", brand);
-  y -= 40;
+  y -= 34;
+  row("طريقة الدفع", inv.payment?.method || "غير مسجلة");
+  row("حالة الدفع", inv.payment?.status || "قيد الانتظار");
+  if (inv.payment?.txn) row("رقم عملية PayPal", inv.payment.txn);
+  y -= 14;
   newPageIfNeeded(70);
   text("شكراً لثقتكم بدار صفقات كتابية. هذه الفاتورة صادرة آلياً ومرسلة إلى بريدكم المسجل.", W - M, 11, "right", gray);
   y -= 20;
@@ -9557,7 +9579,7 @@ function assemblePdf(pagesOps, inv) {
 export const __test = {
   buildInvoicePdf, shapeArabic, visualSegments, hasPermission, flagOn, normalizePermissions,
   renderNotificationTemplate, normalizePhone, eventTemplateKey, adminDefaultPermissions,
-  sanitizeNotificationSettings, sanitizeNotificationTemplates, mergeNotificationTemplates, notificationVars, invoiceNumberOf, subscriptionEndOf, currencyCodeOf, buildInvoiceData, OFFICIAL_SUPPORT_EMAIL,
+  sanitizeNotificationSettings, sanitizeNotificationTemplates, mergeNotificationTemplates, notificationVars, paymentInfoOf, invoiceNumberOf, subscriptionEndOf, currencyCodeOf, buildInvoiceData, OFFICIAL_SUPPORT_EMAIL,
   DEFAULT_NOTIFICATION_TEMPLATES, NOTIFICATION_TEMPLATE_KEYS,
   createInvoiceLink, verifyInvoiceLinkToken,
   sanitizeProviderConfig, defaultProviderConfig, encryptProviderSecrets,
