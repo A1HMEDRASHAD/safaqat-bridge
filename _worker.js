@@ -5708,7 +5708,14 @@ async function resolveQuoteItems(env, projectId, token, rawItems) {
     if (!id || qty < 1 || qty > 99) return { error: { ok: false, status: 400, code: "ITEM_INVALID", message: "عنصر تسعيرة غير صالح." } };
     const type = ["bundle", "accessory"].includes(String(raw?.type || "")) ? String(raw.type) : "book";
     const coll = type === "bundle" ? "bundles" : type === "accessory" ? "accessories" : "books";
-    const doc = await fetchFirestoreDoc(`${coll}/${encodeURIComponent(id)}`, token, projectId);
+    let doc = await fetchFirestoreDoc(`${coll}/${encodeURIComponent(id)}`, token, projectId);
+    if (!doc && type === "book") {
+      // حصة Firestore: كتالوج منشور مخزن/بذرة (نفس مصدر الخلاصات) بدل رفض التسعيرة
+      const storeOrigin = String(env?.STORE_ORIGIN || DEFAULT_STORE_ORIGIN).replace(/\/+$/, "");
+      const cat = await loadPublicCatalog(env, projectId, storeOrigin).catch(() => null);
+      const hit = cat?.items?.find((b) => String(b.id) === id);
+      if (hit) doc = { title: hit.title, paperPrice: hit.paperPrice, weightKg: hit.weightKg, published: true };
+    }
     if (!doc || doc.published === false || doc.active === false) {
       return { error: { ok: false, status: 400, code: "ITEM_UNAVAILABLE", message: "أحد العناصر غير متاح للشراء." } };
     }
