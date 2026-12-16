@@ -153,6 +153,27 @@ export default {
         );
       }
 
+      /* جلسة موحّدة بين المتجر وصفحة التطبيق: توكن Firebase المتحقق منه
+       * يُحفظ كوكي HttpOnly على النطاق الأم، ولا يصل لJavaScript أبداً. */
+      if (pathname === "/session/bridge" && (request.method === "POST" || request.method === "DELETE")) {
+        if (request.method === "DELETE") {
+          return jsonResponse({ ok: true }, 200, { ...corsHeaders, "Cache-Control": "no-store",
+            "Set-Cookie": "safaqat_session=; Domain=.safaqatkitabiya.com; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0" });
+        }
+        const sessionUser = await requireFirebaseUser(request, projectId);
+        if (!sessionUser) return jsonResponse({ ok: false }, 401, corsHeaders);
+        return jsonResponse({ ok: true }, 200, { ...corsHeaders, "Cache-Control": "no-store",
+          "Set-Cookie": `safaqat_session=${sessionUser.token}; Domain=.safaqatkitabiya.com; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=3600` });
+      }
+      if (pathname === "/session/me" && request.method === "GET") {
+        const cookie = request.headers.get("Cookie") || "";
+        const match = cookie.match(/(?:^|;\s*)safaqat_session=([^;]+)/);
+        const sessionUser = match ? await requireFirebaseUser(request, projectId, decodeURIComponent(match[1])) : null;
+        if (!sessionUser) return jsonResponse({ ok: false, user: null }, 401, { ...corsHeaders, "Cache-Control": "no-store" });
+        return jsonResponse({ ok: true, user: { uid: sessionUser.uid, email: sessionUser.email, name: sessionUser.name || "", photo: sessionUser.photo || "" } },
+          200, { ...corsHeaders, "Cache-Control": "no-store" });
+      }
+
       /* =====================================================================
        * 1ب. مركز تحديثات العملاء + Webhook واتساب + رابط فاتورة موقّع (v3.6)
        * =================================================================== */
@@ -1783,6 +1804,7 @@ function buildCorsHeaders(request) {
     "Access-Control-Allow-Headers": "Authorization, Content-Type, Range, If-Range, X-Requested-With, Cache-Control",
     "Access-Control-Expose-Headers":
       "Content-Length, Content-Range, Accept-Ranges, Content-Type, ETag, Last-Modified, X-Access-Mode, X-Preview-Percent, X-Preview-Bytes, X-Final-Audio-Url",
+    "Access-Control-Allow-Credentials": "true",
     Vary: "Origin"
   };
   // لا انعكاس لأصول غريبة: المسموح فقط يأخذ Access-Control-Allow-Origin
@@ -1833,10 +1855,10 @@ function isSafeExternalFeedUrl(raw) {
  * التحقق التشفيري من Firebase ID Token (RS256) وقراءة الصلاحيات من Firestore
  * ========================================================================== */
 
-async function requireFirebaseUser(request, projectId) {
+async function requireFirebaseUser(request, projectId, tokenOverride = "") {
   // التوكن في ترويسة Authorization حصراً؛ ?token= أُلغي حتى لا يتسرب للسجلات
   const authHeader = request.headers.get("Authorization") || "";
-  const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+  const token = tokenOverride || (authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "");
   if (!token) return null;
 
   const parts = token.split(".");
@@ -1879,6 +1901,8 @@ async function requireFirebaseUser(request, projectId) {
     return {
       uid: payload.sub,
       email: String(payload.email).toLowerCase().trim(),
+      name: String(payload.name || ""),
+      photo: String(payload.picture || ""),
       token
     };
   } catch (_) {
