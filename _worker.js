@@ -174,6 +174,7 @@ export default {
           .trim()
           .replace(/^\/+|\/+$/g, "");
         const bookId = String(formData.get("bookId") || "").trim();
+        const replaceKey = String(formData.get("replaceKey") || "").trim();
 
         if (!file || typeof file.arrayBuffer !== "function") {
           return jsonResponse({ ok: false, message: "لم يتم إرفاق أي ملف." }, 400, corsHeaders);
@@ -267,13 +268,27 @@ export default {
 
         const cleanName = sanitizeFileName(file.name || "file.bin");
         const rand = crypto.randomUUID().slice(0, 8);
-        const key =
-          rawFolder === "books"
+        // استبدال حقيقي: مفتاح ثابت يكتبه R2 فوق النسخة السابقة نفسها،
+        // فلا تتراكم نسخ الغلاف/ملف الكتاب. يُقبل فقط داخل مجلد الرفع نفسه
+        // وبامتداد الملف نفسه، حتى لا يُستعمل لحذف/تغطية ملفات أخرى.
+        const ext = (cleanName.match(/\.[a-z0-9]+$/i) || [""])[0].toLowerCase();
+        const validReplaceKey =
+          replaceKey &&
+          !replaceKey.includes("..") &&
+          /^[a-z0-9/_.-]+$/i.test(replaceKey) &&
+          replaceKey.startsWith(`${rawFolder}/`) &&
+          ext && replaceKey.toLowerCase().endsWith(ext)
+            ? replaceKey
+            : "";
+        const key = validReplaceKey ||
+          (rawFolder === "books"
             ? `books/${sanitizeSegment(bookId) || Date.now()}_${rand}_${cleanName}`
             : rawFolder === "private/receipts"
-              ? // إيصال خاص: مجلد صاحب الحساب، لا يُخدم إلا له أو للإدارة
-                `private/receipts/${sanitizeSegment(user.uid)}/${Date.now()}_${rand}_${cleanName}`
-              : `${rawFolder}/${Date.now()}_${rand}_${cleanName}`;
+              ? `private/receipts/${sanitizeSegment(user.uid)}/${Date.now()}_${rand}_${cleanName}`
+              : rawFolder === "public/apk"
+                ? // نفس اسم الإصدار = نفس المفتاح = استبدال لا تراكم
+                  `public/apk/${cleanName}`
+                : `${rawFolder}/${Date.now()}_${rand}_${cleanName}`);
 
         // نوع المحتوى المخزَّن من القائمة المعتمدة للصور، لا كما يدّعيه العميل بحرية
         const declaredMime = (file.type || "").toLowerCase().split(";")[0].trim();
@@ -290,6 +305,14 @@ export default {
             originalName: cleanName
           }
         });
+        // إن تغيّر الامتداد عند الاستبدال، احذف شقيق المفتاح الثابت القديم
+        if (validReplaceKey || rawFolder === "public/apk") {
+          const stem = key.replace(/\.[a-z0-9]+$/i, "");
+          const siblings = await bucket.list({ prefix: `${stem}.`, limit: 20 }).catch(() => ({ objects: [] }));
+          for (const obj of siblings.objects || []) {
+            if (obj.key !== key) await bucket.delete(obj.key).catch(() => {});
+          }
+        }
 
         const publicBase = (env?.PUBLIC_R2_URL || "").replace(/\/+$/, "");
         // ملفات الكتب تُقرأ بـbookId فقط؛ لا يُبنى رابط يحمل مفتاح الملف
