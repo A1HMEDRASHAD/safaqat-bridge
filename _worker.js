@@ -75,6 +75,7 @@ const PUBLIC_SUBFOLDERS = [
   "contracts",
   "brand",
   "apk",
+  "app-releases",
   "receipts",
   "misc"
 ];
@@ -389,7 +390,7 @@ export default {
           if (!canUploadFolder) {
             return jsonResponse({ ok: false, message: "ليس لديك صلاحية الرفع لهذا المجلد." }, 403, corsHeaders);
           }
-          if (rawFolder === "public/apk" && !roleInfo.isDeveloper && !roleInfo.isAdmin && !hasPermission(roleInfo, "app.publish")) {
+          if ((rawFolder === "public/apk" || rawFolder === "public/app-releases") && !roleInfo.isDeveloper && !roleInfo.isAdmin && !hasPermission(roleInfo, "app.publish")) {
             return jsonResponse({ ok: false, message: "رفع APK يحتاج صلاحية app.publish." }, 403, corsHeaders);
           }
           if (rawFolder === "public/brand" && !roleInfo.isDeveloper && !roleInfo.isAdmin && !hasPermission(roleInfo, "settings.branding")) {
@@ -424,11 +425,11 @@ export default {
                 return jsonResponse({ ok: false, message: "محتوى الملف لا يطابق نوع الصورة المعلن." }, 400, corsHeaders);
               }
             }
-          } else if (rawFolder !== "public/apk") {
+          } else if (rawFolder !== "public/apk" && rawFolder !== "public/app-releases") {
             // مجلدات الصور لا تقبل ملفات غير صور (عدا APK في مجلده)
             return jsonResponse({ ok: false, message: "هذا المجلد يقبل الصور فقط." }, 400, corsHeaders);
           }
-          if (rawFolder === "public/apk" && file.size > 100 * 1024 * 1024) {
+          if ((rawFolder === "public/apk" || rawFolder === "public/app-releases") && file.size > 100 * 1024 * 1024) {
             return jsonResponse({ ok: false, message: "حجم APK يتجاوز الحد المسموح (100MB)." }, 400, corsHeaders);
           }
         } else {
@@ -457,9 +458,9 @@ export default {
             ? `books/${sanitizeSegment(bookId) || Date.now()}_${rand}_${cleanName}`
             : rawFolder === "private/receipts"
               ? `private/receipts/${sanitizeSegment(user.uid)}/${Date.now()}_${rand}_${cleanName}`
-              : rawFolder === "public/apk"
+              : (rawFolder === "public/apk" || rawFolder === "public/app-releases")
                 ? // نفس اسم الإصدار = نفس المفتاح = استبدال لا تراكم
-                  `public/apk/${cleanName}`
+                  `${rawFolder}/${cleanName}`
                 : `${rawFolder}/${Date.now()}_${rand}_${cleanName}`);
 
         // نوع المحتوى المخزَّن من القائمة المعتمدة للصور، لا كما يدّعيه العميل بحرية
@@ -485,7 +486,7 @@ export default {
           }
         }
         // إن تغيّر الامتداد عند الاستبدال، احذف شقيق المفتاح الثابت القديم
-        if (validReplaceKey || rawFolder === "public/apk") {
+        if (validReplaceKey || (rawFolder === "public/apk" || rawFolder === "public/app-releases")) {
           const stem = key.replace(/\.[a-z0-9]+$/i, "");
           const siblings = await bucket.list({ prefix: `${stem}.`, limit: 20 }).catch(() => ({ objects: [] }));
           for (const obj of siblings.objects || []) {
@@ -2083,8 +2084,20 @@ function resolvePublicCandidateKeys(pathname, searchParams) {
   const candidates = [];
   const pushUnique = (k) => {
     const clean = safeDecodePath(k).replace(/^\/+/, "").trim();
-    if (clean && !clean.includes("..") && !isProtectedBookKey(clean) && !candidates.includes(clean)) {
-      candidates.push(clean);
+    if (!clean || clean.includes("..") || isProtectedBookKey(clean)) return;
+    if (!candidates.includes(clean)) candidates.push(clean);
+    // مرادفات إصدارات التطبيق: الملف قد يكون مخزناً تحت app-releases أو apk،
+    // بمقدمة public/ أو بدونها؛ جرّب كل الصيغ حتى لا يرجع «المسار غير موجود»
+    const m = clean.match(/^(?:public\/)?(?:app-releases|apk)\/(.+)$/);
+    if (m) {
+      for (const alt of [
+        `app-releases/${m[1]}`,
+        `public/app-releases/${m[1]}`,
+        `apk/${m[1]}`,
+        `public/apk/${m[1]}`
+      ]) {
+        if (!candidates.includes(alt)) candidates.push(alt);
+      }
     }
   };
 
@@ -2594,7 +2607,7 @@ async function computeBucketStats(bucket) {
       else if (obj.key.startsWith("public/avatars/")) cat = "avatars";
       else if (obj.key.startsWith("public/brand/")) cat = "brand";
       else if (obj.key.startsWith("public/receipts/")) cat = "receipts";
-      else if (obj.key.startsWith("public/apk/")) cat = "apk";
+      else if (obj.key.startsWith("public/apk/") || obj.key.startsWith("public/app-releases/") || obj.key.startsWith("app-releases/")) cat = "apk";
 
       breakdown[cat].files += 1;
       breakdown[cat].bytes += sz;
@@ -3191,7 +3204,7 @@ function folderUploadPermission(folder) {
     case "public/avatars": return "authors.edit";
     case "public/receipts": case "private/receipts": return "orders.edit_status";
     case "public/brand": return "settings.branding";
-    case "public/apk": return "app.publish";
+    case "public/apk": case "public/app-releases": return "app.publish";
     case "public/misc": return "files.upload_public";
     default: return null;
   }
@@ -3206,7 +3219,7 @@ function keyDeletePermission(key) {
   if (k.startsWith("public/avatars/")) return "authors.delete";
   if (k.startsWith("public/receipts/") || k.startsWith("private/receipts/")) return "orders.view_receipts";
   if (k.startsWith("public/brand/")) return "settings.branding";
-  if (k.startsWith("public/apk/")) return "app.publish";
+  if (k.startsWith("public/apk/") || k.startsWith("public/app-releases/") || k.startsWith("app-releases/")) return "app.publish";
   if (k.startsWith("private/invoices/")) return "orders.view";
   return "files.delete";
 }
