@@ -26,6 +26,8 @@ const PRIMARY_DEV_EMAIL = "rawialshamal@gmail.com";
 const PRIMARY_ADMIN_EMAIL = "safaqatkitabiya@gmail.com";
 // وثيقة مفاتيح الميزات في R2 الخاص (لا تُخدم علناً: ليست تحت public/)
 const FEATURES_R2_KEY = "private/settings/features.json";
+// إعدادات معاينة المشاركة (OG الافتراضية) في R2 الخاص — الكتابة للمطور فقط
+const PREVIEW_R2_KEY = "private/settings/preview.json";
 const GOOGLE_JWKS_URL =
   "https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com";
 
@@ -124,6 +126,8 @@ export default {
               env?.PAYPAL_CLIENT_ID && env?.PAYPAL_CLIENT_SECRET && Number(env?.PAYPAL_EGP_PER_USD) > 0
             ),
             sitemap: true,
+            feeds: true,
+            previewSettings: true,
             serverOrders: true,
             invoicePdf: true,
             // لا تُكشف قيم الأسرار؛ فقط هل مزود البريد مهيأ
@@ -477,7 +481,7 @@ export default {
         const publicBase = (env?.PUBLIC_R2_URL || "").replace(/\/+$/, "");
 
         const files = (listed.objects || [])
-          .filter((obj) => obj.key !== FEATURES_R2_KEY || roleInfo.isDeveloper)
+          .filter((obj) => (obj.key !== FEATURES_R2_KEY && obj.key !== PREVIEW_R2_KEY) || roleInfo.isDeveloper)
           .map((obj) => ({
             key: obj.key,
             size: obj.size || 0,
@@ -533,9 +537,9 @@ export default {
         if (!key || key.includes("..")) {
           return jsonResponse({ ok: false, message: "مفتاح الملف غير صالح." }, 400, corsHeaders);
         }
-        if (key === FEATURES_R2_KEY) {
+        if (key === FEATURES_R2_KEY || key === PREVIEW_R2_KEY) {
           return jsonResponse(
-            { ok: false, message: "وثيقة مفاتيح الميزات لا تُحذف من مستعرض الملفات؛ بدّل المفاتيح من شاشة «الميزات» في الكنترول." },
+            { ok: false, message: "وثائق إعدادات الجسر الخاصة لا تُحذف من مستعرض الملفات؛ عدّلها من شاشاتها في الكنترول." },
             403, corsHeaders
           );
         }
@@ -946,6 +950,77 @@ export default {
         return jsonResponse({ ok: true, reply }, 200, corsHeaders);
       }
 
+
+      /* خلاصات كتالوج للمنصات (Google Merchant / Meta / TikTok / YouTube):
+         من نفس محمّل الكتالوج (Firestore books+authors، المنشور فقط، حقول بيضاء).
+         YouTube Shopping يستخدم صيغة Google Merchant نفسها. */
+      const feedMatch = /^\/feeds\/(google\.xml|meta\.csv|tiktok\.csv|youtube\.xml)$/.exec(pathname);
+      if (feedMatch && (request.method === "GET" || request.method === "HEAD")) {
+        const [items, preview] = await Promise.all([
+          loadFeedCatalog(projectId, storeOrigin),
+          readPreviewSettings(env)
+        ]);
+        const withFallback = items.map((it) => ({ ...it, image: it.image || preview.imageUrl || "" }));
+        const kind = feedMatch[1];
+        const isCsv = kind.endsWith(".csv");
+        const body = kind === "google.xml" || kind === "youtube.xml"
+          ? buildMerchantXml(withFallback, storeOrigin, kind === "youtube.xml" ? "YouTube" : "Google Merchant")
+          : buildCatalogCsv(withFallback, kind === "tiktok.csv" ? "tiktok" : "meta");
+        return new Response(request.method === "HEAD" ? null : body, {
+          status: 200,
+          headers: {
+            ...corsHeaders,
+            "Content-Type": isCsv ? "text/csv; charset=utf-8" : "application/xml; charset=utf-8",
+            "Content-Disposition": `inline; filename="safaqat-${kind}"`,
+            "Cache-Control": "public, max-age=3600, s-maxage=3600",
+            "X-Feed-Count": String(withFallback.length)
+          }
+        });
+      }
+
+      /* إعدادات معاينة المشاركة: قراءة عامة (صورة OG الافتراضية)،
+         وكتابة للمطور فقط خادمياً في R2 الخاص private/settings/preview.json */
+      if (pathname === "/settings/preview" && request.method === "GET") {
+        const preview = await readPreviewSettings(env);
+        return jsonResponse({ ok: true, preview, imageUrl: preview.imageUrl }, 200, {
+          ...corsHeaders, "Cache-Control": "public, max-age=300, s-maxage=300"
+        });
+      }
+      if (pathname === "/settings/preview" && request.method === "POST") {
+        const user = await requireFirebaseUser(request, projectId);
+        if (!user) return jsonResponse({ ok: false, message: "غير مصرح." }, 401, corsHeaders);
+        const roleInfo = await resolveUserRole(user, projectId);
+        if (!roleInfo.isDeveloper) {
+          return jsonResponse({ ok: false, message: "إعدادات المعاينة للمطور فقط." }, 403, corsHeaders);
+        }
+        if (!bucket) return jsonResponse({ ok: false, code: "R2_NOT_BOUND", message: "خزنة R2 غير مربوطة بالجسر." }, 502, corsHeaders);
+        const body = await request.json().catch(() => ({}));
+        const rawImage = body.imageUrl ?? body.ogImage ?? body.previewImage ?? body.image ?? "";
+        const imageUrl = String(rawImage || "").trim() ? safeHttpUrl(rawImage) : "";
+        if (String(rawImage || "").trim() && !imageUrl) {
+          return jsonResponse({ ok: false, message: "رابط صورة المعاينة غير صالح (يلزم http/https)." }, 400, corsHeaders);
+        }
+        const current = await readPreviewSettings(env);
+        const preview = sanitizePreviewSettings({
+          imageUrl,
+          title: body.title ?? current.title,
+          description: body.description ?? current.description,
+          updatedBy: user.email,
+          updatedAt: new Date().toISOString(),
+          version: Number(current.version || 0) + 1
+        });
+        try {
+          await bucket.put(PREVIEW_R2_KEY, JSON.stringify(preview), {
+            httpMetadata: { contentType: "application/json" },
+            customMetadata: { updatedBy: String(user.email || "") }
+          });
+        } catch (_) {
+          return jsonResponse({ ok: false, code: "PREVIEW_WRITE_FAILED", message: "تعذرت الكتابة في خزنة R2 الخاصة." }, 502, corsHeaders);
+        }
+        await writeAuditLog(env, projectId, user, "settings.preview", { imageUrl: preview.imageUrl }).catch(() => {});
+        return jsonResponse({ ok: true, preview, imageUrl: preview.imageUrl }, 200, { ...corsHeaders, "Cache-Control": "no-store" });
+      }
+
       // تعاقدات: المنشور فقط، وحقول بيضاء (المسودات لا تخرج حتى لو سمحت القواعد بقراءتها)
       if (pathname === "/contracts" && request.method === "GET") {
         const flags = await getFeatureFlags(projectId, null, false, env);
@@ -968,17 +1043,20 @@ export default {
         const [, kind, rawId] = seoMatch;
         const id = safeDecodePath(rawId);
         const collection = kind === "book" ? "books" : kind === "author" ? "authors" : "contracts";
-        const doc = await fetchFirestoreDoc(`${collection}/${encodeURIComponent(id)}`, null, projectId);
+        const [doc, preview] = await Promise.all([
+          fetchFirestoreDoc(`${collection}/${encodeURIComponent(id)}`, null, projectId),
+          readPreviewSettings(env)
+        ]);
         const visible =
           doc &&
           (kind === "contract" ? doc.status === "published" : doc.published !== false && doc.hidden !== true);
         if (!visible) {
-          return new Response(seoHtmlPage({ title: "غير موجود | صفقات كتابية", description: "", canonical: `${storeOrigin}/`, body: "<h1>هذا المحتوى غير موجود</h1>", jsonLd: null }), {
+          return new Response(seoHtmlPage({ title: "غير موجود | صفقات كتابية", description: preview.description || "", canonical: `${storeOrigin}/`, image: preview.imageUrl || "", body: "<h1>هذا المحتوى غير موجود</h1>", jsonLd: null }), {
             status: 404,
             headers: { ...corsHeaders, "Content-Type": "text/html; charset=utf-8", "X-Robots-Tag": "noindex" }
           });
         }
-        const html = buildSeoPage(kind, doc, id, storeOrigin, url.origin);
+        const html = buildSeoPage(kind, doc, id, storeOrigin, url.origin, preview);
         return new Response(request.method === "HEAD" ? null : html, {
           status: 200,
           headers: { ...corsHeaders, "Content-Type": "text/html; charset=utf-8", "Cache-Control": "public, max-age=3600, s-maxage=3600" }
@@ -2547,6 +2625,122 @@ function safeHttpUrl(v) {
   } catch (_) { return ""; }
 }
 
+
+/* ---------- إعدادات معاينة المشاركة (OG) + خلاصات الكتالوج ---------- */
+
+function sanitizePreviewSettings(v) {
+  const o = v && typeof v === "object" && !Array.isArray(v) ? v : {};
+  return {
+    imageUrl: safeHttpUrl(o.imageUrl || o.ogImage || o.previewImage || o.image || ""),
+    title: String(o.title || "").replace(/\s+/g, " ").trim().slice(0, 200),
+    description: String(o.description || "").replace(/\s+/g, " ").trim().slice(0, 500),
+    updatedBy: String(o.updatedBy || "").slice(0, 200),
+    updatedAt: o.updatedAt || null,
+    version: Number(o.version || 0) || 0
+  };
+}
+
+async function readPreviewSettings(env) {
+  const bucket = resolveR2Bucket(env);
+  if (!bucket) return sanitizePreviewSettings(null);
+  try {
+    const obj = await bucket.get(PREVIEW_R2_KEY);
+    if (!obj) return sanitizePreviewSettings(null);
+    const text = typeof obj.text === "function" ? await obj.text() : await new Response(obj.body).text();
+    return sanitizePreviewSettings(JSON.parse(text));
+  } catch (_) {
+    return sanitizePreviewSettings(null);
+  }
+}
+
+// محمّل كتالوج الخلاصات: نفس مصدر /catalog/books.json (books+authors من Firestore،
+// المنشور وغير المخفي فقط، حقول بيضاء — لا مفاتيح ملفات ولا بريد مؤلفين).
+async function loadFeedCatalog(projectId, storeOrigin) {
+  const [books, authors] = await Promise.all([
+    listFirestoreCollection("books", projectId, null),
+    listFirestoreCollection("authors", projectId, null).catch(() => [])
+  ]);
+  const authorNames = new Map(
+    authors.filter((a) => a.published !== false && a.hidden !== true).map((a) => [a.id, String(a.name || "")])
+  );
+  return books
+    .filter((b) => b.published !== false && b.hidden !== true && String(b.title || "").trim())
+    .map((b) => feedItemFromBook(b, storeOrigin, b.authorId ? authorNames.get(b.authorId) || "" : ""));
+}
+
+function feedItemFromBook(b, storeOrigin, authorNameFallback = "") {
+  const title = String(b.title || "").trim().slice(0, 300);
+  const author = String(b.authorName || b.author || authorNameFallback || "").trim();
+  const price = Math.max(0, Number(b.paperPrice || 0) || 0);
+  const oldPrice = Math.max(0, Number(b.oldPaperPrice || 0) || 0);
+  const category = String(b.category || b.categoryName || "").trim();
+  const branch = String(b.branchName || b.branch || b.subcategory || "").trim();
+  const inStock =
+    b.isFree === true || b.availability === "ebook_only" ||
+    b.paperStock === undefined || b.paperStock === null || Number(b.paperStock) > 0;
+  const isbn = String(b.isbn || b.ISBN || "").replace(/[^0-9Xx]/g, "");
+  return {
+    id: String(b.id),
+    title,
+    description: (String(b.description || b.synopsis || b.summary || "").replace(/\s+/g, " ").trim() ||
+      `${title}${author ? " — " + author : ""} | دار صفقات كتابية`).slice(0, 5000),
+    link: `${storeOrigin}/?p=book&id=${encodeURIComponent(b.id)}`,
+    image: safeHttpUrl(b.coverUrl || b.cover || b.imageUrl || b.image || ""),
+    price,
+    oldPrice: oldPrice > price ? oldPrice : 0,
+    availability: inStock ? "in_stock" : "out_of_stock",
+    brand: "دار صفقات كتابية",
+    author,
+    productType: [category, branch].filter(Boolean).join(" > ") || "كتب",
+    isbn: isbn.length === 10 || isbn.length === 13 ? isbn : ""
+  };
+}
+
+function feedPrice(n) { return `${(Number(n) || 0).toFixed(2)} EGP`; }
+
+// Google Merchant / YouTube Shopping: RSS 2.0 بمساحة أسماء g:
+function buildMerchantXml(items, storeOrigin, channelLabel = "Google Merchant") {
+  const rows = items.map((it) => [
+    "  <item>",
+    `    <g:id>${escapeXml(it.id)}</g:id>`,
+    `    <title>${escapeXml(it.title)}</title>`,
+    `    <description>${escapeXml(it.description)}</description>`,
+    `    <link>${escapeXml(it.link)}</link>`,
+    it.image ? `    <g:image_link>${escapeXml(it.image)}</g:image_link>` : "",
+    `    <g:availability>${it.availability}</g:availability>`,
+    `    <g:price>${feedPrice(it.oldPrice || it.price)}</g:price>`,
+    it.oldPrice ? `    <g:sale_price>${feedPrice(it.price)}</g:sale_price>` : "",
+    "    <g:condition>new</g:condition>",
+    `    <g:brand>${escapeXml(it.brand)}</g:brand>`,
+    `    <g:product_type>${escapeXml(it.productType)}</g:product_type>`,
+    it.isbn ? `    <g:gtin>${escapeXml(it.isbn)}</g:gtin>` : "    <g:identifier_exists>no</g:identifier_exists>",
+    "    <g:adult>no</g:adult>",
+    "  </item>"
+  ].filter(Boolean).join("\n")).join("\n");
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<rss version="2.0" xmlns:g="http://base.google.com/ns/1.0">\n<channel>\n` +
+    `<title>صفقات كتابية — كتالوج الكتب (${escapeXml(channelLabel)})</title>\n` +
+    `<link>${escapeXml(storeOrigin)}/</link>\n` +
+    `<description>كتب دار صفقات كتابية للنشر والتوزيع</description>\n${rows}\n</channel>\n</rss>\n`;
+}
+
+function csvCell(v) {
+  const s = String(v ?? "");
+  return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
+// Meta Commerce / TikTok Shop: CSV (BOM لقراءة العربية في Excel)
+function buildCatalogCsv(items, platform = "meta") {
+  const idCol = platform === "tiktok" ? "sku_id" : "id";
+  const header = [idCol, "title", "description", "availability", "condition", "price", "sale_price", "link", "image_link", "brand", "product_type"];
+  const lines = items.map((it) => [
+    it.id, it.title, it.description,
+    it.availability === "in_stock" ? "in stock" : "out of stock",
+    "new", feedPrice(it.oldPrice || it.price), it.oldPrice ? feedPrice(it.price) : "",
+    it.link, it.image, it.brand, it.productType
+  ].map(csvCell).join(","));
+  return "\uFEFF" + [header.join(","), ...lines].join("\r\n") + "\r\n";
+}
+
 function publicContract(c, storeOrigin, bridgeOrigin) {
   return {
     id: c.id,
@@ -2581,17 +2775,19 @@ function seoHtmlPage({ title, description, canonical, image, body, jsonLd, ogTyp
 <meta property="og:url" content="${escapeHtml(canonical)}">
 ${image ? `<meta property="og:image" content="${escapeHtml(image)}">` : ""}
 <meta name="twitter:card" content="summary_large_image">
+${image ? `<meta name="twitter:image" content="${escapeHtml(image)}">` : ""}
 ${jsonLd ? `<script type="application/ld+json">${JSON.stringify(jsonLd).replace(/</g, "\\u003c")}</script>` : ""}
 </head><body>${body}</body></html>`;
 }
 
-function buildSeoPage(kind, doc, id, storeOrigin, bridgeOrigin) {
+function buildSeoPage(kind, doc, id, storeOrigin, bridgeOrigin, preview = null) {
+  const previewImage = safeHttpUrl(preview?.imageUrl || "");
   if (kind === "book") {
     const title = String(doc.title || "كتاب");
     const author = String(doc.authorName || doc.author || "");
     const desc = String(doc.description || doc.summary || doc.bio || `${title} — دار صفقات كتابية`).slice(0, 300);
     const canonical = `${storeOrigin}/?p=book&id=${encodeURIComponent(id)}`;
-    const image = safeHttpUrl(doc.coverUrl || doc.cover || doc.imageUrl || doc.image || "");
+    const image = safeHttpUrl(doc.coverUrl || doc.cover || doc.imageUrl || doc.image || "") || previewImage;
     const price = Number(doc.paperPrice || 0);
     const jsonLd = {
       "@context": "https://schema.org", "@type": "Book", name: title,
@@ -2615,7 +2811,7 @@ function buildSeoPage(kind, doc, id, storeOrigin, bridgeOrigin) {
     const name = String(doc.name || doc.authorName || "مؤلف");
     const desc = String(doc.bio || doc.description || `${name} — مؤلف لدى دار صفقات كتابية`).slice(0, 300);
     const canonical = `${storeOrigin}/?p=author&id=${encodeURIComponent(id)}`;
-    const image = safeHttpUrl(doc.photoUrl || doc.avatarUrl || doc.imageUrl || doc.image || "");
+    const image = safeHttpUrl(doc.photoUrl || doc.avatarUrl || doc.imageUrl || doc.image || "") || previewImage;
     return seoHtmlPage({
       title: `${name} | صفقات كتابية`, description: desc, canonical, image, ogType: "profile",
       jsonLd: { "@context": "https://schema.org", "@type": "Person", name, url: canonical, image: image || undefined },
@@ -2626,7 +2822,7 @@ function buildSeoPage(kind, doc, id, storeOrigin, bridgeOrigin) {
   const desc = (c.summary || c.body || c.title).slice(0, 300);
   return seoHtmlPage({
     title: `${c.title} | تعاقدات صفقات كتابية`, description: desc, canonical: c.url,
-    image: c.imageUrl, ogType: "article",
+    image: c.imageUrl || previewImage, ogType: "article",
     jsonLd: {
       "@context": "https://schema.org", "@type": "NewsArticle", headline: c.title,
       description: desc, image: c.imageUrl || undefined, url: c.url,
@@ -4655,5 +4851,6 @@ export const __test = {
   renderNotificationTemplate, normalizePhone, eventTemplateKey, adminDefaultPermissions,
   sanitizeNotificationSettings, sanitizeNotificationTemplates, mergeNotificationTemplates,
   DEFAULT_NOTIFICATION_TEMPLATES, NOTIFICATION_TEMPLATE_KEYS,
-  createInvoiceLink, verifyInvoiceLinkToken
+  createInvoiceLink, verifyInvoiceLinkToken,
+  buildMerchantXml, buildCatalogCsv, feedItemFromBook, sanitizePreviewSettings, buildSeoPage
 };
