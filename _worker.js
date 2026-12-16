@@ -1,6 +1,6 @@
 /**
  * ============================================================================
- * Safaqat Bridge v3.7 — الجسر السحابي الموحّد لدار صفقات كتابية ومنصة «ص»
+ * Safaqat Bridge v3.8 — الجسر السحابي الموحّد لدار صفقات كتابية ومنصة «ص»
  * v3.7: مفاتيح الميزات تُحفظ في R2 الخاص بالجسر بعد تحقق المطور خادمياً،
  * فلا تتوقف على سر حساب خدمة Firebase ولا على قاعدة Firestore منشورة.
  * v3.6: مركز تحديثات عملاء (بريد/واتساب/داخل الحساب/سجل/قوالب/رابط فاتورة موقّع).
@@ -19,6 +19,7 @@ import {
   INVOICE_CHAR_GID,
   INVOICE_GID_WIDTH
 } from "./invoice-font.js";
+import { EMAIL_LOGO_B64 } from "./email-logo.js";
 
 const DEFAULT_FIREBASE_PROJECT_ID = "safaqat-kitabiya";
 const DEFAULT_STORE_ORIGIN = "https://safaqatkitabiya.com";
@@ -131,7 +132,7 @@ export default {
           {
             ok: true,
             service: "safaqat-bridge",
-            version: "3.7",
+            version: "3.8",
             // هل أسرار PayPal وسعر التحويل مهيأة في البيئة (بلا قيم)
             // هل سر حساب خدمة Firebase مهيأ (قيمة منطقية فقط، بلا أي سر).
             // لم يعد شرطاً لمفاتيح الميزات: مصدرها R2 الخاص بالجسر (أدناه)،
@@ -173,6 +174,20 @@ export default {
           200,
           corsHeaders
         );
+      }
+
+
+      /* شعار البريد الرسمي: صورة دائمة على نطاق الدار لعملاء البريد والأفاتار */
+      if ((pathname === "/email/safaqat-logo.jpg" || pathname === "/email/safaqat-avatar-512.jpg") &&
+          (request.method === "GET" || request.method === "HEAD")) {
+        const bin = atob(EMAIL_LOGO_B64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        return new Response(request.method === "HEAD" ? null : bytes, {
+          status: 200,
+          headers: { ...corsHeaders, "Content-Type": "image/jpeg",
+            "Cache-Control": "public, max-age=31536000, immutable" }
+        });
       }
 
       /* جلسة موحّدة بين المتجر وصفحة التطبيق: توكن Firebase المتحقق منه
@@ -3680,6 +3695,64 @@ function buildInvoiceData(kind, orderId, order, profile, customerEmail) {
   };
 }
 
+
+/* ---------- هوية البريد المؤسسية (شعار الدار الرسمي كما أرسله أحمد) ---------- */
+const EMAIL_BRAND = {
+  name: "دار صفقات كتابية للنشر والتوزيع",
+  fromEmail: "info@safaqatkitabiya.com",
+  // أصل دائم على نطاق الدار (المتجر)، الصورة الرسمية كما هي دون إعادة رسم
+  logoUrl: "https://api.safaqatkitabiya.com/email/safaqat-logo.jpg",
+  avatarUrl: "https://api.safaqatkitabiya.com/email/safaqat-avatar-512.jpg",
+  storeUrl: "https://safaqatkitabiya.com/",
+  accountUrl: "https://safaqatkitabiya.com/?p=account",
+  cream: "#fbf7ef", ink: "#2b2118", red: "#a31621", muted: "#7a6a58"
+};
+function brandedFrom(rawFrom) {
+  const raw = String(rawFrom || "").trim();
+  const m = raw.match(/<([^>]+)>/);
+  const addr = (m ? m[1] : raw).trim() || EMAIL_BRAND.fromEmail;
+  return `${EMAIL_BRAND.name} <${addr}>`;
+}
+/* قالب HTML بريدي عربي RTL: جداول + أنماط مضمّنة لتوافق Gmail/Outlook/Apple Mail،
+ * ترويسة كريمية بشعار الدار الرسمي (خلفية الصورة نفسها كريمية مزخرفة)،
+ * جسم فاتح مقروء، تذييل رسمي. النسخة النصية ترافق دائماً في حقل text. */
+function buildBrandedEmailHtml(subject, bodyText) {
+  const paras = String(bodyText || "").split("\n")
+    .map((l) => l.trim()
+      ? `<p style="margin:0 0 12px;font-size:16px;line-height:1.9;color:${EMAIL_BRAND.ink}">${escapeHtml(l)}</p>`
+      : "")
+    .join("");
+  const preheader = escapeHtml(String(subject || EMAIL_BRAND.name)).slice(0, 120);
+  return `<!DOCTYPE html><html dir="rtl" lang="ar"><head><meta charset="utf-8">` +
+    `<meta name="viewport" content="width=device-width,initial-scale=1">` +
+    `<meta name="color-scheme" content="light dark"><meta name="supported-color-schemes" content="light dark">` +
+    `<title>${preheader}</title>` +
+    `<style>@media only screen and (max-width:620px){.sf-wrap{width:100%!important}.sf-logo{width:180px!important;height:auto!important}.sf-pad{padding:20px 16px!important}}` +
+    `@media (prefers-color-scheme:dark){.sf-body{background:#1c1712!important}.sf-card{background:#262019!important}.sf-text p{color:#f3ead9!important}.sf-foot{color:#cbb99d!important}}` +
+    `</style></head>` +
+    `<body class="sf-body" style="margin:0;padding:0;background:${EMAIL_BRAND.cream};direction:rtl">` +
+    `<div style="display:none;max-height:0;overflow:hidden;opacity:0">${preheader}</div>` +
+    `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:${EMAIL_BRAND.cream}"><tr><td align="center" style="padding:24px 12px">` +
+    `<table role="presentation" class="sf-wrap" width="600" cellpadding="0" cellspacing="0" style="width:600px;max-width:100%;background:#ffffff;border-radius:18px;overflow:hidden;border:1px solid #ead9c2">` +
+    `<tr><td align="center" style="background:${EMAIL_BRAND.cream};padding:26px 20px 10px">` +
+    `<img class="sf-logo" src="${EMAIL_BRAND.logoUrl}" width="220" alt="${EMAIL_BRAND.name}" style="display:block;width:220px;max-width:70%;height:auto;border:0;border-radius:14px">` +
+    `<div style="margin-top:10px;font-family:Tahoma,Arial,sans-serif;font-size:19px;font-weight:bold;color:${EMAIL_BRAND.red}">${EMAIL_BRAND.name}</div>` +
+    `</td></tr>` +
+    `<tr><td style="height:4px;background:${EMAIL_BRAND.red};font-size:0;line-height:0">&nbsp;</td></tr>` +
+    `<tr><td class="sf-pad sf-card" style="padding:28px 32px;background:#ffffff">` +
+    `<h1 style="margin:0 0 18px;font-family:Tahoma,Arial,sans-serif;font-size:20px;line-height:1.6;color:${EMAIL_BRAND.ink}">${escapeHtml(String(subject || ""))}</h1>` +
+    `<div class="sf-text" style="font-family:Tahoma,Arial,sans-serif">${paras}</div>` +
+    `<table role="presentation" cellpadding="0" cellspacing="0" style="margin:22px auto 4px"><tr>` +
+    `<td style="border-radius:999px;background:${EMAIL_BRAND.red}"><a href="${EMAIL_BRAND.accountUrl}" style="display:inline-block;padding:12px 28px;font-family:Tahoma,Arial,sans-serif;font-size:15px;font-weight:bold;color:#ffffff;text-decoration:none">متابعة حسابي وطلباتي</a></td>` +
+    `</tr></table></td></tr>` +
+    `<tr><td class="sf-foot" align="center" style="background:${EMAIL_BRAND.cream};padding:20px 24px;font-family:Tahoma,Arial,sans-serif;font-size:13px;line-height:1.9;color:${EMAIL_BRAND.muted}">` +
+    `${EMAIL_BRAND.name}<br>` +
+    `<a href="mailto:${EMAIL_BRAND.fromEmail}" style="color:${EMAIL_BRAND.red};text-decoration:none">${EMAIL_BRAND.fromEmail}</a>` +
+    ` &nbsp;·&nbsp; <a href="${EMAIL_BRAND.storeUrl}" style="color:${EMAIL_BRAND.red};text-decoration:none">safaqatkitabiya.com</a>` +
+    `<br>رسالة مؤسسية من دار صفقات كتابية بخصوص حسابكم أو طلبكم.</td></tr>` +
+    `</table></td></tr></table></body></html>`;
+}
+
 async function sendInvoiceEmail(env, invoice, pdfBytes) {
   const subject = `فاتورة دار صفقات كتابية رقم ${invoice.number}`;
   const text = [
@@ -3694,8 +3767,7 @@ async function sendInvoiceEmail(env, invoice, pdfBytes) {
     "شاكرين ثقتكم بالدار،",
     "دار صفقات كتابية للنشر والتوزيع"
   ].join("\n");
-  const html = `<div dir="rtl" lang="ar" style="font-family:sans-serif;line-height:1.9">` +
-    text.split("\n").map((l) => `<p style="margin:0">${escapeHtml(l) || "&nbsp;"}</p>`).join("") + `</div>`;
+  const html = buildBrandedEmailHtml(subject, text);
   const attachment = {
     filename: `safaqat-invoice-${invoice.number}.pdf`,
     content: bytesToBase64(pdfBytes)
@@ -3706,8 +3778,8 @@ async function sendInvoiceEmail(env, invoice, pdfBytes) {
       method: "POST",
       headers: { Authorization: `Bearer ${env.RESEND_API_KEY}`, "Content-Type": "application/json" },
       body: JSON.stringify({
-        from: String(env.INVOICE_FROM_EMAIL), to: [invoice.customerEmail],
-        subject, text, html, attachments: [attachment]
+        from: brandedFrom(env.INVOICE_FROM_EMAIL), reply_to: EMAIL_BRAND.fromEmail,
+        to: [invoice.customerEmail], subject, text, html, attachments: [attachment]
       })
     }).catch(() => null);
     if (res && res.ok) return { status: "sent", message: "أُرسلت الفاتورة إلى بريد العميل." };
@@ -3718,7 +3790,7 @@ async function sendInvoiceEmail(env, invoice, pdfBytes) {
     const res = await fetch(String(env.MAIL_WEBHOOK_URL), {
       method: "POST",
       headers: { Authorization: `Bearer ${env.MAIL_WEBHOOK_TOKEN}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ to: invoice.customerEmail, subject, text, html, attachments: [attachment] })
+      body: JSON.stringify({ from: brandedFrom(env.INVOICE_FROM_EMAIL), fromName: EMAIL_BRAND.name, replyTo: EMAIL_BRAND.fromEmail, to: invoice.customerEmail, subject, text, html, attachments: [attachment] })
     }).catch(() => null);
     if (res && res.ok) return { status: "sent", message: "أُرسلت الفاتورة إلى بريد العميل." };
     return { status: "failed", message: "فشل Webhook البريد؛ الفاتورة محفوظة ويمكن إعادة المحاولة." };
@@ -4032,8 +4104,7 @@ async function dispatchNotificationEmail(env, settings, msg) {
   if (!useResend && !useWebhook) {
     return { status: "queued_provider", provider: "none", providerMessageId: "", error: "email_provider_not_configured" };
   }
-  const html = `<div dir="rtl" lang="ar" style="font-family:sans-serif;line-height:1.9">` +
-    msg.body.split("\n").map((l) => `<p style="margin:0">${escapeHtml(l) || "&nbsp;"}</p>`).join("") + `</div>`;
+  const html = buildBrandedEmailHtml(msg.subject, msg.body);
   const attachments = msg.attachment ? [msg.attachment] : undefined;
   try {
     if (useResend) {
@@ -4041,7 +4112,8 @@ async function dispatchNotificationEmail(env, settings, msg) {
         method: "POST",
         headers: { Authorization: `Bearer ${env.RESEND_API_KEY}`, "Content-Type": "application/json" },
         body: JSON.stringify({
-          from: String(env.NOTIFY_FROM_EMAIL || env.INVOICE_FROM_EMAIL),
+          from: brandedFrom(env.NOTIFY_FROM_EMAIL || env.INVOICE_FROM_EMAIL),
+          reply_to: EMAIL_BRAND.fromEmail,
           to: [msg.to], subject: msg.subject, text: msg.body, html, attachments
         })
       });

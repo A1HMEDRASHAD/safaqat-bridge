@@ -222,7 +222,7 @@ const json = (t, body) => ({ method: "POST", headers: { ...auth(t), "Content-Typ
 
 test("health + robots + sitemap ديناميكي بكل المنشور فقط", async () => {
   const h = await (await call("/health")).json();
-  assert.equal(h.version, "3.7");
+  assert.equal(h.version, "3.8");
   assert.equal(h.featuresStorage, "r2");
   assert.equal(h.notificationsConfigured, false);
   assert.equal(h.whatsappConfigured, false);
@@ -729,4 +729,13 @@ test("إصلاحات مركز التحديثات 2026-12-16: متغيرات/بر
   const inv = __test.buildInvoiceData("subscription", "sub1", order, null, "c@example.com");
   assert.equal(inv.number, vars.invoiceNumber);
   assert.equal(inv.currency, "EGP");
+});
+
+test("هوية البريد: شعار دائم ومرسل مؤسسي وReply-To", async () => {
+  const src = await import("node:fs").then((fs) => fs.readFileSync(new URL("../_worker.js", import.meta.url), "utf8"));
+  assert.match(src, /api\.safaqatkitabiya\.com\/email\/safaqat-logo\.jpg/);
+  assert.match(src, /دار صفقات كتابية للنشر والتوزيع/);
+  assert.match(src, /reply_to: EMAIL_BRAND\.fromEmail/);
+  assert.match(src, /buildBrandedEmailHtml\(subject, text\)/);
+  assert.match(src, /buildBrandedEmailHtml\(msg\.subject, msg\.body\)/);
 });
