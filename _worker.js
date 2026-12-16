@@ -755,6 +755,34 @@ export default {
         );
       }
 
+      // عبارات الكتّاب الموثقين فقط (منشورة من kontrol) للعبارات المتداولة
+      if (pathname === "/catalog/quotes.json" && request.method === "GET") {
+        const quotes = await listFirestoreCollection("author_quotes", projectId, null).catch(() => []);
+        const items = quotes.filter((q) => q.published !== false && q.verified === true && q.text && q.author)
+          .slice(0, 100).map((q) => ({ text: String(q.text).slice(0, 400), author: String(q.author), verified: true, kind: "مقتطف كاتب" }));
+        return jsonResponse({ ok: true, count: items.length, quotes: items }, 200, { ...corsHeaders, "Cache-Control": "public, max-age=600, s-maxage=600" });
+      }
+
+      // مساعد ذكي: نموذج حقيقي عند وضع سرّ AI_API_KEY في الجسر، وإلا 501 فيعمل المحرك المحلي في الواجهة
+      if (pathname === "/ai/chat" && request.method === "POST") {
+        if (!env?.AI_API_KEY) return jsonResponse({ ok: false, code: "AI_NOT_CONFIGURED" }, 501, corsHeaders);
+        const body = await request.json().catch(() => ({}));
+        const message = String(body.message || "").slice(0, 1000);
+        if (!message) return jsonResponse({ ok: false, code: "EMPTY" }, 400, corsHeaders);
+        const base = String(env.AI_BASE_URL || "https://api.openai.com/v1").replace(/\/+$/, "");
+        const res = await fetch(base + "/chat/completions", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${env.AI_API_KEY}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ model: String(env.AI_MODEL || "gpt-4o-mini"), messages: [
+            { role: "system", content: "أنت مساعد دار صفقات كتابية للنشر والتوزيع. أجب بالعربية باختصار عن كتب الدار وفئاتها وكتّابها واشتراك VIP في تطبيق صاد والشراء الورقي من الموقع. لا تطلب ولا تذكر أي بيانات حساسة، ولا تخترع أسعاراً أو كتباً غير مؤكدة، ووجّه لروابط safaqatkitabiya.com عند الحاجة." },
+            { role: "user", content: message }] })
+        }).catch(() => null);
+        if (!res || !res.ok) return jsonResponse({ ok: false, code: "AI_UPSTREAM" }, 502, corsHeaders);
+        const data = await res.json().catch(() => ({}));
+        const reply = data?.choices?.[0]?.message?.content || "";
+        return jsonResponse({ ok: true, reply }, 200, corsHeaders);
+      }
+
       // تعاقدات: المنشور فقط، وحقول بيضاء (المسودات لا تخرج حتى لو سمحت القواعد بقراءتها)
       if (pathname === "/contracts" && request.method === "GET") {
         const flags = await getFeatureFlags(projectId, null);
