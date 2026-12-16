@@ -29,6 +29,9 @@ const PRIMARY_ADMIN_EMAIL = "safaqatkitabiya@gmail.com";
 const FEATURES_R2_KEY = "private/settings/features.json";
 // إعدادات معاينة المشاركة (OG الافتراضية) في R2 الخاص — الكتابة للمطور فقط
 const PREVIEW_R2_KEY = "private/settings/preview.json";
+// مصدر حقيقة العملة الوحيد خادمياً (R2 الخاص؛ settings/currency نسخة مزامنة فقط)
+const CURRENCY_R2_KEY = "private/settings/currency.json";
+const CURRENCY_BACKUP_PREFIX = "private/settings/currency-backups/";
 const CATALOG_CACHE_R2_KEY = "private/catalog/books.json";
 const QUOTES_CACHE_R2_KEY = "private/catalog/quotes.json";
 // اقتباسات أدبية احتياطية (نفس مجموعة شريط الاقتباس في المتجر): تُخدم فقط عند
@@ -156,8 +159,11 @@ export default {
             ),
             featuresStorage: bucket ? "r2" : "firestore-only",
             paypalConfigured: Boolean(
-              env?.PAYPAL_CLIENT_ID && env?.PAYPAL_CLIENT_SECRET && Number(env?.PAYPAL_EGP_PER_USD) > 0
+              env?.PAYPAL_CLIENT_ID && env?.PAYPAL_CLIENT_SECRET &&
+              (Number(env?.PAYPAL_EGP_PER_USD) > 0 ||
+                (await readCurrencyConfig(env).catch(() => null))?.methods?.paypal?.rate > 0)
             ),
+            currencyManagement: true,
             sitemap: true,
             feeds: true,
             previewSettings: true,
@@ -765,18 +771,46 @@ export default {
         }
         // الكتب والمؤلفون من محمّل الكتالوج الواعي بكاش R2: قراءة Firestore المباشرة
         // كانت تُفرغ صفحات المؤلفين من الخريطة عند انتهاء الحصة (429) رغم وجود الكاش.
-        const [cat, contracts] = await Promise.all([
+        const [cat, contracts, bundles] = await Promise.all([
           loadPublicCatalog(env, projectId, storeOrigin),
           flagOn(flags, "contracts.tab")
             ? listFirestoreCollection("contracts", projectId, null).catch(() => [])
-            : Promise.resolve([])
+            : Promise.resolve([]),
+          // باكجات نشطة فقط؛ عند حصة Firestore ترجع [] فلا تنكسر الخريطة
+          loadActiveBundles(projectId).catch(() => [])
         ]);
         const entries = [
           { loc: `${storeOrigin}/`, changefreq: "daily", priority: "1.0" },
           { loc: `${storeOrigin}/?p=offers`, changefreq: "weekly", priority: "0.7" },
+          { loc: `${url.origin}/seo/catalog`, changefreq: "daily", priority: "0.8" },
+          { loc: `${url.origin}/seo/events`, changefreq: "weekly", priority: "0.6" },
+          { loc: `${url.origin}/seo/app`, changefreq: "monthly", priority: "0.6" },
           { loc: `${storeOrigin}/privacy`, changefreq: "yearly", priority: "0.3" },
           { loc: `${storeOrigin}/delete-account`, changefreq: "yearly", priority: "0.3" }
         ];
+        // فئات وفروع من الكتالوج نفسه (معرّفها أو slug اسمها) وباكجات نشطة
+        const seenGroups = new Set();
+        for (const b of cat.items) {
+          for (const [kind, gid, gname] of [
+            ["category", b.categoryId, b.category],
+            ["branch", b.branchId, b.branch]
+          ]) {
+            const key = gid || slugifySeo(gname || "");
+            if (!key || seenGroups.has(`${kind}/${key}`)) continue;
+            seenGroups.add(`${kind}/${key}`);
+            entries.push({
+              loc: `${url.origin}/${kind}/${encodeURIComponent(key)}`,
+              changefreq: "weekly", priority: "0.6"
+            });
+          }
+        }
+        for (const bd of bundles) {
+          entries.push({
+            loc: `${url.origin}/bundle/${encodeURIComponent(bd.id)}`,
+            lastmod: isoDate(bd.updatedAt || bd.createdAt),
+            changefreq: "weekly", priority: "0.7"
+          });
+        }
         for (const b of cat.items) {
           entries.push({
             loc: `${storeOrigin}/?p=book&id=${encodeURIComponent(b.id)}`,
@@ -804,9 +838,10 @@ export default {
             priority: "0.6"
           });
         }
+        const uniqueEntries = [...new Map(entries.map((e) => [e.loc, e])).values()];
         const xml =
           `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n` +
-          entries
+          uniqueEntries
             .map(
               (e) =>
                 `  <url><loc>${escapeXml(e.loc)}</loc>` +
@@ -821,8 +856,9 @@ export default {
             ...corsHeaders,
             "Content-Type": "application/xml; charset=utf-8",
             "Cache-Control": "public, max-age=3600, s-maxage=3600",
-            "X-Sitemap-Count": String(entries.length),
+            "X-Sitemap-Count": String(uniqueEntries.length),
             "X-Sitemap-Authors": String((cat.authors || []).length),
+            "X-Sitemap-Bundles": String(bundles.length),
             "X-Sitemap-Source": cat.source
           }
         });
@@ -830,9 +866,12 @@ export default {
 
       // كتالوج خفيف كامل (بحث/فهرسة): حقول بيضاء فقط، بلا مفاتيح ملفات أو بريد مؤلفين
       if (pathname === "/catalog/books.json" && request.method === "GET") {
-        const cat = await loadPublicCatalog(env, projectId, storeOrigin);
+        const [cat, currencyCfg] = await Promise.all([
+          loadPublicCatalog(env, projectId, storeOrigin),
+          readCurrencyConfig(env, projectId)
+        ]);
         return jsonResponse(
-          { ok: true, count: cat.items.length, authorsCount: cat.authorsCount, verifiedAuthorsCount: cat.verifiedAuthorsCount, source: cat.source, books: cat.items },
+          { ok: true, count: cat.items.length, authorsCount: cat.authorsCount, verifiedAuthorsCount: cat.verifiedAuthorsCount, source: cat.source, currency: publicCurrencyConfig(currencyCfg), books: cat.items },
           200,
           { ...corsHeaders, "Cache-Control": "public, max-age=300, s-maxage=300" }
         );
@@ -958,10 +997,12 @@ export default {
          YouTube Shopping يستخدم صيغة Google Merchant نفسها. */
       const feedMatch = /^\/feeds\/(google\.xml|meta\.csv|tiktok\.csv|youtube\.xml)$/.exec(pathname);
       if (feedMatch && (request.method === "GET" || request.method === "HEAD")) {
-        const [items, preview] = await Promise.all([
+        const [items, preview, currencyCfg] = await Promise.all([
           loadFeedCatalog(env, projectId, storeOrigin),
-          readPreviewSettings(env)
+          readPreviewSettings(env),
+          readCurrencyConfig(env, projectId)
         ]);
+        for (const it of items) it.currency = currencyCfg.baseCurrency;
         const withFallback = items.map((it) => ({ ...it, image: it.image || preview.imageUrl || "" }));
         const kind = feedMatch[1];
         const isCsv = kind.endsWith(".csv");
@@ -974,7 +1015,7 @@ export default {
             ...corsHeaders,
             "Content-Type": isCsv ? "text/csv; charset=utf-8" : "application/xml; charset=utf-8",
             "Content-Disposition": `inline; filename="safaqat-${kind}"`,
-            "Cache-Control": "public, max-age=3600, s-maxage=3600",
+            "Cache-Control": "public, max-age=60, s-maxage=60",
             "X-Feed-Count": String(withFallback.length)
           }
         });
@@ -1040,15 +1081,161 @@ export default {
         });
       }
 
+      /* باكجات: مخزن نشط من Firestore bundles، أو تلقائي من 2-6 كتب منشورة،
+         وصورة مشاركة مركبة SVG. السعر والتوفر من الكتالوج الحقيقي خادمياً. */
+      const bundleAutoMatch = /^\/bundle\/auto\/([^/]+)$/.exec(pathname);
+      const bundleMatch = /^\/(?:seo\/)?bundle\/([^/]+)$/.exec(pathname);
+      const bundleImageMatch = /^\/share\/bundle-image\/([^/]+)\.svg$/.exec(pathname);
+      if ((bundleAutoMatch || bundleMatch || bundleImageMatch) && (request.method === "GET" || request.method === "HEAD")) {
+        const seo404 = async (status = 404) => {
+          const preview = await readPreviewSettings(env);
+          return new Response(request.method === "HEAD" ? null : seoHtmlPage({
+            title: "غير موجود | صفقات كتابية", description: preview.description || "",
+            canonical: `${storeOrigin}/`, image: preview.imageUrl || "",
+            body: "<main><h1>هذا الباكج غير موجود</h1></main>", jsonLd: null
+          }), { status, headers: { ...corsHeaders, "Content-Type": "text/html; charset=utf-8", "X-Robots-Tag": "noindex" } });
+        };
+        if (bundleImageMatch || bundleAutoMatch) {
+          const ids = parseBundleIds((bundleImageMatch || bundleAutoMatch)[1]);
+          if (ids.length < 2 || ids.length > 6) return seo404(400);
+          const [cat, preview, currencyCfg] = await Promise.all([
+            loadPublicCatalog(env, projectId, storeOrigin), readPreviewSettings(env),
+            readCurrencyConfig(env, projectId)
+          ]);
+          const books = resolveCatalogBooks(ids, cat.items);
+          if (!books) return seo404(404);
+          const { price, oldPrice } = bundlePricing(null, books);
+          if (bundleImageMatch) {
+            return new Response(request.method === "HEAD" ? null : buildBundleSvg(books, price, currencyCfg.baseSymbol), {
+              status: 200,
+              headers: { ...corsHeaders, "Content-Type": "image/svg+xml; charset=utf-8", "Cache-Control": "public, max-age=3600, s-maxage=3600" }
+            });
+          }
+          const title = `باكج: ${books.map((b) => b.title).join(" + ")}`.slice(0, 180);
+          const authors = [...new Set(books.map((b) => b.authorName).filter(Boolean))].join("، ");
+          const html = buildBundlePage({
+            title, books, price, oldPrice, preview, bridgeOrigin: url.origin,
+            description: `${books.length} كتب من دار صفقات كتابية${authors ? ` لـ${authors}` : ""} بسعر ${fmtPrice(price)} ${currencyCfg.baseSymbol}.`,
+            canonical: `${url.origin}/bundle/auto/${ids.map(encodeURIComponent).join(".")}`,
+            storeUrl: `${storeOrigin}/?p=bundle&ids=${ids.map(encodeURIComponent).join(",")}`,
+            currencyCfg
+          });
+          return new Response(request.method === "HEAD" ? null : html, {
+            status: 200,
+            headers: { ...corsHeaders, "Content-Type": "text/html; charset=utf-8", "Cache-Control": "public, max-age=3600, s-maxage=3600" }
+          });
+        }
+        const id = safeDecodePath(bundleMatch[1]);
+        const [doc, cat, preview, currencyCfg] = await Promise.all([
+          fetchFirestoreDoc(`bundles/${encodeURIComponent(id)}`, null, projectId),
+          loadPublicCatalog(env, projectId, storeOrigin),
+          readPreviewSettings(env),
+          readCurrencyConfig(env, projectId)
+        ]);
+        if (!isActiveBundle(doc)) return seo404(404);
+        const bookIds = bundleBookIds(doc);
+        const byId = new Map(cat.items.map((b) => [String(b.id), b]));
+        const books = bookIds.map((bid) => byId.get(bid)).filter(Boolean);
+        if (!books.length) return seo404(404);
+        const { price, oldPrice } = bundlePricing(doc, books, books.length === bookIds.length);
+        const title = String(doc.title || doc.name || "باكج كتب صفقات كتابية").slice(0, 180);
+        const html = buildBundlePage({
+          title, books, price, oldPrice, preview, bridgeOrigin: url.origin,
+          description: String(doc.description || doc.summary || `${books.length} كتب من دار صفقات كتابية في باكج واحد.`).slice(0, 300),
+          canonical: `${url.origin}/bundle/${encodeURIComponent(id)}`,
+          storeUrl: `${storeOrigin}/?p=bundle&id=${encodeURIComponent(id)}`,
+          currencyCfg,
+          extraImage: safeHttpUrl(doc.imageUrl || doc.coverUrl || doc.cover || doc.image || "")
+        });
+        return new Response(request.method === "HEAD" ? null : html, {
+          status: 200,
+          headers: { ...corsHeaders, "Content-Type": "text/html; charset=utf-8", "Cache-Control": "public, max-age=3600, s-maxage=3600" }
+        });
+      }
+
+      /* صفحات SEO قسمية وفئات/فروع من الكتالوج الحقيقي */
+      const seoSectionMatch = /^\/seo\/(home|offers|catalog|events|app)$/.exec(pathname);
+      const seoGroupMatch = /^\/(?:seo\/)?(category|branch)\/([^/]+)$/.exec(pathname);
+      if ((seoSectionMatch || seoGroupMatch) && (request.method === "GET" || request.method === "HEAD")) {
+        const [cat, preview, currencyCfg] = await Promise.all([
+          loadPublicCatalog(env, projectId, storeOrigin), readPreviewSettings(env),
+          readCurrencyConfig(env, projectId)
+        ]);
+        let html = null;
+        if (seoGroupMatch) {
+          const kind = seoGroupMatch[1];
+          const id = safeDecodePath(seoGroupMatch[2]);
+          const nameOf = (b) => kind === "category" ? b.category : b.branch;
+          const idOf = (b) => kind === "category" ? b.categoryId : b.branchId;
+          const items = cat.items.filter((b) =>
+            String(idOf(b) || "") === id || nameOf(b) === id || slugifySeo(nameOf(b)) === slugifySeo(id));
+          if (items.length) {
+            const groupName = nameOf(items[0]) || id;
+            html = buildSeoSectionPage(kind, {
+              items, authors: cat.authors, bundles: [], events: [], preview, currencyCfg,
+              storeOrigin, bridgeOrigin: url.origin, groupName,
+              groupId: idOf(items[0]) || slugifySeo(groupName)
+            });
+          }
+        } else {
+          const kind = seoSectionMatch[1];
+          let bundles = [], events = [];
+          if (kind === "offers") bundles = await loadActiveBundles(projectId);
+          if (kind === "events") {
+            const [contracts, eventDocs] = await Promise.all([
+              listFirestoreCollection("contracts", projectId, null).catch(() => []),
+              listFirestoreCollection("events", projectId, null).catch(() => [])
+            ]);
+            events = [
+              ...eventDocs
+                .filter((e) => e.published !== false && e.hidden !== true && e.active !== false &&
+                  !["draft", "inactive", "archived"].includes(String(e.status || "").toLowerCase()) &&
+                  String(e.title || e.name || "").trim())
+                .map((e) => ({
+                  title: String(e.title || e.name), url: `${url.origin}/seo/events`,
+                  date: e.startDate || e.date || e.announcedAt || e.createdAt || null
+                })),
+              ...contracts.filter((c) => c.status === "published")
+                .map((c) => ({
+                  title: String(c.title || ""), url: `${url.origin}/seo/contract/${encodeURIComponent(c.id)}`,
+                  date: c.announcedAt || c.publishedAt || c.updatedAt || null
+                }))
+            ].filter((e) => e.title)
+              .sort((a, b) => String(b.date || "").localeCompare(String(a.date || "")));
+          }
+          html = buildSeoSectionPage(kind, {
+            items: cat.items, authors: cat.authors, bundles, events, preview, currencyCfg,
+            storeOrigin, bridgeOrigin: url.origin
+          });
+        }
+        if (!html) {
+          return new Response(request.method === "HEAD" ? null : seoHtmlPage({
+            title: "غير موجود | صفقات كتابية", description: preview.description || "",
+            canonical: `${storeOrigin}/`, image: preview.imageUrl || "",
+            body: "<main><h1>هذا المحتوى غير موجود</h1></main>", jsonLd: null
+          }), { status: 404, headers: { ...corsHeaders, "Content-Type": "text/html; charset=utf-8", "X-Robots-Tag": "noindex" } });
+        }
+        return new Response(request.method === "HEAD" ? null : html, {
+          status: 200,
+          headers: { ...corsHeaders, "Content-Type": "text/html; charset=utf-8", "Cache-Control": "public, max-age=3600, s-maxage=3600" }
+        });
+      }
+
       const seoMatch = /^\/(?:seo\/)?(book|author|contract)\/([^/]+)$/.exec(pathname);
       if (seoMatch && (request.method === "GET" || request.method === "HEAD")) {
         const [, kind, rawId] = seoMatch;
         const id = safeDecodePath(rawId);
         const collection = kind === "book" ? "books" : kind === "author" ? "authors" : "contracts";
-        const [doc, preview] = await Promise.all([
+        let [doc, preview, currencyCfg] = await Promise.all([
           fetchFirestoreDoc(`${collection}/${encodeURIComponent(id)}`, null, projectId),
-          readPreviewSettings(env)
+          readPreviewSettings(env),
+          readCurrencyConfig(env, projectId)
         ]);
+        // فشل جلب الوثيقة (حصة/عطل) لا يعني غياب الكتاب: ارجع لكاش الكتالوج
+        // المنشور بدل 404 — وثيقة موجودة غير منشورة تبقى محجوبة كما هي.
+        if (!doc && kind !== "contract") {
+          doc = await catalogFallbackDoc(kind, id, env, projectId, storeOrigin).catch(() => null);
+        }
         const visible =
           doc &&
           (kind === "contract" ? doc.status === "published" : doc.published !== false && doc.hidden !== true);
@@ -1058,11 +1245,18 @@ export default {
             headers: { ...corsHeaders, "Content-Type": "text/html; charset=utf-8", "X-Robots-Tag": "noindex" }
           });
         }
-        const html = buildSeoPage(kind, doc, id, storeOrigin, url.origin, preview);
+        const html = buildSeoPage(kind, doc, id, storeOrigin, url.origin, preview, currencyCfg);
         return new Response(request.method === "HEAD" ? null : html, {
           status: 200,
           headers: { ...corsHeaders, "Content-Type": "text/html; charset=utf-8", "Cache-Control": "public, max-age=3600, s-maxage=3600" }
         });
+      }
+
+      // عملة المتجر العامة من مصدر الحقيقة الخادمي (بلا كاش: الانعكاس فوري)
+      if (pathname === "/currency" && request.method === "GET") {
+        const cfg = await readCurrencyConfig(env, projectId);
+        return jsonResponse({ ok: true, currency: publicCurrencyConfig(cfg) }, 200,
+          { ...corsHeaders, "Cache-Control": "no-store" });
       }
 
       // مفاتيح الميزات العامة (قراءة) — الشراء كضيف ملغي بقرار أحمد مهما كانت الوثيقة
@@ -1074,7 +1268,8 @@ export default {
         }
         publicFlags["store.guest_checkout"] = false;
         // no-store حتى يصل إيقاف الصيانة (مي/الاقتباسات) للواجهات فوراً بلا كاش
-        return jsonResponse({ ok: true, flags: publicFlags }, 200, {
+        const currencyCfg = await readCurrencyConfig(env, projectId);
+        return jsonResponse({ ok: true, flags: publicFlags, currency: publicCurrencyConfig(currencyCfg) }, 200, {
           ...corsHeaders,
           "Cache-Control": "no-store"
         });
@@ -1136,7 +1331,7 @@ export default {
         // حتى لا يقلب تبديلٌ واحد مفاتيح أخرى بقيم قديمة/افتراضية مختلفة.
         // حارس الدفع خادمياً: لا يُطفأ آخر وسيلة دفع فعّالة.
         if (!on && (key === "payments.cod" || key === "payments.online")) {
-          const cfg = paypalConfig(env);
+          const cfg = await resolvePaypalConfig(env, projectId);
           const onlineEffective = key === "payments.online" ? false
             : flagOn(flags, "payments.online") && cfg.configured && cfg.saConfigured;
           const codEffective = key === "payments.cod" ? false : flagOn(flags, "payments.cod");
@@ -1248,7 +1443,7 @@ export default {
         if (!result.duplicate) {
           await dispatchInternalAlert(env, projectId, user, {
             event: "new_order", kind: "order", orderId: result.orderId,
-            orderNumber: result.orderNumber, total: result.total, currency: "EGP",
+            orderNumber: result.orderNumber, total: result.total, currency: result.currency || "EGP",
             itemsCount: Array.isArray(result.items) ? result.items.length : null,
             status: "pending", paymentStatus: "unpaid"
           }).catch(() => null);
@@ -1278,12 +1473,29 @@ export default {
         if (!result.duplicate) {
           await dispatchInternalAlert(env, projectId, user, {
             event: "new_subscription", kind: "subscription", orderId: result.orderId,
-            orderNumber: result.ticketCode, total: result.total, currency: "EGP",
+            orderNumber: result.ticketCode, total: result.total, currency: result.currency || "EGP",
             packageName: result.packageName, durationDays: result.durationDays,
             status: "pending", paymentStatus: "unpaid"
           }).catch(() => null);
         }
         return jsonResponse({ ...result, invoice }, 201, corsHeaders);
+      }
+
+      /* تجربة مجانية / إلغاء تجديد تلقائي: خادمياً أيضاً، فلا مدة ولا
+       * باقة ولا إجمالي من العميل (كان المتجر يكتبها مباشرة في Firestore). */
+      if ((pathname === "/subscriptions/trial" || pathname === "/subscriptions/cancel-auto-renew") &&
+          request.method === "POST") {
+        const user = await requireFirebaseUser(request, projectId);
+        if (!user) {
+          return jsonResponse(
+            { ok: false, code: "ACCOUNT_REQUIRED", message: "الاشتراك بحساب وبريد موثّق فقط." },
+            401, corsHeaders);
+        }
+        const body = await request.json().catch(() => ({}));
+        const result = pathname === "/subscriptions/trial"
+          ? await createTrialOrder(env, projectId, user, body)
+          : await createCancelAutoRenewOrder(env, projectId, user);
+        return jsonResponse(result, result.ok ? 201 : result.status || 400, corsHeaders);
       }
 
       /* =====================================================================
@@ -1294,7 +1506,8 @@ export default {
       if (pathname === "/payments/config" && request.method === "GET") {
         const flags = await getFeatureFlags(projectId, null, false, env);
         const online = flagOn(flags, "payments.online");
-        const cfg = paypalConfig(env);
+        const cfg = await resolvePaypalConfig(env, projectId);
+        const currencyCfg = cfg.currencyConfig;
         return jsonResponse(
           {
             ok: true,
@@ -1302,8 +1515,16 @@ export default {
             cod: flagOn(flags, "payments.cod"),
             provider: "paypal",
             mode: cfg.mode,
-            currency: "USD", // PayPal لا يدعم EGP كعملة معاملة؛ التحويل خادمي
+            // عملة تحصيل PayPal من إعداد الكنترول (USD افتراضياً؛ EGP غير مدعومة معاملة)
+            currency: cfg.currency,
+            storeCurrency: currencyCfg.baseCurrency,
+            storeCurrencySymbol: currencyCfg.baseSymbol,
+            methods: publicCurrencyConfig(currencyCfg).methods,
+            fxRate: cfg.rate, fxSource: cfg.rateSource, fxDate: cfg.rateDate,
             configured: cfg.configured && cfg.saConfigured,
+            // رسم الشحن الثابت الحالي بعملة المتجر (معلومة سعر عامة للسلة)
+            shipping: { flat: currencyCfg.shippingFlat, flatEgp: currencyCfg.shippingFlat,
+              currency: currencyCfg.baseCurrency, configured: currencyCfg.shippingConfigured },
             // Client ID معرّف عام تحتاجه مكتبة PayPal في المتجر، وليس سراً؛
             // لا يُكشف إلا والمفتاح مفعّل والتهيئة كاملة
             paypalClientId: online && cfg.configured && cfg.saConfigured ? cfg.clientId : null
@@ -1311,6 +1532,117 @@ export default {
           200,
           { ...corsHeaders, "Cache-Control": "no-store" }
         );
+      }
+
+      /* إعدادات الدفع والشحن للمطور فقط: الحالة والقيم غير السرية وطريقة
+       * تغييرها. لا سر هنا أبداً؛ PAYPAL_CLIENT_SECRET لا يغادر بيئة الجسر. */
+      if (pathname === "/admin/payments/config" && request.method === "GET") {
+        const user = await requireFirebaseUser(request, projectId);
+        if (!user) return jsonResponse({ ok: false, message: "غير مصرح." }, 401, corsHeaders);
+        const roleInfo = await resolveUserRole(user, projectId);
+        if (!roleInfo.isDeveloper) {
+          return jsonResponse({ ok: false, message: "إعدادات الدفع للمطور فقط." }, 403, corsHeaders);
+        }
+        const flags = await getFeatureFlags(projectId, user.token, false, env);
+        const cfg = await resolvePaypalConfig(env, projectId, user.token);
+        const currencyCfg = cfg.currencyConfig;
+        const ship = { flatEgp: currencyCfg.shippingFlat, configured: currencyCfg.shippingConfigured };
+        return jsonResponse({
+          ok: true,
+          online: flagOn(flags, "payments.online"),
+          cod: flagOn(flags, "payments.cod"),
+          provider: "paypal",
+          mode: cfg.mode,
+          sandbox: cfg.mode !== "live",
+          configured: cfg.configured && cfg.saConfigured,
+          clientIdConfigured: Boolean(cfg.clientId),
+          clientSecretConfigured: Boolean(cfg.clientSecret),
+          serviceAccountConfigured: cfg.saConfigured,
+          currency: publicCurrencyConfig(currencyCfg),
+          storeCurrency: currencyCfg.baseCurrency,
+          paypalCurrency: cfg.currency,
+          // سعر التحويل قيمة غير سرية من إعداد الكنترول (البيئة ابتدائية فقط)
+          egpPerUsd: currencyCfg.baseCurrency === "EGP" && cfg.currency === "USD" ? cfg.rate : null,
+          fxRate: cfg.rate, fxSource: cfg.rateSource, fxDate: cfg.rateDate,
+          fxConfigured: Number(cfg.rate) > 0,
+          shippingFlat: ship.flatEgp,
+          shippingFlatEgp: ship.flatEgp,
+          shippingCurrency: currencyCfg.baseCurrency,
+          shippingConfigured: ship.configured,
+          howToChange: "عملة المتجر وعملة PayPal وسعر التحويل (بمصدره وتاريخه) ورسم الشحن تُدار من الكنترول ← استوديو المطور ← الدفع ← إدارة العملة، " +
+            "ومعاينتها قبل التطبيق إلزامية. PAYPAL_EGP_PER_USD وSHIPPING_FLAT_EGP في بيئة الجسر قيمتان ابتدائيتان فقط إن غاب إعداد الكنترول. " +
+            "PAYPAL_MODE وPAYPAL_CLIENT_ID/PAYPAL_CLIENT_SECRET تبقى في بيئة الجسر وحدها. " +
+            "الدفع العام يبقى مطفأً بمفتاح payments.online حتى يقرر أحمد تفعيله."
+        }, 200, { ...corsHeaders, "Cache-Control": "no-store" });
+      }
+
+      /* إدارة العملة: قراءة/معاينة بلا كتابة/تطبيق مؤكد/تراجع.
+       * الصلاحية خادمياً: مطور/إدارة أو settings.currency (وsettings.currency_apply
+       * للتطبيق الجماعي والتراجع). المعاينة بهاش: التطبيق على بيانات تغيرت
+       * بعد المعاينة يُرفض حتى تُعاد المعاينة. */
+      if (pathname === "/admin/currency" && request.method === "GET") {
+        const user = await requireFirebaseUser(request, projectId);
+        if (!user) return jsonResponse({ ok: false, message: "غير مصرح." }, 401, corsHeaders);
+        const roleInfo = await resolveUserRole(user, projectId);
+        if (!canManageCurrency(roleInfo)) {
+          return jsonResponse({ ok: false, message: "إدارة العملة للمطور/الإدارة أو من يملك settings.currency." }, 403, corsHeaders);
+        }
+        const cfg = await readCurrencyConfig(env, projectId, user.token);
+        return jsonResponse({ ok: true, currency: publicCurrencyConfig(cfg),
+          canApply: canManageCurrency(roleInfo, true) }, 200, { ...corsHeaders, "Cache-Control": "no-store" });
+      }
+      if ((pathname === "/admin/currency/preview" || pathname === "/admin/currency/apply" ||
+           pathname === "/admin/currency/rollback") && request.method === "POST") {
+        const user = await requireFirebaseUser(request, projectId);
+        if (!user) return jsonResponse({ ok: false, message: "غير مصرح." }, 401, corsHeaders);
+        const roleInfo = await resolveUserRole(user, projectId);
+        const body = await request.json().catch(() => ({}));
+        if (pathname === "/admin/currency/rollback") {
+          if (!canManageCurrency(roleInfo, true)) {
+            return jsonResponse({ ok: false, message: "التراجع عن العملة يحتاج settings.currency_apply." }, 403, corsHeaders);
+          }
+          if (body.confirm !== true) {
+            return jsonResponse({ ok: false, code: "CONFIRM_REQUIRED", message: "التراجع يحتاج تأكيداً صريحاً." }, 400, corsHeaders);
+          }
+          const result = await rollbackCurrency(env, projectId, user, body.backupId);
+          return jsonResponse(result, result.ok ? 200 : result.status || 400, corsHeaders);
+        }
+        const wantsApply = pathname === "/admin/currency/apply";
+        const bulk = body.applyPrices === true;
+        if (!canManageCurrency(roleInfo, wantsApply && bulk) ||
+            (wantsApply && !canManageCurrency(roleInfo))) {
+          return jsonResponse({ ok: false, message: bulk
+            ? "التطبيق الجماعي يحتاج settings.currency_apply."
+            : "إدارة العملة تحتاج settings.currency." }, 403, corsHeaders);
+        }
+        const current = await readCurrencyConfig(env, projectId, user.token);
+        const req = normalizeCurrencyRequest(body, current);
+        const readToken = (await getServiceAccountToken(env)) || user.token;
+        const docs = await loadCurrencyDocs(projectId, readToken, req);
+        const preview = computeCurrencyPreview(current, req, docs, env);
+        const previewHash = await currencyPreviewHash(current, req, preview);
+        const previewOut = {
+          ok: preview.ok, errors: preview.errors, warnings: preview.warnings,
+          fromCurrency: preview.fromCurrency, toCurrency: preview.toCurrency,
+          next: publicCurrencyConfig({ ...preview.next, version: current.version }),
+          applyPrices: req.applyPrices, scopes: req.scopes, rounding: req.rounding,
+          conversion: req.conversion, summary: preview.summary,
+          affected: preview.affected, couponTags: preview.couponTags.length,
+          totalBefore: preview.totalBefore, totalAfter: preview.totalAfter,
+          previewHash, writesPerformed: false
+        };
+        if (!wantsApply) return jsonResponse(previewOut, preview.ok ? 200 : 400, { ...corsHeaders, "Cache-Control": "no-store" });
+        if (!preview.ok) return jsonResponse(previewOut, 400, corsHeaders);
+        if (body.confirm !== true) {
+          return jsonResponse({ ok: false, code: "CONFIRM_REQUIRED",
+            message: "التطبيق يحتاج تأكيداً صريحاً بعد المعاينة.", preview: previewOut }, 400, corsHeaders);
+        }
+        if (String(body.previewHash || "") !== previewHash) {
+          return jsonResponse({ ok: false, code: "PREVIEW_STALE",
+            message: "تغيرت البيانات أو الإعداد بعد المعاينة؛ أعد المعاينة ثم أكّد.", preview: previewOut }, 409, corsHeaders);
+        }
+        const result = await applyCurrencyChanges(env, projectId, user, current, req, preview);
+        return jsonResponse({ ...result, preview: previewOut }, result.ok ? 200 : result.status || 400, corsHeaders);
       }
 
       if (
@@ -1347,7 +1679,8 @@ export default {
           await dispatchInternalAlert(env, projectId, user, {
             event: "payment_confirmed", kind: result.kind, orderId: result.orderId,
             orderNumber: result.invoice?.orderNumber || result.orderId,
-            total: result.egpTotal ?? result.amount, currency: result.egpTotal ? "EGP" : (result.currency || "EGP"),
+            total: result.baseTotal ?? result.egpTotal ?? result.amount,
+            currency: result.baseCurrency || (result.egpTotal ? "EGP" : (result.currency || "EGP")),
             status: "paid", paymentStatus: "paid", paymentId: result.paymentId
           }).catch(() => null);
         }
@@ -2262,6 +2595,8 @@ const PERMISSION_CATALOG = {
   "notifications.alerts_test": "إرسال اختبار تنبيه داخلي",
   "features.toggle": "تبديل مفاتيح الميزات",
   "settings.branding": "هوية الموقع", "settings.labels": "تسميات", "settings.visibility": "إظهار الأقسام",
+  "settings.currency": "إدارة عملة المتجر وأسعار التحويل",
+  "settings.currency_apply": "تطبيق تحويل العملة جماعياً على الأسعار والتراجع",
   "audit.view": "سجل التدقيق", "files.upload_public": "رفع ملفات عامة", "files.delete": "حذف ملفات",
   "storage.view": "استعراض الخزنة", "app.publish": "نشر التطبيق"
 };
@@ -2466,6 +2801,460 @@ function flagOn(flags, key) {
   if (entry && typeof entry === "object" && typeof entry.on === "boolean") return entry.on;
   if (typeof entry === "boolean") return entry;
   return FEATURE_CATALOG[key] ? FEATURE_CATALOG[key].def : false;
+}
+
+
+/* ============================================================================
+ * إدارة العملة الكاملة (أحمد 2026-12-16): مصدر حقيقة واحد خادمي.
+ * - الإعداد في R2 الخاص private/settings/currency.json؛ نسخة settings/currency
+ *   في Firestore مزامنة فقط، وsettings/public.currency رمز عرض يُزامَن منه.
+ * - عملة المتجر الأساسية + عملة كل وسيلة دفع + سعر تحويل بمصدره وتاريخه.
+ *   معنى السعر دائماً: 1 وحدة من عملة التحصيل = rate وحدة من عملة المتجر.
+ * - PAYPAL_EGP_PER_USD وSHIPPING_FLAT_EGP قيمتان ابتدائيتان/احتياطيتان فقط
+ *   عند غياب إعداد الكنترول؛ إعداد الكنترول المحفوظ يغلب دائماً.
+ * - الطلبات/الفواتير القديمة لا تُمس أبداً: كل طلب يخزن عملته ولقطة سعر
+ *   تحويله، والجديد يأخذ عملة المتجر الحالية لحظة إنشائه.
+ * - الكوبونات (الآمن الموثق): عند التطبيق الجماعي تُحوَّل المبالغ الثابتة
+ *   والحد الأدنى والسقف وتُوسم بالعملة الجديدة؛ عند تغيير العملة بلا تطبيق
+ *   جماعي تبقى بمبالغها وتُوسم بعملتها القديمة ويحجبها الجسر عن طلبات
+ *   العملة الجديدة حتى تُحوَّل — لا تُفسَّر أبداً بعملة لم تُكتب بها.
+ * ========================================================================== */
+const STORE_CURRENCIES = {
+  EGP: { label: "جنيه مصري", symbol: "ج.م" },
+  SAR: { label: "ريال سعودي", symbol: "ر.س" },
+  YER: { label: "ريال يمني", symbol: "ر.ي" },
+  AED: { label: "درهم إماراتي", symbol: "د.إ" },
+  KWD: { label: "دينار كويتي", symbol: "د.ك" },
+  QAR: { label: "ريال قطري", symbol: "ر.ق" },
+  OMR: { label: "ريال عماني", symbol: "ر.ع" },
+  BHD: { label: "دينار بحريني", symbol: "د.ب" },
+  USD: { label: "دولار أمريكي", symbol: "$" },
+  EUR: { label: "يورو", symbol: "€" },
+  GBP: { label: "جنيه إسترليني", symbol: "£" }
+};
+// عملات تحصيل PayPal المدعومة (EGP/SAR/YER ليست عملات معاملة عنده)
+const PAYPAL_CURRENCIES = ["USD","EUR","GBP","AUD","CAD","JPY","CHF","SEK","NOK","DKK","PLN","ILS","MXN","SGD","HKD","NZD","PHP","THB","TWD","BRL","CZK","HUF"];
+const CURRENCY_ROUNDING_MODES = ["smart", "exact2", "whole", "nearest5", "nearest10"];
+const PRICE_SCOPES = {
+  books: { collection: "books", label: "الكتب", fields: ["paperPrice", "oldPaperPrice"], priceField: "paperPrice", oldField: "oldPaperPrice", titleField: "title" },
+  packages: { collection: "packages", label: "باقات الاشتراك", fields: ["price", "oldPrice"], priceField: "price", oldField: "oldPrice", titleField: "name" },
+  bundles: { collection: "bundles", label: "الباكجات", fields: ["bundlePrice", "originalTotalPrice"], priceField: "bundlePrice", oldField: "originalTotalPrice", titleField: "title" },
+  accessories: { collection: "accessories", label: "الإكسسوارات", fields: ["price", "oldPrice"], priceField: "price", oldField: "oldPrice", titleField: "title" },
+  coupons: { collection: "coupons", label: "الكوبونات", fields: ["value", "minOrder", "maxDiscount"], titleField: "code" }
+};
+
+function currencyCodeClean(v) { return String(v || "").trim().toUpperCase(); }
+function validRateDate(v) {
+  const d = String(v || "").trim().slice(0, 10);
+  return /^\d{4}-\d{2}-\d{2}$/.test(d) && Number.isFinite(Date.parse(d)) ? d : "";
+}
+function defaultCurrencyConfig(env) {
+  const envRate = Number(env?.PAYPAL_EGP_PER_USD);
+  const ship = shippingConfig(env);
+  return {
+    version: 0, source: "env-default",
+    baseCurrency: "EGP", baseSymbol: STORE_CURRENCIES.EGP.symbol, baseLabel: STORE_CURRENCIES.EGP.label,
+    methods: {
+      cod: { label: "الدفع عند الاستلام", currency: "STORE" },
+      bank_transfer: { label: "تحويل بنكي", currency: "STORE" },
+      paypal: {
+        label: "PayPal", currency: "USD",
+        rate: Number.isFinite(envRate) && envRate > 0 && envRate < 100000 ? envRate : null,
+        rateFrom: "EGP", rateTo: "USD",
+        rateSource: Number.isFinite(envRate) && envRate > 0
+          ? "PAYPAL_EGP_PER_USD في بيئة الجسر (قيمة ابتدائية حتى يُحفظ إعداد الكنترول)" : "",
+        rateDate: ""
+      }
+    },
+    shippingFlat: ship.flatEgp, shippingConfigured: ship.configured,
+    couponPolicy: "convert_on_bulk_else_tag_and_block",
+    updatedBy: "", updatedAt: null, lastBackup: null
+  };
+}
+/* تنقية + تحقق إعداد قادم من الكنترول. requireProvenance: عند الحفظ من
+ * الكنترول يلزم مصدر وتاريخ للسعر (لا رقم مخفي)؛ القراءة القديمة متسامحة. */
+function sanitizeCurrencyConfig(input, env, { requireProvenance = false } = {}) {
+  const errors = [];
+  const d = input && typeof input === "object" && !Array.isArray(input) ? input : {};
+  const base = currencyCodeClean(d.baseCurrency || d.currency || "EGP");
+  if (!STORE_CURRENCIES[base]) errors.push(`عملة متجر غير مدعومة: ${base || "(فارغة)"}.`);
+  const meta = STORE_CURRENCIES[base] || STORE_CURRENCIES.EGP;
+  const mIn = d.methods && typeof d.methods === "object" ? d.methods : {};
+  const ppIn = mIn.paypal && typeof mIn.paypal === "object" ? mIn.paypal : {};
+  const paypalCurrency = currencyCodeClean(ppIn.currency || d.paypalCurrency || "USD");
+  if (!PAYPAL_CURRENCIES.includes(paypalCurrency)) {
+    errors.push(`عملة تحصيل PayPal غير مدعومة: ${paypalCurrency} (EGP/SAR/YER ليست عملات معاملة لدى PayPal).`);
+  }
+  let rate = ppIn.rate === null || ppIn.rate === undefined || ppIn.rate === "" ? null : Number(ppIn.rate);
+  if (paypalCurrency === base) rate = 1;
+  if (rate !== null && (!Number.isFinite(rate) || rate <= 0 || rate >= 1000000)) {
+    errors.push("سعر تحويل PayPal يجب أن يكون رقماً موجباً (وحدات عملة المتجر مقابل وحدة تحصيل واحدة).");
+    rate = null;
+  }
+  if (paypalCurrency !== base && rate === null) {
+    errors.push(`يلزم سعر تحويل ${base}/${paypalCurrency} صريح؛ بلا سعر لا دفع إلكتروني ولا تخمين.`);
+  }
+  const rateSource = String(ppIn.rateSource || "").trim().slice(0, 300);
+  const rateDate = validRateDate(ppIn.rateDate);
+  if (requireProvenance && paypalCurrency !== base && rate !== null) {
+    if (!rateSource) errors.push("يلزم مصدر سعر التحويل (من أين أخذته).");
+    if (!rateDate) errors.push("يلزم تاريخ سعر التحويل بصيغة YYYY-MM-DD.");
+  }
+  const shipRaw = d.shippingFlat === undefined ? null : Number(d.shippingFlat);
+  if (shipRaw !== null && (!Number.isFinite(shipRaw) || shipRaw < 0 || shipRaw >= 1000000)) {
+    errors.push("رسم الشحن الثابت يجب أن يكون صفراً أو موجباً بعملة المتجر.");
+  }
+  const config = {
+    version: Number(d.version || 0) || 0,
+    source: String(d.source || "kontrol").slice(0, 40),
+    baseCurrency: STORE_CURRENCIES[base] ? base : "EGP",
+    baseSymbol: String(d.baseSymbol || meta.symbol).trim().slice(0, 12) || meta.symbol,
+    baseLabel: String(d.baseLabel || meta.label).trim().slice(0, 60) || meta.label,
+    methods: {
+      cod: { label: "الدفع عند الاستلام", currency: "STORE" },
+      bank_transfer: { label: "تحويل بنكي", currency: "STORE" },
+      paypal: {
+        label: "PayPal", currency: PAYPAL_CURRENCIES.includes(paypalCurrency) ? paypalCurrency : "USD",
+        rate, rateFrom: STORE_CURRENCIES[base] ? base : "EGP",
+        rateTo: PAYPAL_CURRENCIES.includes(paypalCurrency) ? paypalCurrency : "USD",
+        rateSource, rateDate
+      }
+    },
+    shippingFlat: shipRaw === null || !Number.isFinite(shipRaw) || shipRaw < 0 ? 0 : money(shipRaw),
+    shippingConfigured: shipRaw !== null && Number.isFinite(shipRaw) && shipRaw >= 0,
+    couponPolicy: "convert_on_bulk_else_tag_and_block",
+    updatedBy: String(d.updatedBy || "").slice(0, 200),
+    updatedAt: d.updatedAt || null,
+    lastBackup: d.lastBackup && typeof d.lastBackup === "object" ? d.lastBackup : null
+  };
+  return { config, errors };
+}
+async function readCurrencyConfig(env, projectId = null, idToken = null) {
+  const bucket = resolveR2Bucket(env);
+  if (bucket) {
+    try {
+      const obj = await bucket.get(CURRENCY_R2_KEY);
+      if (obj) {
+        const text = typeof obj.text === "function" ? await obj.text() : await new Response(obj.body).text();
+        const { config, errors } = sanitizeCurrencyConfig(JSON.parse(text), env);
+        if (!errors.length) return { ...config, source: config.source || "r2" };
+      }
+    } catch (_) { /* نكمل للنسخة المزامنة ثم الافتراضي */ }
+  }
+  if (projectId) {
+    const fromFs = await fetchFirestoreDoc("settings/currency", idToken || null, projectId).catch(() => null);
+    if (fromFs) {
+      const { config, errors } = sanitizeCurrencyConfig(fromFs.config || fromFs, env);
+      if (!errors.length && config.version > 0) return { ...config, source: "firestore-sync" };
+    }
+  }
+  return defaultCurrencyConfig(env);
+}
+/* الصورة العامة: عملات الوسائل محسومة (STORE = عملة المتجر) والسعر بمصدره
+ * وتاريخه ظاهرين — لا أرقام مخفية عن الإدارة ولا عن العميل في التهيئة. */
+function publicCurrencyConfig(cfg) {
+  const pp = cfg.methods.paypal;
+  const rateValid = pp.currency === cfg.baseCurrency ||
+    (Number(pp.rate) > 0 && pp.rateFrom === cfg.baseCurrency && pp.rateTo === pp.currency);
+  return {
+    version: cfg.version, source: cfg.source,
+    baseCurrency: cfg.baseCurrency, baseSymbol: cfg.baseSymbol, baseLabel: cfg.baseLabel,
+    currency: cfg.baseSymbol, currencyCode: cfg.baseCurrency,
+    methods: {
+      cod: { label: "الدفع عند الاستلام", currency: cfg.baseCurrency },
+      bank_transfer: { label: "تحويل بنكي", currency: cfg.baseCurrency },
+      paypal: {
+        label: "PayPal", currency: pp.currency,
+        rate: pp.currency === cfg.baseCurrency ? 1 : (rateValid ? Number(pp.rate) : null),
+        rateFrom: cfg.baseCurrency, rateTo: pp.currency,
+        rateSource: pp.rateSource || "", rateDate: pp.rateDate || "",
+        rateValid
+      }
+    },
+    shippingFlat: money(cfg.shippingFlat || 0),
+    shippingCurrency: cfg.baseCurrency,
+    couponPolicy: cfg.couponPolicy,
+    updatedBy: cfg.updatedBy || "", updatedAt: cfg.updatedAt || null,
+    lastBackup: cfg.lastBackup || null,
+    supportedBaseCurrencies: Object.entries(STORE_CURRENCIES).map(([code, m]) => ({ code, ...m })),
+    supportedPaypalCurrencies: PAYPAL_CURRENCIES,
+    roundingModes: CURRENCY_ROUNDING_MODES
+  };
+}
+function canManageCurrency(roleInfo, apply = false) {
+  if (!roleInfo) return false;
+  if (roleInfo.isDeveloper || roleInfo.isAdmin) return true;
+  return hasPermission(roleInfo, apply ? "settings.currency_apply" : "settings.currency");
+}
+/* تقريب ذكي: خطوة تتناسب مع حجم السعر؛ لا صفر لسعر موجب أبداً. */
+function smartStep(v) {
+  if (v >= 500) return 10;
+  if (v >= 100) return 5;
+  if (v >= 20) return 1;
+  if (v >= 5) return 0.5;
+  if (v >= 1) return 0.25;
+  return 0.01;
+}
+function roundConverted(raw, mode = "smart") {
+  if (!(raw > 0)) return 0;
+  let step = 0.01;
+  if (mode === "whole") step = 1;
+  else if (mode === "nearest5") step = 5;
+  else if (mode === "nearest10") step = 10;
+  else if (mode === "smart") step = smartStep(raw);
+  const rounded = Math.round(raw / step) * step;
+  return money(Math.max(step, rounded));
+}
+/* تحويل مبلغ واحد: oldPerNew = كم وحدة من العملة القديمة مقابل وحدة جديدة. */
+function convertPrice(amount, oldPerNew, mode = "smart") {
+  const n = Number(amount);
+  if (!Number.isFinite(n) || n === 0) return 0;
+  if (n < 0) return null;
+  return roundConverted(n / Number(oldPerNew), mode);
+}
+function normalizeCurrencyRequest(body, current) {
+  const b = body && typeof body === "object" ? body : {};
+  const applyPrices = b.applyPrices === true;
+  const scopesIn = b.scopes && typeof b.scopes === "object" ? b.scopes : {};
+  const scopes = {};
+  for (const key of Object.keys(PRICE_SCOPES)) scopes[key] = applyPrices && scopesIn[key] !== false;
+  const conv = b.conversion && typeof b.conversion === "object" ? b.conversion : {};
+  return {
+    configInput: b.config && typeof b.config === "object" ? b.config : b,
+    applyPrices,
+    scopes,
+    rounding: CURRENCY_ROUNDING_MODES.includes(b.rounding) ? b.rounding : "smart",
+    conversion: {
+      from: current.baseCurrency,
+      oldPerNew: Number(conv.oldPerNew),
+      source: String(conv.source || "").trim().slice(0, 300),
+      date: validRateDate(conv.date)
+    }
+  };
+}
+/* حساب المعاينة نقياً من وثائق محملة: بلا أي كتابة. يعيد التغييرات الكاملة
+ * داخلياً (للهاش والتطبيق) وملخصاً آمناً للعرض (عينة + إجماليات + عدد). */
+function computeCurrencyPreview(current, req, docsByScope, env) {
+  const { config: next, errors } = sanitizeCurrencyConfig(req.configInput, env, { requireProvenance: true });
+  const warnings = [];
+  if (req.applyPrices) {
+    if (!Number.isFinite(req.conversion.oldPerNew) || req.conversion.oldPerNew <= 0) {
+      errors.push("التطبيق الجماعي يحتاج سعر تحويل الأسعار: كم وحدة من العملة الحالية مقابل وحدة من الجديدة.");
+    }
+    if (!req.conversion.source) errors.push("يلزم مصدر سعر تحويل الأسعار.");
+    if (!req.conversion.date) errors.push("يلزم تاريخ سعر تحويل الأسعار بصيغة YYYY-MM-DD.");
+    if (!Object.values(req.scopes).some(Boolean)) errors.push("اختر نطاقاً واحداً على الأقل للتطبيق الجماعي.");
+  } else if (next.baseCurrency !== current.baseCurrency) {
+    warnings.push("تغيير عملة بلا تطبيق جماعي: الأرقام الحالية للأسعار ستُقرأ بالعملة الجديدة كما هي (إعادة تسمية لا تحويل). الكوبونات تبقى بعملتها القديمة موسومة ومحجوبة عن طلبات العملة الجديدة.");
+  }
+  const changes = [];
+  const summary = {};
+  let affected = 0, totalBefore = 0, totalAfter = 0;
+  for (const [scope, spec] of Object.entries(PRICE_SCOPES)) {
+    const docs = Array.isArray(docsByScope?.[scope]) ? docsByScope[scope] : [];
+    const s = { label: spec.label, scanned: docs.length, affected: 0, totalBefore: 0, totalAfter: 0, sample: [] };
+    summary[scope] = s;
+    if (!req.applyPrices || !req.scopes[scope]) continue;
+    for (const doc of docs) {
+      const before = {}, after = {};
+      let invalid = false;
+      for (const f of spec.fields) {
+        const raw = doc[f];
+        if (raw === undefined || raw === null || raw === "") continue;
+        const n = Number(raw);
+        if (!Number.isFinite(n) || n < 0) { invalid = true; continue; }
+        if (scope === "coupons" && f === "value" && doc.type === "percent") continue;
+        if (n === 0) continue;
+        const converted = convertPrice(n, req.conversion.oldPerNew, req.rounding);
+        if (converted === null || !(converted > 0)) { invalid = true; continue; }
+        before[f] = n; after[f] = converted;
+      }
+      if (invalid) errors.push(`${spec.label}: «${String(doc[spec.titleField] || doc.id)}» فيه سعر سالب/غير صالح — صحّحه قبل التطبيق.`);
+      // حفظ oldPrice متناسباً وأكبر من السعر بعد التقريب
+      if (spec.oldField && after[spec.priceField] !== undefined && after[spec.oldField] !== undefined &&
+          Number(doc[spec.oldField]) > Number(doc[spec.priceField]) && after[spec.oldField] <= after[spec.priceField]) {
+        after[spec.oldField] = money(after[spec.priceField] + smartStep(after[spec.priceField]));
+      }
+      const changedFields = Object.keys(after).filter((f) => after[f] !== before[f]);
+      const currencyTagChange = String(doc.currency || "") !== next.baseCurrency;
+      if (!changedFields.length && !currencyTagChange) continue;
+      const title = String(doc[spec.titleField] || doc.title || doc.name || doc.id || "").slice(0, 120);
+      const change = {
+        scope, collection: spec.collection, id: String(doc.id), title,
+        before: { ...before, currency: doc.currency || null },
+        after: { ...after, currency: next.baseCurrency }
+      };
+      changes.push(change);
+      s.affected++; affected++;
+      const mainBefore = before[spec.priceField || "value"] || 0;
+      const mainAfter = after[spec.priceField || "value"] || 0;
+      s.totalBefore = money(s.totalBefore + mainBefore);
+      s.totalAfter = money(s.totalAfter + mainAfter);
+      totalBefore = money(totalBefore + mainBefore);
+      totalAfter = money(totalAfter + mainAfter);
+      if (s.sample.length < 8) s.sample.push({ id: change.id, title, before: change.before, after: change.after });
+    }
+  }
+  // بلا تطبيق جماعي: وسم الكوبونات غير الموسومة بعملتها القديمة فقط
+  const couponTags = [];
+  if (!req.applyPrices && next.baseCurrency !== current.baseCurrency) {
+    for (const doc of docsByScope?.coupons || []) {
+      if (!doc.currency) couponTags.push({ scope: "coupons", collection: "coupons", id: String(doc.id),
+        title: String(doc.code || doc.id), before: { currency: null }, after: { currency: current.baseCurrency } });
+    }
+    if (couponTags.length) warnings.push(`${couponTags.length} كوبوناً بلا وسم عملة سيُوسم بـ${current.baseCurrency} (مبالغه لا تتغير) ويُحجب عن طلبات ${next.baseCurrency}.`);
+  }
+  return {
+    ok: errors.length === 0, errors, warnings, next, changes, couponTags,
+    summary, affected, totalBefore, totalAfter,
+    fromCurrency: current.baseCurrency, toCurrency: next.baseCurrency
+  };
+}
+async function currencyPreviewHash(current, req, preview) {
+  const canonical = JSON.stringify({
+    v: current.version, from: current.baseCurrency,
+    next: preview.next, applyPrices: req.applyPrices, scopes: req.scopes,
+    rounding: req.rounding, conversion: req.conversion,
+    changes: preview.changes, couponTags: preview.couponTags
+  });
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(canonical));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+async function loadCurrencyDocs(projectId, token, req) {
+  const docs = {};
+  const wanted = req.applyPrices
+    ? Object.keys(PRICE_SCOPES).filter((k) => req.scopes[k])
+    : ["coupons"];
+  await Promise.all(wanted.map(async (scope) => {
+    docs[scope] = await listFirestoreCollection(PRICE_SCOPES[scope].collection, projectId, token);
+  }));
+  return docs;
+}
+async function writeCurrencyConfig(env, projectId, user, config) {
+  const bucket = resolveR2Bucket(env);
+  if (!bucket) return { ok: false, message: "خزنة R2 غير مربوطة بالجسر؛ لا يُحفظ إعداد عملة بلا مصدر الحقيقة الخادمي." };
+  try {
+    await bucket.put(CURRENCY_R2_KEY, JSON.stringify(config), {
+      httpMetadata: { contentType: "application/json" },
+      customMetadata: { updatedBy: String(config.updatedBy || "") }
+    });
+  } catch (_) {
+    return { ok: false, message: "تعذرت كتابة إعداد العملة في R2 الخاص بالجسر." };
+  }
+  // مزامنة Firestore عند الإمكان (نسخة فقط؛ فشلها لا يلغي مصدر الحقيقة)
+  const token = (await getServiceAccountToken(env)) || user?.token;
+  let firestoreSynced = false;
+  if (token && projectId) {
+    firestoreSynced = await patchFirestoreDoc("settings/currency", { config, updatedBy: config.updatedBy, updatedAt: config.updatedAt }, token, projectId).catch(() => false);
+    await patchFirestoreDoc("settings/public",
+      { currency: config.baseSymbol, currencyCode: config.baseCurrency }, token, projectId).catch(() => false);
+  }
+  return { ok: true, firestoreSynced };
+}
+async function applyCurrencyChanges(env, projectId, user, current, req, preview) {
+  const bucket = resolveR2Bucket(env);
+  if (!bucket) return { ok: false, status: 502, code: "CURRENCY_STORAGE_MISSING", message: "خزنة R2 غير مربوطة؛ لا تطبيق بلا نسخة احتياطية." };
+  const writeToken = (await getServiceAccountToken(env)) || user.token;
+  const backupId = `cur_${new Date().toISOString().replace(/[:.]/g, "-")}_${crypto.randomUUID().replace(/-/g, "").slice(0, 8)}`;
+  const allChanges = [...preview.changes, ...preview.couponTags];
+  const backup = {
+    id: backupId, createdAt: new Date().toISOString(), createdBy: user.email,
+    previousConfig: current, applyPrices: req.applyPrices, scopes: req.scopes,
+    rounding: req.rounding, conversion: req.conversion,
+    changes: allChanges, rolledBackAt: null
+  };
+  try {
+    await bucket.put(`${CURRENCY_BACKUP_PREFIX}${backupId}.json`, JSON.stringify(backup), {
+      httpMetadata: { contentType: "application/json" }
+    });
+  } catch (_) {
+    return { ok: false, status: 502, code: "CURRENCY_BACKUP_FAILED", message: "تعذرت النسخة الاحتياطية؛ لم يتغير شيء." };
+  }
+  const now = new Date().toISOString();
+  const patched = [];
+  for (const ch of allChanges) {
+    const patch = { ...ch.after, currencyUpdatedAt: now, currencyBackupId: backupId, updatedAt: now };
+    const okWrite = await patchFirestoreDoc(`${ch.collection}/${encodeURIComponent(ch.id)}`, patch, writeToken, projectId);
+    if (!okWrite) {
+      // تراجع فوري عما كُتب حتى لا يبقى نصف تطبيق
+      for (const done of patched) {
+        const restore = {};
+        for (const [k, v] of Object.entries(done.before)) restore[k] = v === null ? current.baseCurrency : v;
+        await patchFirestoreDoc(`${done.collection}/${encodeURIComponent(done.id)}`,
+          { ...restore, updatedAt: new Date().toISOString() }, writeToken, projectId).catch(() => false);
+      }
+      return { ok: false, status: 502, code: "CURRENCY_APPLY_FAILED", backupId,
+        message: `تعذرت كتابة «${ch.title || ch.id}» (${ch.collection})؛ تُراجع عما كُتب. النسخة الاحتياطية محفوظة: ${backupId}` };
+    }
+    patched.push(ch);
+  }
+  const next = {
+    ...preview.next, version: Number(current.version || 0) + 1, source: "kontrol",
+    updatedBy: user.email, updatedAt: now,
+    lastBackup: { id: backupId, at: backup.createdAt, by: user.email,
+      affected: preview.affected, couponTags: preview.couponTags.length,
+      fromCurrency: current.baseCurrency, toCurrency: preview.next.baseCurrency, applyPrices: req.applyPrices }
+  };
+  const saved = await writeCurrencyConfig(env, projectId, user, next);
+  if (!saved.ok) {
+    for (const done of patched) {
+      const restore = {};
+      for (const [k, v] of Object.entries(done.before)) restore[k] = v === null ? current.baseCurrency : v;
+      await patchFirestoreDoc(`${done.collection}/${encodeURIComponent(done.id)}`,
+        { ...restore, updatedAt: new Date().toISOString() }, writeToken, projectId).catch(() => false);
+    }
+    return { ok: false, status: 502, code: "CURRENCY_CONFIG_WRITE_FAILED", backupId, message: `${saved.message} تُراجع عن الأسعار.` };
+  }
+  await writeAuditLog(env, projectId, user, req.applyPrices ? "currency.apply_bulk" : "currency.update", {
+    backupId, fromCurrency: current.baseCurrency, toCurrency: next.baseCurrency,
+    applyPrices: req.applyPrices, scopes: req.scopes, rounding: req.rounding,
+    conversion: req.conversion, affected: preview.affected,
+    totalBefore: preview.totalBefore, totalAfter: preview.totalAfter,
+    paypal: next.methods.paypal, shippingFlat: next.shippingFlat
+  }).catch(() => {});
+  return { ok: true, backupId, config: publicCurrencyConfig(next), affected: preview.affected,
+    couponTags: preview.couponTags.length, firestoreSynced: saved.firestoreSynced };
+}
+async function rollbackCurrency(env, projectId, user, backupId) {
+  const bucket = resolveR2Bucket(env);
+  if (!bucket) return { ok: false, status: 502, message: "خزنة R2 غير مربوطة." };
+  const id = String(backupId || "").trim();
+  if (!/^cur_[A-Za-z0-9_-]+$/.test(id)) return { ok: false, status: 400, message: "يلزم معرّف نسخة احتياطية صالح." };
+  let backup = null;
+  try {
+    const obj = await bucket.get(`${CURRENCY_BACKUP_PREFIX}${id}.json`);
+    if (obj) backup = JSON.parse(typeof obj.text === "function" ? await obj.text() : await new Response(obj.body).text());
+  } catch (_) {}
+  if (!backup) return { ok: false, status: 404, message: "النسخة الاحتياطية غير موجودة." };
+  if (backup.rolledBackAt) return { ok: false, status: 409, message: "هذه النسخة تُراجع عنها من قبل." };
+  const writeToken = (await getServiceAccountToken(env)) || user.token;
+  const now = new Date().toISOString();
+  for (const ch of backup.changes || []) {
+    const restore = {};
+    for (const [k, v] of Object.entries(ch.before || {})) {
+      restore[k] = v === null ? backup.previousConfig.baseCurrency : v;
+    }
+    const okWrite = await patchFirestoreDoc(`${ch.collection}/${encodeURIComponent(ch.id)}`,
+      { ...restore, currencyUpdatedAt: now, updatedAt: now }, writeToken, projectId);
+    if (!okWrite) return { ok: false, status: 502, code: "CURRENCY_ROLLBACK_FAILED",
+      message: `تعذر استرجاع «${ch.title || ch.id}»؛ التراجع لم يكتمل ولم تُغيَّر العملة.` };
+  }
+  const current = await readCurrencyConfig(env, projectId, user.token);
+  const restored = {
+    ...backup.previousConfig, version: Number(current.version || 0) + 1, source: "kontrol-rollback",
+    updatedBy: user.email, updatedAt: now,
+    lastBackup: { id, at: backup.createdAt, by: backup.createdBy, rolledBackAt: now,
+      fromCurrency: backup.previousConfig.baseCurrency, toCurrency: backup.previousConfig.baseCurrency }
+  };
+  const saved = await writeCurrencyConfig(env, projectId, user, restored);
+  if (!saved.ok) return { ok: false, status: 502, message: saved.message };
+  backup.rolledBackAt = now; backup.rolledBackBy = user.email;
+  await bucket.put(`${CURRENCY_BACKUP_PREFIX}${id}.json`, JSON.stringify(backup), {
+    httpMetadata: { contentType: "application/json" }
+  }).catch(() => {});
+  await writeAuditLog(env, projectId, user, "currency.rollback",
+    { backupId: id, restoredCurrency: restored.baseCurrency, changes: (backup.changes || []).length }).catch(() => {});
+  return { ok: true, backupId: id, config: publicCurrencyConfig(restored), restored: (backup.changes || []).length };
 }
 
 /* ---------- Firestore REST: قوائم بصفحات، كتابة، معاملات ---------- */
@@ -2697,6 +3486,7 @@ function seedCatalogItems(storeOrigin) {
     isFree: false, isFeatured: false, pages: Number(pages) || 0,
     publishYear: Number(year) || 0, rating: 0,
     paperPrice: Number(price) || 0, oldPaperPrice: Number(oldPrice) || 0,
+    paperStock: null,
     cover: safeHttpUrl(cover || ""),
     url: `${storeOrigin}/?p=book&id=${encodeURIComponent(id)}`, updatedAt: ""
   }));
@@ -2741,6 +3531,8 @@ async function loadPublicCatalog(env, projectId, storeOrigin) {
         publishYear: Number(b.publishYear || b.year || 0) || 0,
         rating: Number(b.rating || 0) || 0,
         paperPrice: Number(b.paperPrice || 0), oldPaperPrice: Number(b.oldPaperPrice || 0),
+        // null = مخزون غير مسجل (لا يُدّعى نفاد)؛ صفر صريح = نافد
+        paperStock: b.paperStock === undefined || b.paperStock === null ? null : Number(b.paperStock),
         cover: safeHttpUrl(b.coverUrl || b.cover || b.imageUrl || b.image || ""),
         url: `${storeOrigin}/?p=book&id=${encodeURIComponent(b.id)}`,
         updatedAt: isoDate(b.updatedAt || b.createdAt)
@@ -2864,7 +3656,7 @@ function feedItemFromBook(b, storeOrigin, authorNameFallback = "") {
   };
 }
 
-function feedPrice(n) { return `${(Number(n) || 0).toFixed(2)} EGP`; }
+function feedPrice(n, currency = "EGP") { return `${(Number(n) || 0).toFixed(2)} ${currencyCodeClean(currency) || "EGP"}`; }
 
 // Google Merchant / YouTube Shopping: RSS 2.0 بمساحة أسماء g:
 function buildMerchantXml(items, storeOrigin, channelLabel = "Google Merchant") {
@@ -2876,8 +3668,8 @@ function buildMerchantXml(items, storeOrigin, channelLabel = "Google Merchant") 
     `    <link>${escapeXml(it.link)}</link>`,
     it.image ? `    <g:image_link>${escapeXml(it.image)}</g:image_link>` : "",
     `    <g:availability>${it.availability}</g:availability>`,
-    `    <g:price>${feedPrice(it.oldPrice || it.price)}</g:price>`,
-    it.oldPrice ? `    <g:sale_price>${feedPrice(it.price)}</g:sale_price>` : "",
+    `    <g:price>${feedPrice(it.oldPrice || it.price, it.currency)}</g:price>`,
+    it.oldPrice ? `    <g:sale_price>${feedPrice(it.price, it.currency)}</g:sale_price>` : "",
     "    <g:condition>new</g:condition>",
     `    <g:brand>${escapeXml(it.brand)}</g:brand>`,
     `    <g:product_type>${escapeXml(it.productType)}</g:product_type>`,
@@ -2903,7 +3695,7 @@ function buildCatalogCsv(items, platform = "meta") {
   const lines = items.filter((it) => Number(it.price || 0) > 0).map((it) => [
     it.id, it.title, it.description,
     it.availability === "in_stock" ? "in stock" : "out of stock",
-    "new", feedPrice(it.oldPrice || it.price), it.oldPrice ? feedPrice(it.price) : "",
+    "new", feedPrice(it.oldPrice || it.price, it.currency), it.oldPrice ? feedPrice(it.price, it.currency) : "",
     it.link, it.image, it.brand, it.productType
   ].map(csvCell).join(","));
   return "\uFEFF" + [header.join(","), ...lines].join("\r\n") + "\r\n";
@@ -2931,24 +3723,53 @@ function publicContract(c, storeOrigin, bridgeOrigin) {
   };
 }
 
-function seoHtmlPage({ title, description, canonical, image, body, jsonLd, ogType = "website" }) {
+// صفحة معاينة خادمية: OG/Twitter/canonical/JSON-LD. images: روابط أو
+// {url,width,height,alt} (الأولى هي الرئيسية وبقيتها احتياطية للمنصات)،
+// price: {amount,currency,availability} لوسوم product:* عند وجود سعر حقيقي.
+function seoHtmlPage({ title, description, canonical, image, images, price, body, jsonLd, ogType = "website" }) {
+  const imgs = [];
+  const seen = new Set();
+  for (const raw of [...(Array.isArray(images) ? images : []), ...(image ? [image] : [])]) {
+    const it = typeof raw === "string" ? { url: safeHttpUrl(raw) } : { ...raw, url: safeHttpUrl(raw?.url || "") };
+    if (!it.url || seen.has(it.url)) continue;
+    seen.add(it.url);
+    imgs.push(it);
+  }
+  const ogImages = imgs.map((it) =>
+    `<meta property="og:image" content="${escapeHtml(it.url)}">` +
+    (it.width ? `\n<meta property="og:image:width" content="${Number(it.width)}">` : "") +
+    (it.height ? `\n<meta property="og:image:height" content="${Number(it.height)}">` : "") +
+    (it.alt ? `\n<meta property="og:image:alt" content="${escapeHtml(it.alt)}">` : "")
+  ).join("\n");
+  const priceMeta = price && Number(price.amount) > 0
+    ? `<meta property="product:price:amount" content="${Number(price.amount).toFixed(2)}">\n` +
+      `<meta property="product:price:currency" content="${escapeHtml(price.currency || "EGP")}">` +
+      (price.availability ? `\n<meta property="product:availability" content="${escapeHtml(price.availability)}">` : "")
+    : "";
   return `<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${escapeHtml(title)}</title>
 <meta name="description" content="${escapeHtml(description)}">
 <link rel="canonical" href="${escapeHtml(canonical)}">
 <meta property="og:type" content="${escapeHtml(ogType)}">
+<meta property="og:site_name" content="صفقات كتابية">
+<meta property="og:locale" content="ar_EG">
 <meta property="og:title" content="${escapeHtml(title)}">
 <meta property="og:description" content="${escapeHtml(description)}">
 <meta property="og:url" content="${escapeHtml(canonical)}">
-${image ? `<meta property="og:image" content="${escapeHtml(image)}">` : ""}
+${ogImages}
+${priceMeta}
 <meta name="twitter:card" content="summary_large_image">
-${image ? `<meta name="twitter:image" content="${escapeHtml(image)}">` : ""}
+<meta name="twitter:title" content="${escapeHtml(title)}">
+<meta name="twitter:description" content="${escapeHtml(description)}">
+${imgs.length ? `<meta name="twitter:image" content="${escapeHtml(imgs[0].url)}">` : ""}
 ${jsonLd ? `<script type="application/ld+json">${JSON.stringify(jsonLd).replace(/</g, "\\u003c")}</script>` : ""}
 </head><body>${body}</body></html>`;
 }
 
-function buildSeoPage(kind, doc, id, storeOrigin, bridgeOrigin, preview = null) {
+function buildSeoPage(kind, doc, id, storeOrigin, bridgeOrigin, preview = null, currencyCfg = null) {
+  const baseCurrency = currencyCfg?.baseCurrency || "EGP";
+  const baseSymbol = currencyCfg?.baseSymbol || STORE_CURRENCIES[baseCurrency]?.symbol || baseCurrency;
   const previewImage = safeHttpUrl(preview?.imageUrl || "");
   if (kind === "book") {
     const title = String(doc.title || "كتاب");
@@ -2957,19 +3778,25 @@ function buildSeoPage(kind, doc, id, storeOrigin, bridgeOrigin, preview = null) 
     const canonical = `${storeOrigin}/?p=book&id=${encodeURIComponent(id)}`;
     const image = safeHttpUrl(doc.coverUrl || doc.cover || doc.imageUrl || doc.image || "") || previewImage;
     const price = Number(doc.paperPrice || 0);
+    // غياب paperStock لا يعني نفاداً (نفس منطق الخلاصات): النفاد فقط عند صفر صريح
+    // لكتاب ورقي؛ الإلكتروني/المجاني متوفر بصرف النظر عن مخزون الورقي.
+    const outOfStock = doc.availability !== "ebook_only" && doc.isFree !== true &&
+      doc.paperStock !== undefined && doc.paperStock !== null && Number(doc.paperStock) <= 0;
+    const availability = outOfStock ? "https://schema.org/OutOfStock" : "https://schema.org/InStock";
     const jsonLd = {
       "@context": "https://schema.org", "@type": "Book", name: title,
       author: author ? { "@type": "Person", name: author } : undefined,
       publisher: { "@type": "Organization", name: "دار صفقات كتابية للنشر والتوزيع" },
       image: image || undefined, url: canonical, inLanguage: "ar",
       offers: price > 0 ? {
-        "@type": "Offer", price, priceCurrency: "EGP", url: canonical,
-        availability: Number(doc.paperStock || 0) > 0 ? "https://schema.org/InStock" : "https://schema.org/OutOfStock"
+        "@type": "Offer", price, priceCurrency: baseCurrency, url: canonical, availability
       } : undefined
     };
     return seoHtmlPage({
       title: `${title}${author ? " — " + author : ""} | صفقات كتابية`,
-      description: desc, canonical, image, ogType: "book", jsonLd,
+      description: desc, canonical, ogType: "book", jsonLd,
+      images: [image, previewImage].filter(Boolean),
+      price: price > 0 ? { amount: price, currency: baseCurrency, availability: outOfStock ? "out of stock" : "in stock" } : null,
       body: `<main><h1>${escapeHtml(title)}</h1>${author ? `<p>${escapeHtml(author)}</p>` : ""}` +
         (image ? `<img src="${escapeHtml(image)}" alt="${escapeHtml(title)}" width="400">` : "") +
         `<p>${escapeHtml(desc)}</p><p><a href="${escapeHtml(canonical)}">شراء الكتاب من متجر صفقات كتابية</a></p></main>`
@@ -3006,17 +3833,377 @@ function buildSeoPage(kind, doc, id, storeOrigin, bridgeOrigin, preview = null) 
   });
 }
 
+/* ---------- باكجات + صفحات SEO قسمية + صورة مشاركة مركبة ---------- */
+
+function fmtPrice(n) {
+  const v = money(n);
+  return Number.isInteger(v) ? String(v) : v.toFixed(2);
+}
+
+// slug عربي/لاتيني لروابط الفئات والفروع عند غياب categoryId/branchId
+function slugifySeo(s) {
+  return cleanText(s).trim().toLowerCase().replace(/[\s_]+/g, "-").replace(/[^\p{L}\p{N}-]+/gu, "").replace(/-+/g, "-").replace(/^-|-$/g, "");
+}
+
+// معرّفات باكج تلقائي: 2-6 كتب مفصولة بنقطة أو فاصلة، بلا تكرار
+function parseBundleIds(raw) {
+  const ids = [];
+  for (const part of safeDecodePath(raw).split(/[.,]/)) {
+    const id = part.trim();
+    if (id && !ids.includes(id)) ids.push(id);
+  }
+  return ids;
+}
+
+// كتب الباكج من الكتالوج المنشور فقط وبترتيب الطلب؛ null عند أي معرّف مفقود
+function resolveCatalogBooks(ids, items) {
+  const byId = new Map((items || []).map((b) => [String(b.id), b]));
+  const books = ids.map((id) => byId.get(String(id)));
+  return books.every(Boolean) ? books : null;
+}
+
+function bundleBookIds(doc) {
+  const raw = doc?.bookIds || doc?.books || doc?.items || doc?.book_ids || [];
+  if (!Array.isArray(raw)) return [];
+  const ids = [];
+  for (const entry of raw) {
+    const id = typeof entry === "string" ? entry : entry?.bookId || entry?.id || "";
+    if (id && !ids.includes(String(id))) ids.push(String(id));
+  }
+  return ids;
+}
+
+// باكج مخزن نشط فقط: active/status/published/hidden بأي صيغة كتبها الكنترول
+function isActiveBundle(doc) {
+  if (!doc || doc.active === false || doc.published === false || doc.hidden === true) return false;
+  const status = String(doc.status || "").toLowerCase();
+  return !status || ["active", "published", "live"].includes(status);
+}
+
+async function loadActiveBundles(projectId) {
+  const bundles = await listFirestoreCollection("bundles", projectId, null).catch(() => []);
+  return bundles.filter(isActiveBundle);
+}
+
+// سعر الباكج الحقيقي: سعر الوثيقة إن وُجد، وإلا خصمها المعلن، وإلا مجموع الكتب
+function bundlePricing(doc, books, complete = true) {
+  const sum = money(books.reduce((s, b) => s + Math.max(0, Number(b.paperPrice || 0)), 0));
+  const sumOld = money(books.reduce((s, b) => {
+    const p = Math.max(0, Number(b.paperPrice || 0));
+    const o = Math.max(0, Number(b.oldPaperPrice || 0));
+    return s + (o > p ? o : p);
+  }, 0));
+  const docPrice = Number(doc?.price ?? doc?.bundlePrice ?? doc?.paperPrice ?? doc?.totalPrice ?? 0);
+  const discount = Number(doc?.discountPercent ?? doc?.discount ?? 0);
+  let price = null;
+  if (docPrice > 0) price = money(docPrice);
+  else if (complete && discount > 0 && discount < 100) price = money(sum * (1 - discount / 100));
+  else if (complete) price = sum;
+  const docOld = Number(doc?.oldPrice ?? doc?.compareAtPrice ?? doc?.oldPaperPrice ?? 0);
+  const oldPrice = docOld > 0 ? money(docOld) : sumOld;
+  return { price, oldPrice: price !== null && oldPrice > price ? oldPrice : 0, sum };
+}
+
+// توفر صادق: نفاد فقط عند صفر مخزون صريح لكتاب ورقي في الباكج
+function bundleAvailability(books) {
+  const out = books.some((b) => b.availability !== "ebook_only" && b.isFree !== true &&
+    b.paperStock !== undefined && b.paperStock !== null && Number(b.paperStock) <= 0);
+  return out ? "https://schema.org/OutOfStock" : "https://schema.org/InStock";
+}
+
+function bundleImageUrl(bridgeOrigin, ids) {
+  return `${bridgeOrigin}/share/bundle-image/${ids.map(encodeURIComponent).join(".")}.svg`;
+}
+
+function buildBundlePage({ title, description, books, price, oldPrice, canonical, storeUrl, bridgeOrigin, preview, extraImage, currencyCfg = null }) {
+  const baseCurrency = currencyCfg?.baseCurrency || "EGP";
+  const baseSymbol = currencyCfg?.baseSymbol || STORE_CURRENCIES[baseCurrency]?.symbol || baseCurrency;
+  const ids = books.map((b) => String(b.id));
+  const svg = bundleImageUrl(bridgeOrigin, ids);
+  const covers = books.map((b) => safeHttpUrl(b.cover || "")).filter(Boolean);
+  const availability = bundleAvailability(books);
+  const jsonLd = {
+    "@context": "https://schema.org", "@type": "Product", name: title, description,
+    image: [svg, ...covers], url: canonical,
+    brand: { "@type": "Organization", name: "دار صفقات كتابية للنشر والتوزيع" },
+    hasPart: books.map((b) => ({
+      "@type": "Book", name: b.title,
+      author: b.authorName ? { "@type": "Person", name: b.authorName } : undefined,
+      image: safeHttpUrl(b.cover || "") || undefined,
+      url: b.url || undefined
+    })),
+    offers: price !== null && price !== undefined ? {
+      "@type": "Offer", price, priceCurrency: baseCurrency, url: storeUrl, availability
+    } : undefined
+  };
+  const list = books.map((b) =>
+    `<li>${b.cover ? `<img src="${escapeHtml(b.cover)}" alt="${escapeHtml(b.title)}" width="120">` : ""}` +
+    `<a href="${escapeHtml(b.url || storeUrl)}">${escapeHtml(b.title)}</a>` +
+    (b.authorName ? ` — ${escapeHtml(b.authorName)}` : "") +
+    (Number(b.paperPrice || 0) > 0 ? ` — ${fmtPrice(b.paperPrice)} ${escapeHtml(baseSymbol)}` : "") + `</li>`
+  ).join("");
+  return seoHtmlPage({
+    title: `${title} | صفقات كتابية`, description, canonical, ogType: "product", jsonLd,
+    // الصورة المركبة أولاً، ثم صورة الباكج/الأغلفة الحقيقية احتياطاً للمنصات
+    // التي لا تعرض SVG في المعاينة، ثم صورة المعاينة الافتراضية
+    images: [
+      { url: svg, width: 1200, height: 630, alt: title },
+      ...(extraImage ? [extraImage] : []), ...covers,
+      ...(preview?.imageUrl ? [preview.imageUrl] : [])
+    ],
+    price: price > 0 ? { amount: price, currency: baseCurrency, availability: availability.endsWith("OutOfStock") ? "out of stock" : "in stock" } : null,
+    body: `<main><h1>${escapeHtml(title)}</h1><p>${escapeHtml(description)}</p>` +
+      (price !== null && price !== undefined
+        ? `<p>سعر الباكج: ${fmtPrice(price)} ${escapeHtml(baseSymbol)}${oldPrice > price ? ` <s>${fmtPrice(oldPrice)} ${escapeHtml(baseSymbol)}</s>` : ""}</p>` : "") +
+      `<ul>${list}</ul><p><a href="${escapeHtml(storeUrl)}">اطلب الباكج من متجر صفقات كتابية</a></p></main>`
+  });
+}
+
+// صورة مشاركة مركبة SVG 1200x630 بهوية الدار القائمة (كريمي/حبر/أحمر البريد)
+function buildBundleSvg(books, total, baseSymbol = "ج.م") {
+  const shown = books.slice(0, 6);
+  const slotW = Math.floor(1040 / Math.max(1, shown.length));
+  const coverW = Math.min(240, slotW - 24);
+  const coverH = Math.round(coverW * 1.42);
+  const y = 470 - coverH;
+  const cells = shown.map((b, i) => {
+    const x = 80 + i * slotW + Math.floor((slotW - coverW) / 2);
+    const cover = safeHttpUrl(b.cover || "");
+    const title = cleanText(b.title || "").slice(0, 42);
+    return (cover
+      ? `<image href="${escapeXml(cover)}" x="${x}" y="${y}" width="${coverW}" height="${coverH}" preserveAspectRatio="xMidYMid slice"/>`
+      : `<rect x="${x}" y="${y}" width="${coverW}" height="${coverH}" fill="#ead9c2"/>`) +
+      `<rect x="${x}" y="${y}" width="${coverW}" height="${coverH}" fill="none" stroke="#cbb99d"/>` +
+      `<text x="${x + coverW / 2}" y="512" text-anchor="middle" font-size="21" fill="#2b2118">${escapeXml(title)}</text>`;
+  }).join("");
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">` +
+    `<rect width="1200" height="630" fill="#fbf7ef"/>` +
+    `<rect width="1200" height="14" fill="#a31621"/>` +
+    `<text x="600" y="82" text-anchor="middle" font-family="serif" font-size="46" font-weight="bold" fill="#2b2118">باكج صفقات كتابية</text>` +
+    `<text x="600" y="128" text-anchor="middle" font-size="26" fill="#7a6a58">${shown.length} كتب من دار صفقات كتابية للنشر والتوزيع</text>` +
+    cells +
+    (total !== null && total !== undefined && Number(total) > 0
+      ? `<text x="600" y="578" text-anchor="middle" font-size="34" font-weight="bold" fill="#a31621">${fmtPrice(total)} جنيه</text>` : "") +
+    `</svg>`;
+}
+
+function bookListHtml(books, limit = 60, baseSymbol = "ج.م") {
+  return "<ul>" + books.slice(0, limit).map((b) =>
+    `<li><a href="${escapeHtml(b.url)}">${escapeHtml(b.title)}</a>` +
+    (b.authorName ? ` — ${escapeHtml(b.authorName)}` : "") +
+    (Number(b.paperPrice || 0) > 0 ? ` — ${fmtPrice(b.paperPrice)} ${escapeHtml(baseSymbol)}` : "") + "</li>"
+  ).join("") + "</ul>";
+}
+
+function bookItemListJsonLd(books, limit = 60, baseCurrency = "EGP") {
+  return {
+    "@type": "ItemList", numberOfItems: books.length,
+    itemListElement: books.slice(0, limit).map((b, i) => ({
+      "@type": "ListItem", position: i + 1,
+      item: {
+        "@type": "Book", name: b.title, url: b.url,
+        author: b.authorName ? { "@type": "Person", name: b.authorName } : undefined,
+        image: safeHttpUrl(b.cover || "") || undefined,
+        offers: Number(b.paperPrice || 0) > 0 ? {
+          "@type": "Offer", price: Number(b.paperPrice), priceCurrency: baseCurrency, url: b.url,
+          availability: bundleAvailability([b])
+        } : undefined
+      }
+    }))
+  };
+}
+
+// صفحات قسمية من الكتالوج الحقيقي: رئيسية/عروض/مكتبة/فعاليات/تطبيق/فئة/فرع
+function buildSeoSectionPage(kind, { items, authors, bundles, events, preview, storeOrigin, bridgeOrigin, groupName, groupId, currencyCfg = null }) {
+  const baseCurrency = currencyCfg?.baseCurrency || "EGP";
+  const baseSymbol = currencyCfg?.baseSymbol || STORE_CURRENCIES[baseCurrency]?.symbol || baseCurrency;
+  const baseLabel = currencyCfg?.baseLabel || STORE_CURRENCIES[baseCurrency]?.label || baseCurrency;
+  const covers = items.map((b) => safeHttpUrl(b.cover || "")).filter(Boolean).slice(0, 4);
+  const images = [...covers, ...(preview?.imageUrl ? [preview.imageUrl] : [])];
+  const org = { "@type": "Organization", name: "دار صفقات كتابية للنشر والتوزيع", url: `${storeOrigin}/` };
+  let title, description, canonical, jsonLd, body, ogType = "website";
+  if (kind === "home") {
+    title = "صفقات كتابية — دار نشر وتوزيع";
+    description = `دار صفقات كتابية للنشر والتوزيع: ${items.length} كتاباً منشوراً${authors?.length ? ` و${authors.length} مؤلفاً` : ""}، كتب ورقية وإلكترونية وتطبيق صاد للقراءة.`;
+    canonical = `${storeOrigin}/`;
+    jsonLd = { "@context": "https://schema.org", "@graph": [
+      { "@type": "WebSite", name: "صفقات كتابية", url: canonical, inLanguage: "ar", publisher: org },
+      bookItemListJsonLd(items.filter((b) => b.isFeatured).length ? items.filter((b) => b.isFeatured) : items, 12, baseCurrency)
+    ] };
+    body = `<main><h1>دار صفقات كتابية للنشر والتوزيع</h1><p>${escapeHtml(description)}</p>${bookListHtml(items, 12, baseSymbol)}` +
+      `<p><a href="${escapeHtml(storeOrigin)}/">متجر صفقات كتابية</a> · <a href="${escapeHtml(bridgeOrigin)}/seo/catalog">المكتبة</a> · <a href="${escapeHtml(bridgeOrigin)}/seo/offers">العروض</a></p></main>`;
+  } else if (kind === "offers") {
+    const discounted = items.filter((b) => Number(b.oldPaperPrice || 0) > Number(b.paperPrice || 0) && Number(b.paperPrice || 0) > 0);
+    title = "عروض وباكجات صفقات كتابية";
+    description = `عروض حقيقية من كتالوج صفقات كتابية: ${discounted.length} كتاباً بسعر مخفض${bundles.length ? ` و${bundles.length} باكجاً نشطاً` : ""}، بـ${baseLabel}.`;
+    canonical = `${storeOrigin}/?p=offers`;
+    jsonLd = { "@context": "https://schema.org", "@type": "CollectionPage", name: title, description, url: canonical,
+      mainEntity: bookItemListJsonLd(discounted, 60, baseCurrency) };
+    const bundleList = bundles.length
+      ? "<ul>" + bundles.map((bd) => `<li><a href="${escapeHtml(bridgeOrigin)}/bundle/${encodeURIComponent(bd.id)}">${escapeHtml(bd.title || bd.name || "باكج كتب")}</a></li>`).join("") + "</ul>"
+      : "";
+    body = `<main><h1>${escapeHtml(title)}</h1><p>${escapeHtml(description)}</p>${bundleList}${bookListHtml(discounted, 60, baseSymbol)}` +
+      `<p><a href="${escapeHtml(canonical)}">كل العروض في المتجر</a></p></main>`;
+  } else if (kind === "catalog") {
+    title = "مكتبة صفقات كتابية";
+    description = `كل كتب دار صفقات كتابية المنشورة (${items.length} كتاباً) بأسعارها الحقيقية بـ${baseLabel}.`;
+    canonical = `${bridgeOrigin}/seo/catalog`;
+    jsonLd = { "@context": "https://schema.org", "@type": "CollectionPage", name: title, description, url: canonical,
+      mainEntity: bookItemListJsonLd(items, 154, baseCurrency) };
+    body = `<main><h1>${escapeHtml(title)}</h1><p>${escapeHtml(description)}</p>${bookListHtml(items, 154, baseSymbol)}` +
+      `<p><a href="${escapeHtml(storeOrigin)}/">متجر صفقات كتابية</a></p></main>`;
+  } else if (kind === "events") {
+    title = "فعاليات وتعاقدات صفقات كتابية";
+    description = events.length
+      ? `أحدث فعاليات وتعاقدات دار صفقات كتابية المنشورة (${events.length}).`
+      : "فعاليات وتعاقدات دار صفقات كتابية — لا فعاليات منشورة حالياً.";
+    canonical = `${bridgeOrigin}/seo/events`;
+    jsonLd = { "@context": "https://schema.org", "@type": "CollectionPage", name: title, description, url: canonical,
+      mainEntity: { "@type": "ItemList", numberOfItems: events.length,
+        itemListElement: events.map((e, i) => ({ "@type": "ListItem", position: i + 1,
+          item: { "@type": "NewsArticle", headline: e.title, url: e.url, datePublished: e.date || undefined } })) } };
+    const list = events.length
+      ? "<ul>" + events.map((e) => `<li><a href="${escapeHtml(e.url)}">${escapeHtml(e.title)}</a>${e.date ? ` — ${escapeHtml(String(e.date).slice(0, 10))}` : ""}</li>`).join("") + "</ul>"
+      : "<p>لا فعاليات منشورة حالياً.</p>";
+    body = `<main><h1>${escapeHtml(title)}</h1><p>${escapeHtml(description)}</p>${list}` +
+      `<p><a href="${escapeHtml(storeOrigin)}/">متجر صفقات كتابية</a></p></main>`;
+  } else if (kind === "app") {
+    title = "تطبيق صاد — قراءة كتب صفقات كتابية";
+    description = `تطبيق «صاد» لقراءة كتب دار صفقات كتابية إلكترونياً: ${items.length} كتاباً منشوراً في الكتالوج.`;
+    canonical = `${bridgeOrigin}/seo/app`;
+    jsonLd = { "@context": "https://schema.org", "@type": "SoftwareApplication", name: "صاد — صفقات كتابية",
+      applicationCategory: "BookApplication", inLanguage: "ar", description,
+      url: "https://app.safaqatkitabiya.com/", publisher: org,
+      image: images[0] || undefined };
+    body = `<main><h1>${escapeHtml(title)}</h1><p>${escapeHtml(description)}</p>${bookListHtml(items, 12, baseSymbol)}` +
+      `<p><a href="https://app.safaqatkitabiya.com/">صفحة تطبيق صاد</a> · <a href="${escapeHtml(storeOrigin)}/">متجر صفقات كتابية</a></p></main>`;
+  } else { // category | branch
+    const label = kind === "category" ? "فئة" : "فرع";
+    title = `${groupName} — كتب صفقات كتابية`;
+    description = `كتب ${label} «${groupName}» في دار صفقات كتابية (${items.length} كتاباً منشوراً) بأسعار حقيقية بـ${baseLabel}.`;
+    canonical = `${bridgeOrigin}/${kind}/${encodeURIComponent(groupId || slugifySeo(groupName) || groupName)}`;
+    jsonLd = { "@context": "https://schema.org", "@type": "CollectionPage", name: title, description, url: canonical,
+      mainEntity: bookItemListJsonLd(items, 60, baseCurrency) };
+    body = `<main><h1>${escapeHtml(groupName)}</h1><p>${escapeHtml(description)}</p>${bookListHtml(items, 60, baseSymbol)}` +
+      `<p><a href="${escapeHtml(bridgeOrigin)}/seo/catalog">كل المكتبة</a> · <a href="${escapeHtml(storeOrigin)}/">المتجر</a></p></main>`;
+  }
+  return seoHtmlPage({ title: `${title} | صفقات كتابية`, description, canonical, images, body, jsonLd, ogType });
+}
+
+// رجوع لكاش الكتالوج عند فشل جلب وثيقة كتاب/مؤلف (حصة Firestore مثلاً):
+// الكتالوج لا يحوي إلا المنشور، فلا يُبعث محتوى محجوب؛ والبذرة آخر ملاذ.
+async function catalogFallbackDoc(kind, id, env, projectId, storeOrigin) {
+  const cached = await readCatalogCache(env);
+  const cat = cached
+    ? { items: cached.items, authors: Array.isArray(cached.authors) && cached.authors.length ? cached.authors : deriveAuthorsFromBooks(cached.items, storeOrigin) }
+    : await loadPublicCatalog(env, projectId, storeOrigin);
+  if (kind === "book") {
+    const b = (cat.items || []).find((x) => String(x.id) === String(id));
+    if (!b) return null;
+    return {
+      title: b.title, authorName: b.authorName, description: b.description,
+      coverUrl: b.cover, paperPrice: b.paperPrice, oldPaperPrice: b.oldPaperPrice,
+      paperStock: b.paperStock === undefined ? null : b.paperStock,
+      availability: b.availability, isFree: b.isFree, published: true
+    };
+  }
+  if (kind === "author") {
+    const a = (cat.authors || []).find((x) => String(x.id) === String(id));
+    const books = (cat.items || []).filter((x) => String(x.authorId || "") === String(id));
+    if (!a && !books.length) return null;
+    const name = a?.name || books[0]?.authorName || "";
+    if (!name) return null;
+    return {
+      name, published: true,
+      bio: books.length ? `من كتبه لدى دار صفقات كتابية: ${books.map((b) => b.title).join("، ")}` : ""
+    };
+  }
+  return null;
+}
+
 /* ---------- تسعير خادمي وكوبونات ---------- */
 
 function money(n) { return Math.round((Number(n) || 0) * 100) / 100; }
 
-async function validateCoupon(env, projectId, user, code, subtotal, items, scope) {
+/* كوبون واحد فقط في الطلب افتراضياً ونهائياً حالياً: لا جمع (stacking)
+ * إلا بقاعدة صريحة مستقبلية خادمية؛ إرسال أكثر من رمز يُرفض صراحة. */
+function singleCouponCode(body) {
+  const arr = Array.isArray(body?.couponCodes)
+    ? body.couponCodes.map((c) => String(c || "").trim()).filter(Boolean)
+    : [];
+  const single = String(body?.couponCode || "").trim();
+  const codes = [...new Set([...(single ? [single] : []), ...arr])];
+  if (codes.length > 1 || codes.some((c) => /[,+\s]/.test(c))) {
+    return { error: { ok: false, status: 400, code: "COUPON_STACKING_NOT_ALLOWED",
+      message: "يمكن استخدام كوبون واحد فقط في الطلب؛ اختر الكوبون الأنسب لك." } };
+  }
+  return { code: codes[0] || "" };
+}
+
+function couponIdSet(raw) {
+  return new Set((Array.isArray(raw) ? raw : []).map((x) => String(x || "").trim()).filter(Boolean));
+}
+
+/* المبلغ المؤهل للخصم بحسب نطاق الكوبون: كتب محددة و/أو فئات و/أو فروع.
+ * عند اجتماع أكثر من مرشح فالعنصر يجب أن يطابقها كلها (تقاطع). */
+function couponEligibleAmount(coupon, items, subtotal) {
+  const scope = String(coupon?.scope || "all");
+  const bookIds = scope === "specific_books" ? couponIdSet(coupon.targetBookIds) : new Set();
+  const categoryIds = couponIdSet(coupon?.categoryIds);
+  const branchIds = couponIdSet(coupon?.branchIds);
+  if (!bookIds.size && !categoryIds.size && !branchIds.size) {
+    return { eligible: subtotal, filtered: false };
+  }
+  const eligible = (items || []).filter((i) =>
+    (!bookIds.size || bookIds.has(String(i.id))) &&
+    (!categoryIds.size || categoryIds.has(String(i.categoryId || ""))) &&
+    (!branchIds.size || branchIds.has(String(i.branchId || "")))
+  ).reduce((sum, i) => sum + i.unitPrice * i.qty, 0);
+  return { eligible: money(eligible), filtered: true };
+}
+
+/* خصم الكوبون: نسبة/مبلغ مع سقف maxDiscount اختياري (0/غياب = بلا سقف). */
+function couponDiscountAmount(coupon, eligible) {
+  const value = Math.max(0, Number(coupon?.value) || 0);
+  let discount = coupon?.type === "percent"
+    ? (eligible * Math.min(100, value)) / 100
+    : Math.min(eligible, value);
+  const cap = Number(coupon?.maxDiscount || 0);
+  if (Number.isFinite(cap) && cap > 0) discount = Math.min(discount, cap);
+  return money(Math.max(0, Math.min(eligible, discount)));
+}
+
+/* حد الاستخدام لكل عميل: غياب الحقل = 1 (السلوك التاريخي)، 0 = بلا حد
+ * لكل عميل (يبقى الحد الإجمالي maxUses)، وقيمة موجبة تُقص عند 100. */
+function couponPerCustomerLimit(coupon) {
+  if (coupon?.perCustomerLimit === undefined || coupon?.perCustomerLimit === null || coupon?.perCustomerLimit === "") return 1;
+  const n = Math.floor(Number(coupon.perCustomerLimit));
+  if (!Number.isFinite(n) || n < 0) return 1;
+  return Math.min(n, 100);
+}
+
+function couponRedemptionSlotId(code, uid, slot) {
+  return slot <= 1 ? `${code}_${uid}` : `${code}_${uid}_${slot}`;
+}
+
+async function validateCoupon(env, projectId, user, code, subtotal, items, scope, orderCurrency = "EGP", currencySymbol = "ج.م") {
   const clean = String(code || "").trim();
   if (!clean) return { ok: true, discount: 0, coupon: null };
   const readToken = (await getServiceAccountToken(env)) || user.token;
   const coupon = await fetchFirestoreDoc(`coupons/${encodeURIComponent(clean)}`, readToken, projectId);
   if (!coupon) return { ok: false, status: 400, code: "COUPON_INVALID", message: "الكوبون غير صالح." };
-  if (coupon.active === false) return { ok: false, status: 400, code: "COUPON_INACTIVE", message: "الكوبون موقوف." };
+  if (coupon.active === false) return { ok: false, status: 400, code: "COUPON_INACTIVE", message: "الكوبون موقوف حالياً." };
+  // كوبون موسوم بعملة أخرى لا يُفسَّر بعملة الطلب أبداً (سياسة آمنة موثقة)
+  const couponCurrency = currencyCodeClean(coupon.currency || "");
+  if (couponCurrency && couponCurrency !== currencyCodeClean(orderCurrency)) {
+    return { ok: false, status: 400, code: "COUPON_CURRENCY_MISMATCH",
+      message: `هذا الكوبون بعملة ${couponCurrency} ولا يسري على طلبات ${currencyCodeClean(orderCurrency)} حالياً.` };
+  }
+  const starts = coupon.startsAt ? Date.parse(String(coupon.startsAt)) : NaN;
+  if (Number.isFinite(starts) && starts > Date.now()) {
+    return { ok: false, status: 400, code: "COUPON_NOT_STARTED",
+      message: `هذا الكوبون لم يبدأ بعد؛ يبدأ في ${new Date(starts).toISOString().slice(0, 10)}.` };
+  }
   const exp = coupon.expiresAt ? Date.parse(String(coupon.expiresAt)) : NaN;
   if (Number.isFinite(exp) && exp < Date.now()) {
     return { ok: false, status: 400, code: "COUPON_EXPIRED", message: "انتهت صلاحية الكوبون." };
@@ -3026,22 +4213,55 @@ async function validateCoupon(env, projectId, user, code, subtotal, items, scope
     return { ok: false, status: 400, code: "COUPON_EXHAUSTED", message: "استُنفدت مرات استخدام الكوبون." };
   }
   if (Number(coupon.minOrder || 0) > 0 && subtotal < Number(coupon.minOrder)) {
-    return { ok: false, status: 400, code: "COUPON_MIN_ORDER", message: "لم يبلغ الطلب الحد الأدنى للكوبون." };
+    return { ok: false, status: 400, code: "COUPON_MIN_ORDER",
+      message: `لم يبلغ الطلب الحد الأدنى لهذا الكوبون (${money(coupon.minOrder)} ${currencySymbol}).` };
   }
   const couponScope = String(coupon.scope || "all");
+  const categoryIds = couponIdSet(coupon.categoryIds);
+  const branchIds = couponIdSet(coupon.branchIds);
+  const bookScoped = couponScope === "specific_books" || couponScope === "categories" ||
+    couponScope === "branches" || categoryIds.size > 0 || branchIds.size > 0;
   if (scope === "packages" && couponScope !== "packages" && couponScope !== "all") {
     return { ok: false, status: 400, code: "COUPON_SCOPE", message: "الكوبون لا يسري على الاشتراكات." };
   }
-  let eligible = subtotal;
-  if (couponScope === "specific_books") {
-    const set = new Set(Array.isArray(coupon.targetBookIds) ? coupon.targetBookIds.map(String) : []);
-    eligible = items.filter((i) => set.has(String(i.id))).reduce((s, i) => s + i.unitPrice * i.qty, 0);
-    if (eligible <= 0) return { ok: false, status: 400, code: "COUPON_SCOPE", message: "الكوبون لا يسري على كتب هذا الطلب." };
+  if (scope === "packages" && bookScoped) {
+    return { ok: false, status: 400, code: "COUPON_SCOPE", message: "الكوبون مخصص لكتب/فئات/فروع محددة ولا يسري على الاشتراكات." };
   }
-  const value = Math.max(0, Number(coupon.value) || 0);
-  let discount = coupon.type === "percent" ? (eligible * Math.min(100, value)) / 100 : Math.min(eligible, value);
-  discount = money(Math.max(0, Math.min(eligible, discount)));
-  return { ok: true, discount, coupon: { code: clean, usedCount: Number(coupon.usedCount || 0) } };
+  if (scope === "books" && couponScope === "packages") {
+    return { ok: false, status: 400, code: "COUPON_SCOPE", message: "الكوبون مخصص لباقات الاشتراك ولا يسري على الكتب." };
+  }
+  const { eligible, filtered } = couponEligibleAmount(coupon, items, subtotal);
+  if (filtered && eligible <= 0) {
+    return { ok: false, status: 400, code: "COUPON_SCOPE",
+      message: "الكوبون لا يسري على أي كتاب في هذا الطلب (تحقق من الكتب/الفئات/الفروع المشمولة)." };
+  }
+  const discount = couponDiscountAmount(coupon, eligible);
+  if (!(discount > 0)) {
+    return { ok: false, status: 400, code: "COUPON_NO_DISCOUNT", message: "هذا الكوبون لا يمنح خصماً على طلبك الحالي." };
+  }
+  // حد لكل عميل: خانات استهلاك حتمية تُفحص قبل الكتابة لرسالة واضحة،
+  // والكتابة الذرية بخانة exists:false هي الحارس النهائي ضد السباق.
+  const perCustomerLimit = couponPerCustomerLimit(coupon);
+  let redemptionSlotId = null;
+  let customerUsedCount = 0;
+  if (perCustomerLimit > 0) {
+    const slotIds = Array.from({ length: perCustomerLimit }, (_, i) =>
+      couponRedemptionSlotId(clean, user.uid, i + 1));
+    const existing = await Promise.all(slotIds.map((id) =>
+      fetchFirestoreDoc(`coupon_redemptions/${encodeURIComponent(id)}`, readToken, projectId)));
+    customerUsedCount = existing.filter(Boolean).length;
+    const freeIdx = existing.findIndex((d) => !d);
+    if (freeIdx === -1) {
+      return { ok: false, status: 409, code: "COUPON_PER_CUSTOMER_LIMIT",
+        message: perCustomerLimit === 1
+          ? "لقد استخدمت هذا الكوبون من قبل؛ لا يمكن إعادة استخدامه بنفس الحساب."
+          : `بلغت الحد الأقصى لاستخدام هذا الكوبون بحسابك (${perCustomerLimit} مرات).` };
+    }
+    redemptionSlotId = slotIds[freeIdx];
+  }
+  return { ok: true, discount, eligible: money(eligible),
+    coupon: { code: clean, currency: couponCurrency || currencyCodeClean(orderCurrency), usedCount: Number(coupon.usedCount || 0),
+      scope: couponScope, perCustomerLimit, customerUsedCount, redemptionSlotId } };
 }
 
 // كتابة طلب (+ استهلاك كوبون ذرّي عند وجوده)؛ يعيد {ok,id,exists}
@@ -3051,29 +4271,67 @@ async function writeOrderWithCoupon(env, projectId, user, collection, orderId, p
     return createFirestoreDoc(collection, orderId, payload, writeToken, projectId);
   }
   const code = couponInfo.coupon.code;
+  const now = new Date().toISOString();
+  // بلا حد لكل عميل: وثيقة استهلاك لكل طلب؛ وإلا الخانة الحرة المحسوبة خادمياً
+  const redemptionId = couponInfo.coupon.redemptionSlotId || `${code}_${user.uid}_${orderId}`;
   const writes = [
     {
       update: { name: docResourceName(projectId, `${collection}/${orderId}`), fields: toFirestoreFields(payload) },
       currentDocument: { exists: false }
     },
     {
-      // منع إعادة استخدام نفس العميل لنفس الكوبون
+      // سجل استخدام غني + منع تجاوز حد العميل ذرياً (خانة لا توجد بعد)
       update: {
-        name: docResourceName(projectId, `coupon_redemptions/${code}_${user.uid}`),
-        fields: toFirestoreFields({ code, uid: user.uid, email: user.email, orderId, createdAt: new Date().toISOString() })
+        name: docResourceName(projectId, `coupon_redemptions/${redemptionId}`),
+        fields: toFirestoreFields({
+          code, uid: user.uid, userId: user.uid, email: user.email, userEmail: user.email,
+          orderId, orderCollection: collection,
+          kind: collection === "subscription_orders" ? "subscription" : "order",
+          scope: couponInfo.coupon.scope || "all",
+          subtotal: money(payload.subtotal), eligibleAmount: money(couponInfo.eligible ?? payload.subtotal),
+          discount: money(couponInfo.discount), shipping: money(payload.shipping || 0),
+          total: money(payload.total), currency: payload.currency || "EGP", couponCurrency: couponInfo.coupon.currency || payload.currency || "EGP",
+          perCustomerLimit: couponInfo.coupon.perCustomerLimit,
+          customerUseNumber: Number(couponInfo.coupon.customerUsedCount || 0) + 1,
+          createdAt: now, redeemedAt: now
+        })
       },
       currentDocument: { exists: false }
     },
     {
-      update: {
-        name: docResourceName(projectId, `coupons/${code}`),
-        fields: toFirestoreFields({ usedCount: couponInfo.coupon.usedCount + 1 })
-      },
-      updateMask: { fieldPaths: ["usedCount"] }
+      // زيادة ذرية حقيقية لعدّاد الاستخدام (لا قراءة-تعديل-كتابة تتسابق)
+      update: { name: docResourceName(projectId, `coupons/${code}`), fields: {} },
+      updateTransforms: [{ fieldPath: "usedCount", increment: { integerValue: "1" } }]
     }
   ];
   const res = await firestoreCommit(writes, writeToken, projectId);
   return res.ok ? { ok: true, id: orderId } : { ok: false, status: res.status, couponFailed: true };
+}
+
+/* الشحن خادمي فقط: رسم ثابت اختياري يضبطه المطور في بيئة الجسر
+ * SHIPPING_FLAT_EGP (جنيه، للطلبات الورقية فقط). لا إعداد = 0 صراحة،
+ * ولا يُخترع رسم ولا يُقبل أي مبلغ شحن من العميل. */
+/* رسم الشحن الفعلي: إعداد الكنترول (عملة المتجر) يغلب، وSHIPPING_FLAT_EGP
+ * قيمة ابتدائية فقط عند غياب إعداد العملة المحفوظ. */
+function resolvedShipping(currencyCfg) {
+  return { flat: money(currencyCfg?.shippingFlat || 0), currency: currencyCfg?.baseCurrency || "EGP",
+    configured: currencyCfg?.shippingConfigured === true };
+}
+function fxSnapshot(currencyCfg) {
+  const pp = currencyCfg.methods.paypal;
+  return {
+    baseCurrency: currencyCfg.baseCurrency, paymentCurrency: pp.currency,
+    rate: pp.currency === currencyCfg.baseCurrency ? 1 : (Number(pp.rate) > 0 ? Number(pp.rate) : null),
+    rateSource: pp.rateSource || "", rateDate: pp.rateDate || "",
+    configVersion: currencyCfg.version
+  };
+}
+function shippingConfig(env) {
+  const raw = env?.SHIPPING_FLAT_EGP;
+  const n = Number(raw);
+  const configured = raw !== undefined && raw !== null && String(raw).trim() !== "" &&
+    Number.isFinite(n) && n >= 0 && n < 1000000;
+  return { flatEgp: configured ? money(n) : 0, configured };
 }
 
 function newOrderNumber(prefix) {
@@ -3090,6 +4348,20 @@ async function deterministicOrderId(user, idempotencyKey, fallbackPrefix) {
 }
 
 async function createBookOrder(env, projectId, user, body, idempotencyKey) {
+  const couponPick = singleCouponCode(body);
+  if (couponPick.error) return couponPick.error;
+  // إعادة إرسال بنفس مفتاح عدم التكرار: الطلب القائم نفسه بمبالغه الخادمية
+  // المحفوظة، بلا إعادة تسعير ولا استهلاك كوبون ثانٍ.
+  const earlyOrderId = await deterministicOrderId(user, idempotencyKey || body.idempotencyKey, "ord");
+  if (idempotencyKey || body.idempotencyKey) {
+    const readTok0 = (await getServiceAccountToken(env)) || user.token;
+    const prev = await fetchFirestoreDoc(`orders/${encodeURIComponent(earlyOrderId)}`, readTok0, projectId);
+    if (prev && (prev.userId === user.uid || String(prev.userEmail || "").toLowerCase() === user.email)) {
+      return { ok: true, orderId: earlyOrderId, orderNumber: prev.orderNumber || "", duplicate: true,
+        items: prev.items || [], subtotal: money(prev.subtotal), discount: money(prev.discount),
+        shipping: money(prev.shipping || 0), total: money(prev.total), currency: prev.currency || "EGP", couponCode: prev.couponCode || "" };
+    }
+  }
   const rawItems = Array.isArray(body.items) ? body.items.slice(0, 50) : [];
   if (!rawItems.length) return { ok: false, status: 400, message: "سلة الطلب فارغة." };
   const customer = body.customer && typeof body.customer === "object" ? body.customer : {};
@@ -3105,6 +4377,46 @@ async function createBookOrder(env, projectId, user, body, idempotencyKey) {
     const bookId = String(raw.bookId || raw.id || "").trim();
     const qty = Math.floor(Number(raw.qty || 1));
     if (!bookId || qty < 1 || qty > 99) return { ok: false, status: 400, message: "عنصر طلب غير صالح." };
+    // نوع العنصر يحدد مصدر السعر الخادمي فقط: كتاب/باكج/إكسسوار،
+    // والسعر والمخزون دائماً من وثيقة Firestore لا من العميل.
+    const itemType = ["bundle", "accessory"].includes(String(raw.type || "")) ? String(raw.type) : "book";
+    if (itemType === "bundle") {
+      const bnd = await fetchFirestoreDoc(`bundles/${encodeURIComponent(bookId)}`, readToken, projectId);
+      if (!bnd || bnd.active === false) {
+        return { ok: false, status: 400, code: "BUNDLE_UNAVAILABLE", message: "أحد الباكجات غير متاح للشراء." };
+      }
+      const unitPrice = money(bnd.bundlePrice);
+      if (!(unitPrice > 0)) {
+        return { ok: false, status: 400, code: "BUNDLE_NOT_FOR_SALE", message: `باكج «${String(bnd.title || bookId)}» بلا سعر صالح.` };
+      }
+      items.push({
+        id: bookId, type: "bundle", title: String(bnd.title || ""), unitPrice, qty,
+        bookIds: Array.isArray(bnd.bookIds) ? bnd.bookIds.map(String).slice(0, 100) : [],
+        categoryId: "", branchId: "", category: "", branch: "",
+        image: safeHttpUrl(bnd.coverUrl || bnd.cover || "")
+      });
+      continue;
+    }
+    if (itemType === "accessory") {
+      const acc = await fetchFirestoreDoc(`accessories/${encodeURIComponent(bookId)}`, readToken, projectId);
+      if (!acc || acc.active === false) {
+        return { ok: false, status: 400, code: "ACCESSORY_UNAVAILABLE", message: "أحد الإكسسوارات غير متاح للشراء." };
+      }
+      const unitPrice = money(acc.price);
+      if (!(unitPrice > 0)) {
+        return { ok: false, status: 400, code: "ACCESSORY_NOT_FOR_SALE", message: `«${String(acc.title || bookId)}» بلا سعر صالح.` };
+      }
+      const stock = acc.stock ?? acc.quantity ?? acc.inventory;
+      if (stock !== undefined && stock !== null && Number(stock) < qty) {
+        return { ok: false, status: 409, code: "OUT_OF_STOCK", message: `المخزون غير كافٍ ل«${String(acc.title || bookId)}».` };
+      }
+      items.push({
+        id: bookId, type: "accessory", title: String(acc.title || ""), unitPrice, qty,
+        categoryId: "", branchId: "", category: "", branch: "",
+        image: safeHttpUrl(acc.imageUrl || acc.image || "")
+      });
+      continue;
+    }
     const book = await fetchFirestoreDoc(`books/${encodeURIComponent(bookId)}`, readToken, projectId);
     if (!book || book.published === false) {
       return { ok: false, status: 400, code: "BOOK_UNAVAILABLE", message: "أحد الكتب غير متاح للشراء." };
@@ -3118,13 +4430,19 @@ async function createBookOrder(env, projectId, user, body, idempotencyKey) {
     }
     items.push({
       id: bookId, type: "book", title: String(book.title || ""), unitPrice, qty,
+      categoryId: String(book.categoryId || ""), branchId: String(book.branchId || ""),
+      category: String(book.category || book.categoryName || ""),
+      branch: String(book.branchName || book.branch || ""),
       image: safeHttpUrl(book.coverUrl || book.cover || book.imageUrl || book.image || "")
     });
   }
   const subtotal = money(items.reduce((s, i) => s + i.unitPrice * i.qty, 0));
-  const couponInfo = await validateCoupon(env, projectId, user, body.couponCode, subtotal, items, "books");
+  const currencyCfg = await readCurrencyConfig(env, projectId, user.token);
+  const couponInfo = await validateCoupon(env, projectId, user, couponPick.code, subtotal, items, "books",
+    currencyCfg.baseCurrency, currencyCfg.baseSymbol);
   if (!couponInfo.ok) return couponInfo;
-  const total = money(Math.max(0, subtotal - couponInfo.discount));
+  const shipping = resolvedShipping(currencyCfg).flat;
+  const total = money(Math.max(0, subtotal - couponInfo.discount) + shipping);
   const payMode = await resolvePaymentMode(env, projectId, user, body.paymentMode);
   if (!payMode.ok) return payMode;
   const orderId = await deterministicOrderId(user, idempotencyKey || body.idempotencyKey, "ord");
@@ -3135,27 +4453,43 @@ async function createBookOrder(env, projectId, user, body, idempotencyKey) {
     status: payMode.online ? "pending_payment" : "pending_whatsapp",
     paymentMode: payMode.mode,
     paymentStatus: "unpaid",
-    items, subtotal, discount: couponInfo.discount,
+    items, subtotal, discount: couponInfo.discount, shipping,
     couponCode: couponInfo.discount > 0 ? couponInfo.coupon.code : "",
-    total, currency: "EGP",
+    total, currency: currencyCfg.baseCurrency, currencySymbol: currencyCfg.baseSymbol,
+    fxSnapshot: fxSnapshot(currencyCfg),
     location: { address, mapsUrl: safeHttpUrl(customer.mapsUrl || body.mapsUrl || "") },
     source: "bridge", createdAt: new Date().toISOString(), updatedAt: new Date().toISOString()
   };
   const written = await writeOrderWithCoupon(env, projectId, user, "orders", orderId, payload, couponInfo);
   if (!written.ok) {
-    if (written.exists) return { ok: true, orderId, duplicate: true, total, subtotal, discount: couponInfo.discount };
+    if (written.exists) return { ok: true, orderId, duplicate: true, total, subtotal, discount: couponInfo.discount, shipping };
     return {
       ok: false, status: 502, code: "ORDER_WRITE_FAILED",
       message: written.couponFailed
-        ? "تعذر استهلاك الكوبون ذرّياً (ربما استُخدم من قبل أو قواعد Firestore تمنع الكتابة)."
+        ? "تعذر استهلاك الكوبون ذرّياً (ربما بلغت حد استخدامه بحسابك أو قواعد Firestore تمنع الكتابة)."
         : "تعذر حفظ الطلب؛ غالباً قواعد Firestore تمنع كتابة الجسر أو يلزم سر حساب خدمة."
     };
   }
-  await writeAuditLog(env, projectId, user, "orders.create", { orderId, total }).catch(() => {});
-  return { ok: true, orderId, orderNumber: payload.orderNumber, items, subtotal, discount: couponInfo.discount, total };
+  await writeAuditLog(env, projectId, user, "orders.create",
+    { orderId, subtotal, discount: couponInfo.discount, shipping, total, couponCode: payload.couponCode }).catch(() => {});
+  return { ok: true, orderId, orderNumber: payload.orderNumber, items, subtotal,
+    discount: couponInfo.discount, shipping, total, currency: payload.currency, couponCode: payload.couponCode };
 }
 
 async function createSubscriptionOrder(env, projectId, user, body, idempotencyKey) {
+  const couponPick = singleCouponCode(body);
+  if (couponPick.error) return couponPick.error;
+  const earlyOrderId = await deterministicOrderId(user, idempotencyKey || body.idempotencyKey, "sub");
+  if (idempotencyKey || body.idempotencyKey) {
+    const readTok0 = (await getServiceAccountToken(env)) || user.token;
+    const prev = await fetchFirestoreDoc(`subscription_orders/${encodeURIComponent(earlyOrderId)}`, readTok0, projectId);
+    if (prev && (prev.userId === user.uid || String(prev.userEmail || "").toLowerCase() === user.email)) {
+      return { ok: true, orderId: earlyOrderId, ticketCode: prev.ticketCode || "", duplicate: true,
+        packageId: prev.packageId || "", durationDays: Number(prev.durationDays || 0),
+        subtotal: money(prev.subtotal), discount: money(prev.discount),
+        shipping: money(prev.shipping || 0), total: money(prev.total), currency: prev.currency || "EGP", couponCode: prev.couponCode || "" };
+    }
+  }
   const packageId = String(body.packageId || "").trim();
   if (!packageId) return { ok: false, status: 400, message: "يلزم تحديد باقة الاشتراك." };
   const readToken = (await getServiceAccountToken(env)) || user.token;
@@ -3169,26 +4503,35 @@ async function createSubscriptionOrder(env, projectId, user, body, idempotencyKe
     return { ok: false, status: 400, code: "PACKAGE_INVALID", message: "سعر الباقة أو مدتها غير صالحين؛ لا اشتراك دائم بسعر/مدة صفر." };
   }
   const items = [{ id: packageId, type: "package", title: String(pkg.name || ""), unitPrice: price, qty: 1 }];
-  const couponInfo = await validateCoupon(env, projectId, user, body.couponCode, price, items, "packages");
+  const currencyCfg = await readCurrencyConfig(env, projectId, user.token);
+  const couponInfo = await validateCoupon(env, projectId, user, couponPick.code, price, items, "packages",
+    currencyCfg.baseCurrency, currencyCfg.baseSymbol);
   if (!couponInfo.ok) return couponInfo;
-  const total = money(Math.max(0, price - couponInfo.discount));
+  const shipping = 0; // الاشتراك الرقمي بلا شحن، صراحة في الحساب والفاتورة
+  const total = money(Math.max(0, price - couponInfo.discount) + shipping);
+  const targetEmailRaw = String(body.targetEmail || "").trim().toLowerCase().slice(0, 160);
+  if (targetEmailRaw && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(targetEmailRaw)) {
+    return { ok: false, status: 400, code: "TARGET_EMAIL_INVALID", message: "البريد المستفيد من الاشتراك غير صالح." };
+  }
   const payMode = await resolvePaymentMode(env, projectId, user, body.paymentMode);
   if (!payMode.ok) return payMode;
   const orderId = await deterministicOrderId(user, idempotencyKey || body.idempotencyKey, "sub");
   const receiptKey = String(body.receiptKey || "").trim().slice(0, 300);
   const payload = {
     ticketCode: newOrderNumber("SFQ-SUB"), invoiceNumber: newOrderNumber("INV"),
-    userId: user.uid, userEmail: user.email, targetEmail: user.email,
+    userId: user.uid, userEmail: user.email, targetEmail: targetEmailRaw || user.email, kind: "purchase",
     customerName: String(body.customerName || "").trim().slice(0, 120),
     customerPhone: String(body.customerPhone || "").trim().slice(0, 30),
     packageId, packageName: String(pkg.name || ""), durationDays,
     maxDevices: Math.min(20, Math.max(1, Math.floor(Number(pkg.maxDevices || 5)) || 5)),
-    subtotal: price, discount: couponInfo.discount,
+    subtotal: price, discount: couponInfo.discount, shipping,
     couponCode: couponInfo.discount > 0 ? couponInfo.coupon.code : "",
-    total, currency: "EGP",
+    total, currency: currencyCfg.baseCurrency, currencySymbol: currencyCfg.baseSymbol,
+    fxSnapshot: fxSnapshot(currencyCfg),
     paymentMode: payMode.mode,
     paymentStatus: "unpaid",
     paymentMethodId: String(body.paymentMethodId || "").slice(0, 80),
+    paymentMethodName: String(body.paymentMethodName || "").trim().slice(0, 120),
     receiptUrl: safeHttpUrl(body.receiptUrl || ""), receiptKey,
     status: payMode.online
       ? "pending_payment"
@@ -3197,11 +4540,75 @@ async function createSubscriptionOrder(env, projectId, user, body, idempotencyKe
   };
   const written = await writeOrderWithCoupon(env, projectId, user, "subscription_orders", orderId, payload, couponInfo);
   if (!written.ok) {
-    if (written.exists) return { ok: true, orderId, duplicate: true, total, subtotal: price, discount: couponInfo.discount };
+    if (written.exists) return { ok: true, orderId, duplicate: true, total, subtotal: price, discount: couponInfo.discount, shipping };
     return { ok: false, status: 502, code: "ORDER_WRITE_FAILED", message: "تعذر حفظ طلب الاشتراك؛ غالباً قواعد Firestore أو سر حساب الخدمة." };
   }
-  await writeAuditLog(env, projectId, user, "subscriptions.order", { orderId, packageId, total }).catch(() => {});
-  return { ok: true, orderId, ticketCode: payload.ticketCode, packageId, packageName: payload.packageName, durationDays, subtotal: price, discount: couponInfo.discount, total };
+  await writeAuditLog(env, projectId, user, "subscriptions.order",
+    { orderId, packageId, subtotal: price, discount: couponInfo.discount, shipping, total, couponCode: payload.couponCode }).catch(() => {});
+  return { ok: true, orderId, ticketCode: payload.ticketCode, packageId, packageName: payload.packageName, durationDays,
+    subtotal: price, discount: couponInfo.discount, shipping, total, currency: payload.currency, couponCode: payload.couponCode };
+}
+
+async function createTrialOrder(env, projectId, user, body) {
+  const currencyCfg = await readCurrencyConfig(env, projectId, user.token);
+  const packageId = String(body.packageId || "").trim();
+  if (!packageId) return { ok: false, status: 400, message: "يلزم تحديد باقة التجربة." };
+  const readToken = (await getServiceAccountToken(env)) || user.token;
+  const pkg = await fetchFirestoreDoc(`packages/${encodeURIComponent(packageId)}`, readToken, projectId);
+  if (!pkg || pkg.active === false || pkg.published === false) {
+    return { ok: false, status: 400, code: "PACKAGE_UNAVAILABLE", message: "الباقة غير متاحة." };
+  }
+  const trialDays = Math.floor(Number(pkg.trialDays || 0));
+  if (!(trialDays > 0) || trialDays > 90) {
+    return { ok: false, status: 400, code: "TRIAL_NOT_AVAILABLE", message: "لا تجربة مجانية متاحة لهذه الباقة." };
+  }
+  const prevSub = await fetchFirestoreDoc(
+    `subscriptions/${encodeURIComponent(user.email)}`, readToken, projectId);
+  if (prevSub?.trialUsedAt) {
+    return { ok: false, status: 409, code: "TRIAL_ALREADY_USED", message: "لقد استخدمت التجربة المجانية من قبل بهذا الحساب." };
+  }
+  const orderId = `trial_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
+  const now = new Date().toISOString();
+  const payload = {
+    ticketCode: newOrderNumber("SFQ-TRIAL"), kind: "trial",
+    userId: user.uid, userEmail: user.email, targetEmail: user.email,
+    packageId, packageName: String(pkg.name || ""), durationDays: trialDays,
+    maxDevices: Math.min(20, Math.max(1, Math.floor(Number(pkg.maxDevices || 5)) || 5)),
+    subtotal: 0, discount: 0, shipping: 0, couponCode: "", total: 0, currency: currencyCfg.baseCurrency, currencySymbol: currencyCfg.baseSymbol,
+    paymentStatus: "unpaid", status: "pending_verification",
+    source: "bridge", createdAt: now, updatedAt: now
+  };
+  const writeToken = (await getServiceAccountToken(env)) || user.token;
+  const written = await createFirestoreDoc("subscription_orders", orderId, payload, writeToken, projectId);
+  if (!written.ok) {
+    return { ok: false, status: 502, code: "ORDER_WRITE_FAILED", message: "تعذر حفظ طلب التجربة؛ حاول لاحقاً." };
+  }
+  await writeAuditLog(env, projectId, user, "subscriptions.trial", { orderId, packageId, trialDays }).catch(() => {});
+  return { ok: true, orderId, ticketCode: payload.ticketCode, durationDays: trialDays, total: 0, shipping: 0 };
+}
+
+async function createCancelAutoRenewOrder(env, projectId, user) {
+  const currencyCfg = await readCurrencyConfig(env, projectId, user.token);
+  const readToken = (await getServiceAccountToken(env)) || user.token;
+  const sub = await fetchFirestoreDoc(
+    `subscriptions/${encodeURIComponent(user.email)}`, readToken, projectId);
+  const orderId = `cancel_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
+  const now = new Date().toISOString();
+  const payload = {
+    ticketCode: newOrderNumber("SFQ-CANCEL"), kind: "cancel_auto_renew",
+    userId: user.uid, userEmail: user.email, targetEmail: user.email,
+    packageId: String(sub?.packageId || ""), packageName: String(sub?.packageName || ""),
+    durationDays: 0, subtotal: 0, discount: 0, shipping: 0, couponCode: "", total: 0,
+    currency: currencyCfg.baseCurrency, currencySymbol: currencyCfg.baseSymbol, paymentStatus: "unpaid", status: "pending_verification",
+    source: "bridge", createdAt: now, updatedAt: now
+  };
+  const writeToken = (await getServiceAccountToken(env)) || user.token;
+  const written = await createFirestoreDoc("subscription_orders", orderId, payload, writeToken, projectId);
+  if (!written.ok) {
+    return { ok: false, status: 502, code: "ORDER_WRITE_FAILED", message: "تعذر حفظ طلب إلغاء التجديد؛ حاول لاحقاً." };
+  }
+  await writeAuditLog(env, projectId, user, "subscriptions.cancel_auto_renew", { orderId }).catch(() => {});
+  return { ok: true, orderId, ticketCode: payload.ticketCode, total: 0, shipping: 0 };
 }
 
 /* ============================================================================
@@ -3223,17 +4630,25 @@ const PAYPAL_API_BASE = {
 };
 const PAYPAL_ORDER_TTL_MS = 2 * 60 * 60 * 1000; // إعادة استخدام محاولة قائمة قبل انتهائها لدى PayPal
 
-function paypalConfig(env) {
+function paypalConfig(env, currencyCfg = null) {
   const clientId = String(env?.PAYPAL_CLIENT_ID || "").trim();
   const clientSecret = String(env?.PAYPAL_CLIENT_SECRET || "").trim();
   const mode = String(env?.PAYPAL_MODE || "sandbox").trim().toLowerCase() === "live" ? "live" : "sandbox";
   const egpPerUsd = Number(env?.PAYPAL_EGP_PER_USD);
+  const cfg = currencyCfg || defaultCurrencyConfig(env);
+  const pp = cfg.methods.paypal;
+  const rate = pp.currency === cfg.baseCurrency ? 1
+    : (Number(pp.rate) > 0 && pp.rateFrom === cfg.baseCurrency && pp.rateTo === pp.currency ? Number(pp.rate) : null);
   return {
     clientId,
     clientSecret,
     mode,
+    currency: pp.currency,
+    baseCurrency: cfg.baseCurrency,
+    rate, rateSource: pp.rateSource || "", rateDate: pp.rateDate || "",
+    currencyConfig: cfg,
     egpPerUsd,
-    configured: Boolean(clientId && clientSecret && Number.isFinite(egpPerUsd) && egpPerUsd > 0 && egpPerUsd < 100000),
+    configured: Boolean(clientId && clientSecret && rate !== null && rate > 0 && rate < 1000000),
     saConfigured: Boolean(env?.FIREBASE_SA_CLIENT_EMAIL && env?.FIREBASE_SA_PRIVATE_KEY),
     returnUrl: safeHttpUrl(env?.PAYPAL_RETURN_URL || "") || `${String(env?.STORE_ORIGIN || DEFAULT_STORE_ORIGIN).replace(/\/+$/, "")}/`,
     cancelUrl: safeHttpUrl(env?.PAYPAL_CANCEL_URL || "") || `${String(env?.STORE_ORIGIN || DEFAULT_STORE_ORIGIN).replace(/\/+$/, "")}/`
@@ -3241,6 +4656,10 @@ function paypalConfig(env) {
 }
 
 // طريقة دفع الطلب: PayPal خلف payments.online، والاستلام خلف payments.cod
+async function resolvePaypalConfig(env, projectId, idToken = null) {
+  const currencyCfg = await readCurrencyConfig(env, projectId, idToken);
+  return paypalConfig(env, currencyCfg);
+}
 async function resolvePaymentMode(env, projectId, user, rawMode) {
   const raw = String(rawMode || "").trim().toLowerCase();
   const online = ["paypal", "paypal_online", "online", "card"].includes(raw);
@@ -3306,21 +4725,42 @@ function paymentError(status, code, message) {
   return { ok: false, httpStatus: status, status, code, message };
 }
 
-// تحويل إجمالي الطلب الخادمي إلى مبلغ شحن PayPal بالدولار (سنتات صحيحة)
+// تحويل إجمالي الطلب الخادمي إلى مبلغ تحصيل PayPal (أصغر وحدة صحيحة).
+// الأولوية: عملة الطلب نفسها إن كانت عملة التحصيل، ثم لقطة سعر الطلب
+// (طلب قديم يُدفع بسعره المحفوظ)، ثم إعداد الكنترول الحالي إن طابق زوج
+// العملتين، ثم PAYPAL_EGP_PER_USD الابتدائي لطلبات EGP القديمة فقط.
 function expectedCharge(order, cfg) {
   const total = money(order.total);
-  const currency = String(order.currency || "EGP").toUpperCase();
+  const currency = currencyCodeClean(order.currency || "EGP") || "EGP";
+  const payCurrency = cfg.currency || "USD";
   if (!(total > 0)) return { error: paymentError(400, "NOTHING_TO_PAY", "إجمالي الطلب صفر؛ لا شيء يُدفع إلكترونياً.") };
-  if (currency === "USD") {
-    const cents = Math.round(total * 100);
-    return { cents, amount: (cents / 100).toFixed(2), currency: "USD", egpTotal: null, fxRate: null };
+  let rate = null, rateSource = "", rateDate = "";
+  if (currency === payCurrency) {
+    rate = 1;
+  } else if (order.fxSnapshot && currencyCodeClean(order.fxSnapshot.baseCurrency) === currency &&
+             currencyCodeClean(order.fxSnapshot.paymentCurrency) === payCurrency &&
+             Number(order.fxSnapshot.rate) > 0) {
+    rate = Number(order.fxSnapshot.rate);
+    rateSource = String(order.fxSnapshot.rateSource || "");
+    rateDate = String(order.fxSnapshot.rateDate || "");
+  } else if (currency === cfg.baseCurrency && Number(cfg.rate) > 0) {
+    rate = Number(cfg.rate); rateSource = cfg.rateSource || ""; rateDate = cfg.rateDate || "";
+  } else if (currency === "EGP" && payCurrency === "USD" && Number(cfg.egpPerUsd) > 0) {
+    rate = Number(cfg.egpPerUsd);
+    rateSource = "PAYPAL_EGP_PER_USD في بيئة الجسر (قيمة ابتدائية لطلب قديم)";
   }
-  if (currency !== "EGP") {
-    return { error: paymentError(400, "CURRENCY_UNSUPPORTED", `عملة الطلب ${currency} غير مدعومة للدفع الإلكتروني حالياً.`) };
+  if (!rate) {
+    return { error: paymentError(400, "CURRENCY_RATE_UNAVAILABLE",
+      `لا سعر تحويل مضبوطاً من ${currency} إلى ${payCurrency}؛ حدّثه من الكنترول ← إدارة العملة.`) };
   }
-  const cents = Math.round((total / cfg.egpPerUsd) * 100);
+  const cents = Math.round((total / rate) * 100);
   if (cents < 1) return { error: paymentError(400, "AMOUNT_TOO_SMALL", "المبلغ بعد التحويل أصغر من الحد الأدنى لدى PayPal.") };
-  return { cents, amount: (cents / 100).toFixed(2), currency: "USD", egpTotal: total, fxRate: cfg.egpPerUsd };
+  return {
+    cents, amount: (cents / 100).toFixed(2), currency: payCurrency,
+    baseTotal: total, baseCurrency: currency,
+    egpTotal: currency === "EGP" && payCurrency !== "EGP" ? total : null,
+    fxRate: rate === 1 ? null : rate, fxSource: rateSource, fxDate: rateDate
+  };
 }
 
 async function loadOwnedOrder(env, projectId, user, kind, orderId, saToken) {
@@ -3337,7 +4777,7 @@ function orderAlreadyPaid(order) {
 }
 
 async function paymentPrereqs(env, projectId) {
-  const cfg = paypalConfig(env);
+  const cfg = await resolvePaypalConfig(env, projectId);
   if (!cfg.configured) {
     return { error: paymentError(503, "PAYMENT_NOT_CONFIGURED", "الدفع الإلكتروني غير مهيأ بعد (أسرار PayPal أو سعر التحويل ناقصة في بيئة الجسر).") };
   }
@@ -3346,6 +4786,12 @@ async function paymentPrereqs(env, projectId) {
     return { error: paymentError(503, "SERVICE_ACCOUNT_REQUIRED", "الدفع الإلكتروني يتطلب سر حساب خدمة Firebase في بيئة الجسر قبل تفعيله.") };
   }
   return { cfg, saToken };
+}
+
+/* سجل تدقيق لكل محاولة دفع: إنشاء/التقاط/تكرار/رفض/مطابقة فاشلة.
+ * لا أسرار ولا بيانات بطاقة هنا أبداً — معرّفات ومبالغ خادمية فقط. */
+async function auditPayment(env, projectId, user, action, detail) {
+  await writeAuditLog(env, projectId, user, action, detail).catch(() => {});
 }
 
 async function createPaypalPayment(env, projectId, user, body) {
@@ -3357,31 +4803,55 @@ async function createPaypalPayment(env, projectId, user, body) {
   const { cfg, saToken } = pre;
 
   const loaded = await loadOwnedOrder(env, projectId, user, kind, orderId, saToken);
-  if (loaded.error) return loaded.error;
+  if (loaded.error) {
+    await auditPayment(env, projectId, user, "payments.create_rejected",
+      { kind, orderId, code: loaded.error.code || "ORDER_LOAD_FAILED" });
+    return loaded.error;
+  }
   const { order } = loaded;
-  if (orderAlreadyPaid(order)) return paymentError(409, "ALREADY_PAID", "هذا الطلب مدفوع بالفعل.");
+  if (orderAlreadyPaid(order)) {
+    await auditPayment(env, projectId, user, "payments.create_rejected", { kind, orderId, code: "ALREADY_PAID" });
+    return paymentError(409, "ALREADY_PAID", "هذا الطلب مدفوع بالفعل.");
+  }
   if (["cancelled", "canceled", "rejected", "refunded"].includes(String(order.status || ""))) {
+    await auditPayment(env, projectId, user, "payments.create_rejected", { kind, orderId, code: "ORDER_NOT_PAYABLE" });
     return paymentError(409, "ORDER_NOT_PAYABLE", "حالة الطلب لا تسمح بالدفع.");
   }
   const charge = expectedCharge(order, cfg);
-  if (charge.error) return charge.error;
+  if (charge.error) {
+    await auditPayment(env, projectId, user, "payments.create_rejected",
+      { kind, orderId, code: charge.error.code || "CHARGE_FAILED" });
+    return charge.error;
+  }
 
   const paymentId = await paymentDocId(kind, orderId);
   const existing = await fetchFirestoreDoc(`payments/${paymentId}`, saToken, projectId);
-  if (existing?.status === "captured") return paymentError(409, "ALREADY_PAID", "هذا الطلب مدفوع بالفعل.");
+  if (existing && existing.userId !== user.uid &&
+      String(existing.userEmail || "").toLowerCase() !== user.email) {
+    await auditPayment(env, projectId, user, "payments.create_rejected",
+      { paymentId, kind, orderId, code: "PAYMENT_NOT_OWNED" });
+    return paymentError(403, "PAYMENT_NOT_OWNED", "محاولة الدفع المسجلة لهذا الطلب ليست لصاحب الحساب.");
+  }
+  if (existing?.status === "captured") {
+    await auditPayment(env, projectId, user, "payments.create_rejected", { paymentId, kind, orderId, code: "ALREADY_PAID" });
+    return paymentError(409, "ALREADY_PAID", "هذا الطلب مدفوع بالفعل.");
+  }
   if (existing?.status === "review_required") {
+    await auditPayment(env, projectId, user, "payments.create_rejected", { paymentId, kind, orderId, code: "PAYMENT_REVIEW_REQUIRED" });
     return paymentError(409, "PAYMENT_REVIEW_REQUIRED", "دفعة سابقة لهذا الطلب تحتاج مراجعة الإدارة قبل أي محاولة جديدة.");
   }
   const existingAge = existing?.createdAt ? Date.now() - Date.parse(String(existing.createdAt)) : Infinity;
   if (
     existing?.status === "created" && existing.paypalOrderId &&
-    existing.amountCents === charge.cents && existingAge < PAYPAL_ORDER_TTL_MS
+    existing.amountCents === charge.cents && existing.currency === charge.currency && existingAge < PAYPAL_ORDER_TTL_MS
   ) {
     // منع تكرار: نفس محاولة الدفع القائمة تُرجع كما هي بلا طلب PayPal جديد
+    await auditPayment(env, projectId, user, "payments.create_duplicate",
+      { paymentId, kind, orderId, paypalOrderId: existing.paypalOrderId, amount: charge.amount, currency: charge.currency });
     return {
       ok: true, httpStatus: 200, duplicate: true, paymentId, kind, orderId,
       paypalOrderId: existing.paypalOrderId, status: "created",
-      amount: charge.amount, currency: charge.currency, egpTotal: charge.egpTotal, fxRate: charge.fxRate, mode: cfg.mode
+      amount: charge.amount, currency: charge.currency, baseTotal: charge.baseTotal, baseCurrency: charge.baseCurrency, egpTotal: charge.egpTotal, fxRate: charge.fxRate, fxSource: charge.fxSource, fxDate: charge.fxDate, mode: cfg.mode
     };
   }
   const attempt = existing?.paypalOrderId ? Number(existing.attempt || 1) + 1 : 1;
@@ -3413,11 +4883,24 @@ async function createPaypalPayment(env, projectId, user, body) {
   });
   const ppOrder = created.json;
   if (!created.ok || !ppOrder?.id) {
+    await auditPayment(env, projectId, user, "payments.create_rejected",
+      { paymentId, kind, orderId, code: "PAYPAL_CREATE_FAILED", httpStatus: created.status || 0 });
     return paymentError(502, "PAYPAL_CREATE_FAILED", "تعذر إنشاء طلب الدفع لدى PayPal؛ حاول لاحقاً أو ادفع عند الاستلام.");
   }
-  const echoed = ppOrder.purchase_units?.[0]?.amount;
-  if (echoed && (echoed.currency_code !== charge.currency || Math.round(parseFloat(echoed.value) * 100) !== charge.cents)) {
-    return paymentError(502, "PAYPAL_AMOUNT_MISMATCH", "مبلغ PayPal لا يطابق مبلغ الطلب الخادمي؛ أُوقفت المحاولة.");
+  // مطابقة صارمة لما أعاده PayPal: المبلغ والعملة وربط الطلب (custom_id/reference)
+  const echoedUnit = ppOrder.purchase_units?.[0] || null;
+  const echoed = echoedUnit?.amount;
+  const echoMatches = echoed &&
+    echoed.currency_code === charge.currency &&
+    Math.round(parseFloat(echoed.value) * 100) === charge.cents &&
+    (!echoedUnit.custom_id || echoedUnit.custom_id === paymentId) &&
+    (!echoedUnit.reference_id || echoedUnit.reference_id === paymentId);
+  if (!echoMatches) {
+    await auditPayment(env, projectId, user, "payments.mismatch",
+      { paymentId, kind, orderId, stage: "create", paypalOrderId: ppOrder.id,
+        expectedAmount: charge.amount, expectedCurrency: charge.currency,
+        echoedAmount: echoed?.value || "", echoedCurrency: echoed?.currency_code || "" });
+    return paymentError(502, "PAYPAL_AMOUNT_MISMATCH", "مبلغ PayPal أو ربطه لا يطابق مبلغ الطلب الخادمي؛ أُوقفت المحاولة.");
   }
 
   const now = new Date().toISOString();
@@ -3425,7 +4908,7 @@ async function createPaypalPayment(env, projectId, user, body) {
     provider: "paypal", kind, orderId, userId: user.uid, userEmail: user.email,
     status: "created", attempt, paypalOrderId: ppOrder.id, paypalCaptureId: "",
     amountCents: charge.cents, amount: charge.amount, currency: charge.currency,
-    egpTotal: charge.egpTotal, fxRate: charge.fxRate, mode: cfg.mode,
+    baseTotal: charge.baseTotal, baseCurrency: charge.baseCurrency, egpTotal: charge.egpTotal, fxRate: charge.fxRate, fxSource: charge.fxSource, fxDate: charge.fxDate, mode: cfg.mode,
     createdAt: now, updatedAt: now, capturedAt: ""
   };
   const written = existing
@@ -3433,14 +4916,18 @@ async function createPaypalPayment(env, projectId, user, body) {
     : await createFirestoreDoc("payments", paymentId, doc, saToken, projectId);
   if (!written.ok) {
     // إعادة المحاولة بنفس PayPal-Request-Id ترجع طلب PayPal نفسه فلا ازدواج
+    await auditPayment(env, projectId, user, "payments.create_rejected",
+      { paymentId, kind, orderId, code: "PAYMENT_RECORD_FAILED", paypalOrderId: ppOrder.id });
     return paymentError(502, "PAYMENT_RECORD_FAILED", "أُنشئ طلب PayPal وتعذر تسجيله؛ أعد المحاولة وسيُستكمل التسجيل نفسه.");
   }
-  await writeAuditLog(env, projectId, user, "payments.create", { paymentId, kind, orderId, amount: charge.amount, currency: charge.currency }).catch(() => {});
+  await auditPayment(env, projectId, user, "payments.create",
+    { paymentId, kind, orderId, paypalOrderId: ppOrder.id, attempt, mode: cfg.mode,
+      amount: charge.amount, currency: charge.currency, baseTotal: charge.baseTotal, baseCurrency: charge.baseCurrency, egpTotal: charge.egpTotal, fxRate: charge.fxRate });
   const approveUrl = (ppOrder.links || []).find((l) => l.rel === "approve" || l.rel === "payer-action")?.href || null;
   return {
     ok: true, httpStatus: 201, duplicate: false, paymentId, kind, orderId,
     paypalOrderId: ppOrder.id, approveUrl, status: "created",
-    amount: charge.amount, currency: charge.currency, egpTotal: charge.egpTotal, fxRate: charge.fxRate, mode: cfg.mode
+    amount: charge.amount, currency: charge.currency, baseTotal: charge.baseTotal, baseCurrency: charge.baseCurrency, egpTotal: charge.egpTotal, fxRate: charge.fxRate, fxSource: charge.fxSource, fxDate: charge.fxDate, mode: cfg.mode
   };
 }
 
@@ -3488,11 +4975,24 @@ async function capturePaypalPayment(env, projectId, user, body) {
 
   const paymentId = await paymentDocId(kind, orderId);
   const payment = await fetchFirestoreDoc(`payments/${paymentId}`, saToken, projectId);
-  if (!payment) return paymentError(404, "PAYMENT_NOT_FOUND", "لا توجد محاولة دفع مسجلة لهذا الطلب.");
+  if (!payment) {
+    await auditPayment(env, projectId, user, "payments.capture_rejected",
+      { paymentId, kind, orderId, paypalOrderId, code: "PAYMENT_NOT_FOUND" });
+    return paymentError(404, "PAYMENT_NOT_FOUND", "لا توجد محاولة دفع مسجلة لهذا الطلب.");
+  }
   if (payment.userId !== user.uid && String(payment.userEmail || "").toLowerCase() !== user.email) {
+    await auditPayment(env, projectId, user, "payments.capture_rejected",
+      { paymentId, kind, orderId, paypalOrderId, code: "PAYMENT_NOT_OWNED" });
     return paymentError(403, "PAYMENT_NOT_OWNED", "هذه الدفعة ليست لصاحب الحساب.");
   }
+  if (payment.kind && payment.kind !== kind) {
+    await auditPayment(env, projectId, user, "payments.capture_rejected",
+      { paymentId, kind, orderId, paypalOrderId, code: "PAYMENT_KIND_MISMATCH" });
+    return paymentError(409, "PAYMENT_KIND_MISMATCH", "نوع الدفعة المسجلة لا يطابق نوع الطلب.");
+  }
   if (payment.paypalOrderId !== paypalOrderId) {
+    await auditPayment(env, projectId, user, "payments.capture_rejected",
+      { paymentId, kind, orderId, paypalOrderId, code: "PAYMENT_ORDER_MISMATCH" });
     return paymentError(409, "PAYMENT_ORDER_MISMATCH", "رقم طلب PayPal لا يطابق محاولة الدفع المسجلة لهذا الطلب.");
   }
   if (payment.status === "captured") {
@@ -3514,6 +5014,8 @@ async function capturePaypalPayment(env, projectId, user, body) {
         }
       }
     }
+    await auditPayment(env, projectId, user, "payments.capture_duplicate",
+      { paymentId, kind, orderId, paypalOrderId, amount: payment.amount, currency: payment.currency });
     return {
       ok: true, httpStatus: 200, duplicate: true, paymentId, kind, orderId,
       status: "paid", paypalCaptureId: payment.paypalCaptureId || null,
@@ -3521,13 +5023,38 @@ async function capturePaypalPayment(env, projectId, user, body) {
     };
   }
   if (payment.status === "review_required") {
+    await auditPayment(env, projectId, user, "payments.capture_rejected",
+      { paymentId, kind, orderId, paypalOrderId, code: "PAYMENT_REVIEW_REQUIRED" });
     return paymentError(409, "PAYMENT_REVIEW_REQUIRED", "هذه الدفعة تحتاج مراجعة الإدارة.");
   }
 
   const loaded = await loadOwnedOrder(env, projectId, user, kind, orderId, saToken);
-  if (loaded.error) return loaded.error;
+  if (loaded.error) {
+    await auditPayment(env, projectId, user, "payments.capture_rejected",
+      { paymentId, kind, orderId, paypalOrderId, code: loaded.error.code || "ORDER_LOAD_FAILED" });
+    return loaded.error;
+  }
   const { order, collection } = loaded;
-  if (orderAlreadyPaid(order)) return paymentError(409, "ALREADY_PAID", "هذا الطلب مدفوع بالفعل.");
+  if (orderAlreadyPaid(order)) {
+    await auditPayment(env, projectId, user, "payments.capture_rejected",
+      { paymentId, kind, orderId, paypalOrderId, code: "ALREADY_PAID" });
+    return paymentError(409, "ALREADY_PAID", "هذا الطلب مدفوع بالفعل.");
+  }
+  // إجمالي الطلب الحالي يجب أن يساوي ما سُجّل عند إنشاء الدفعة؛ أي تعديل
+  // لاحق على الطلب (تلاعب/تحرير إداري) يوقف الاعتماد قبل الالتقاط نفسه.
+  const orderTotalNow = money(order.total);
+  const recordedEgp = payment.egpTotal === null || payment.egpTotal === undefined
+    ? null : money(payment.egpTotal);
+  if (recordedEgp !== null && recordedEgp !== orderTotalNow) {
+    await patchFirestoreDoc(`payments/${paymentId}`, {
+      status: "review_required", updatedAt: new Date().toISOString()
+    }, saToken, projectId).catch(() => false);
+    await auditPayment(env, projectId, user, "payments.mismatch",
+      { paymentId, kind, orderId, paypalOrderId, stage: "pre_capture",
+        recordedEgpTotal: recordedEgp, orderTotal: orderTotalNow });
+    return paymentError(409, "ORDER_TOTAL_CHANGED",
+      "تغيّر إجمالي الطلب بعد بدء الدفع؛ أُحيلت الدفعة لمراجعة الإدارة ولم يُلتقط أي مبلغ.");
+  }
 
   let res = await paypalApi(cfg, `/v2/checkout/orders/${encodeURIComponent(paypalOrderId)}/capture`, {
     method: "POST",
@@ -3540,6 +5067,8 @@ async function capturePaypalPayment(env, projectId, user, body) {
     const details = await paypalApi(cfg, `/v2/checkout/orders/${encodeURIComponent(paypalOrderId)}`);
     ({ unit, capture } = extractPaypalCapture(details.json));
     if (!capture) {
+      await auditPayment(env, projectId, user, "payments.capture_rejected",
+        { paymentId, kind, orderId, paypalOrderId, code: "PAYPAL_CAPTURE_FAILED", httpStatus: res.status || 0 });
       return paymentError(502, "PAYPAL_CAPTURE_FAILED", "تعذر تأكيد الدفع لدى PayPal؛ لم يُوسم الطلب مدفوعاً.");
     }
   }
@@ -3547,19 +5076,27 @@ async function capturePaypalPayment(env, projectId, user, body) {
     await patchFirestoreDoc(`payments/${paymentId}`, {
       status: "capture_pending", paypalCaptureId: capture.id || "", updatedAt: new Date().toISOString()
     }, saToken, projectId).catch(() => false);
+    await auditPayment(env, projectId, user, "payments.capture_rejected",
+      { paymentId, kind, orderId, paypalOrderId, code: "CAPTURE_NOT_COMPLETED", captureStatus: capture.status || "" });
     return paymentError(409, "CAPTURE_NOT_COMPLETED", `حالة الالتقاط لدى PayPal: ${capture.status || "غير معروفة"}؛ لم يُوسم الطلب مدفوعاً بعد.`);
   }
   // تحقق صارم: الربط والمبلغ والعملة مقابل المتوقع الخادمي المسجل عند الإنشاء
   const capturedCents = Math.round(parseFloat(capture.amount?.value) * 100);
   const matches =
     unit?.custom_id === paymentId &&
+    (!unit?.reference_id || unit.reference_id === paymentId) &&
     capture.amount?.currency_code === payment.currency &&
     capturedCents === Number(payment.amountCents);
   if (!matches) {
     await patchFirestoreDoc(`payments/${paymentId}`, {
       status: "review_required", paypalCaptureId: capture.id || "", updatedAt: new Date().toISOString()
     }, saToken, projectId).catch(() => false);
-    await writeAuditLog(env, projectId, user, "payments.mismatch", { paymentId, kind, orderId }).catch(() => {});
+    await auditPayment(env, projectId, user, "payments.mismatch",
+      { paymentId, kind, orderId, paypalOrderId, stage: "capture",
+        paypalCaptureId: capture.id || "",
+        expectedAmount: payment.amount, expectedCurrency: payment.currency,
+        capturedAmount: capture.amount?.value || "", capturedCurrency: capture.amount?.currency_code || "",
+        customIdMatches: unit?.custom_id === paymentId });
     return paymentError(409, "AMOUNT_MISMATCH", "مبلغ الالتقاط أو عملته لا يطابق الطلب؛ أُحيلت الدفعة لمراجعة الإدارة ولم يُوسم الطلب مدفوعاً.");
   }
 
@@ -3595,7 +5132,9 @@ async function capturePaypalPayment(env, projectId, user, body) {
       await patchFirestoreDoc(`payments/${paymentId}`, {
         status: "review_required", paypalCaptureId: capture.id || "", updatedAt: now
       }, saToken, projectId).catch(() => false);
-      return paymentError(409, "SUBSCRIPTION_ACTIVATION_REVIEW",
+      await auditPayment(env, projectId, user, "payments.capture_rejected",
+      { paymentId, kind, orderId, paypalOrderId, code: "SUBSCRIPTION_ACTIVATION_REVIEW", paypalCaptureId: capture.id || "" });
+    return paymentError(409, "SUBSCRIPTION_ACTIVATION_REVIEW",
         "تم الالتقاط لكن مدة الباقة/البريد في الطلب غير صالحين للتفعيل الآلي؛ أُحيلت للإدارة ولم يُفعَّل اشتراك دائم.");
     }
     writes.push({
@@ -3609,13 +5148,17 @@ async function capturePaypalPayment(env, projectId, user, body) {
   const committed = await firestoreCommit(writes, saToken, projectId);
   if (!committed.ok) {
     // الالتقاط تم لدى PayPal؛ إعادة التأكيد آمنة وستسجل النتيجة نفسها
+    await auditPayment(env, projectId, user, "payments.capture_rejected",
+      { paymentId, kind, orderId, paypalOrderId, code: "PAYMENT_RECORD_FAILED", paypalCaptureId: capture.id || "" });
     return paymentError(502, "PAYMENT_RECORD_FAILED", "تم الالتقاط لدى PayPal وتعذر التسجيل؛ أعد التأكيد ولن يُخصم مبلغ ثانٍ.");
   }
-  await writeAuditLog(env, projectId, user, "payments.capture", { paymentId, kind, orderId, amount: payment.amount, currency: payment.currency }).catch(() => {});
+  await auditPayment(env, projectId, user, "payments.capture",
+    { paymentId, kind, orderId, paypalOrderId, paypalCaptureId: capture.id || "", mode: cfg.mode,
+      amount: payment.amount, currency: payment.currency, baseTotal: payment.baseTotal ?? payment.egpTotal ?? null, baseCurrency: payment.baseCurrency || (payment.egpTotal ? "EGP" : payment.currency), egpTotal: payment.egpTotal ?? null });
   return {
     ok: true, httpStatus: 200, duplicate: false, paymentId, kind, orderId,
     status: "paid", paypalCaptureId: capture.id || null,
-    amount: payment.amount, currency: payment.currency, egpTotal: payment.egpTotal ?? null
+    amount: payment.amount, currency: payment.currency, baseTotal: payment.baseTotal ?? payment.egpTotal ?? null, baseCurrency: payment.baseCurrency || (payment.egpTotal ? "EGP" : payment.currency), egpTotal: payment.egpTotal ?? null
   };
 }
 
@@ -3671,13 +5214,16 @@ async function issueInvoice(env, projectId, user, kind, orderId, bucket, opts = 
 }
 
 const OFFICIAL_SUPPORT_EMAIL = "info@safaqatkitabiya.com";
-const CURRENCY_LABELS = { EGP: "جنيه مصري", SAR: "ر.س", USD: "دولار أمريكي", YER: "ريال يمني", AED: "درهم إماراتي" };
+const CURRENCY_LABELS = Object.fromEntries(Object.entries(STORE_CURRENCIES).map(([k, v]) => [k, v.label]));
 function currencyCodeOf(order) {
   const c = String(order?.currency || order?.currencyCode || "").trim().toUpperCase();
   if (CURRENCY_LABELS[c]) return c;
   if (/جنيه|EGP/i.test(c)) return "EGP";
   if (/ر\.س|ريال سعودي|SAR/i.test(c)) return "SAR";
-  return "EGP";
+  if (/ر\.ي|ريال يمني|YER/i.test(c)) return "YER";
+  if (/د\.إ|درهم|AED/i.test(c)) return "AED";
+  if (/\$|دولار|USD/i.test(c)) return "USD";
+  return "EGP"; // طلبات قديمة بلا عملة محفوظة كانت بالجنيه
 }
 function currencyLabel(code) { return CURRENCY_LABELS[code] || code || CURRENCY_LABELS.EGP; }
 function invoiceNumberOf(order, orderId) {
@@ -3717,7 +5263,8 @@ function buildInvoiceData(kind, orderId, order, profile, customerEmail) {
       }];
   const subtotal = money(order.subtotal ?? items.reduce((s, i) => s + i.unitPrice * i.qty, 0));
   const discount = money(order.discount || 0);
-  const total = money(order.total ?? Math.max(0, subtotal - discount));
+  const shipping = money(order.shipping || 0);
+  const total = money(order.total ?? Math.max(0, subtotal - discount) + shipping);
   return {
     kind, orderId,
     number: invoiceNumberOf(order, orderId),
@@ -3730,7 +5277,7 @@ function buildInvoiceData(kind, orderId, order, profile, customerEmail) {
     customerAddress: String(customer.address || order.location?.address || ""),
     registeredAt: isoDate(profile?.createdAt) || "",
     accountUid: String(order.userId || profile?.uid || ""),
-    items, subtotal, discount, total,
+    items, subtotal, discount, shipping, total,
     couponCode: String(order.couponCode || ""),
     status: String(order.status || "")
   };
@@ -6275,6 +7822,7 @@ function buildInvoicePdf(inv) {
   ops.push(`0.85 0.85 0.85 RG 1 w ${M} ${y + 14} m ${W - M} ${y + 14} l S`);
   row(`المجموع الفرعي (${currencyLabel(inv.currency)})`, inv.subtotal.toFixed(2));
   if (inv.discount > 0) row("الخصم", "-" + inv.discount.toFixed(2) + (inv.couponCode ? ` (${inv.couponCode})` : ""));
+  row("الشحن", money(inv.shipping || 0).toFixed(2));
   newPageIfNeeded(30);
   text(`الإجمالي المستحق (${currencyLabel(inv.currency)})`, W - M, 14, "right", brand);
   text(inv.total.toFixed(2), M, 14, "left", brand);
@@ -6376,5 +7924,12 @@ export const __test = {
   retryInternalAlertLog, internalAlertContent, kontrolOrderUrl, recordInvoiceDelivery,
   dispatchNotificationWhatsApp, providerConfigSummary, PROVIDER_SECRET_FIELDS,
   buildMerchantXml, buildCatalogCsv, feedItemFromBook, sanitizePreviewSettings, buildSeoPage,
-  cleanText, escapeXml, deriveAuthorsFromBooks, loadQuotes, FALLBACK_QUOTES
+  singleCouponCode, couponEligibleAmount, couponDiscountAmount, couponPerCustomerLimit, shippingConfig,
+  seoHtmlPage, parseBundleIds, bundleBookIds, isActiveBundle, bundlePricing, bundleAvailability,
+  buildBundlePage, buildBundleSvg, buildSeoSectionPage, slugifySeo, catalogFallbackDoc,
+  cleanText, escapeXml, deriveAuthorsFromBooks, loadQuotes, FALLBACK_QUOTES,
+  STORE_CURRENCIES, PAYPAL_CURRENCIES, defaultCurrencyConfig, sanitizeCurrencyConfig,
+  publicCurrencyConfig, canManageCurrency, convertPrice, roundConverted,
+  normalizeCurrencyRequest, computeCurrencyPreview, currencyPreviewHash,
+  readCurrencyConfig, expectedCharge, paypalConfig, feedPrice
 };

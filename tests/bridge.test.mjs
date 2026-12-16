@@ -150,6 +150,13 @@ globalThis.fetch = async (input, init = {}) => {
       const [col, id] = [p.slice(0, p.indexOf("/")), p.slice(p.indexOf("/") + 1)];
       db[col] = db[col] || {};
       db[col][id] = { ...(db[col][id] || {}), ...fromFs(w.update.fields) };
+      // تحويلات Firestore الذرية (increment) كما يطبقها الخادم الحقيقي
+      for (const t of w.updateTransforms || []) {
+        if (t.increment) {
+          const inc = Number(t.increment.integerValue ?? t.increment.doubleValue ?? 0);
+          db[col][id][t.fieldPath] = Number(db[col][id][t.fieldPath] || 0) + inc;
+        }
+      }
     }
     return Response.json({});
   }
@@ -276,9 +283,11 @@ test("طلب خادمي: لا ضيف، لا بريد غير موثّق، سعر 
   assert.equal(data.invoice.status, "queued_provider");
   assert.ok(db.coupon_redemptions["SAVE10_u1"]);
   assert.equal(db.coupons.SAVE10.usedCount, 1);
-  // إعادة استخدام الكوبون من نفس العميل تفشل ذرّياً
+  // إعادة استخدام الكوبون من نفس العميل تُرفض برسالة واضحة (حد لكل عميل = 1)
   const again = await call("/orders/create", json(cust, body));
-  assert.equal(again.status, 502);
+  assert.equal(again.status, 409);
+  assert.equal((await again.json()).code, "COUPON_PER_CUSTOMER_LIMIT");
+  assert.equal(data.shipping, 0); // لا رسم شحن مخترع: 0 صراحة
   // مخزون
   const oos = await call("/orders/create", json(cust, { items: [{ bookId: "b1", qty: 99 }], customer: body.customer }));
   assert.equal(oos.status, 409);
@@ -739,4 +748,138 @@ test("هوية البريد: شعار دائم ومرسل مؤسسي وReply-To"
   // قالب الشعار يُبنى في مسار إرسال واحد لكل المزودين (فاتورة وتحديثات)
   assert.match(src, /buildBrandedEmailHtml\(msg\.subject, msg\.body, msg\.cta \|\| null\)/);
   assert.match(src, /dispatchNotificationEmail\(env, null, \{/);
+});
+
+test("كوبونات: سقف وفئة/فرع وبداية وانتهاء وحد عميل ومنع جمع وشحن خادمي", async () => {
+  const cust9 = token("u9", "nine@example.com");
+  db.books.b3 = { title: "كتاب فئة أولى", paperPrice: 100, paperStock: 9, published: true, categoryId: "cat1", category: "روايات", branchId: "br1", branchName: "فرع أول" };
+  db.books.b4 = { title: "كتاب فئة ثانية", paperPrice: 100, paperStock: 9, published: true, categoryId: "cat2", category: "تاريخ", branchId: "br2", branchName: "فرع ثانٍ" };
+  db.bundles = { bnd1: { title: "باكج اختبار", bundlePrice: 150, bookIds: ["b3", "b4"], active: true } };
+  const customer = { name: "عميل", phone: "01001234567", address: "القاهرة" };
+  const future = new Date(Date.now() + 864e5).toISOString();
+  const past = new Date(Date.now() - 864e5).toISOString();
+  Object.assign(db.coupons, {
+    CAP50: { type: "percent", value: 50, maxDiscount: 30, scope: "all", active: true, usedCount: 0, perCustomerLimit: 2 },
+    CAT10: { type: "percent", value: 10, scope: "categories", categoryIds: ["cat1"], active: true, usedCount: 0 },
+    BR10: { type: "fixed", value: 10, scope: "branches", branchIds: ["br2"], active: true, usedCount: 0 },
+    SOON: { type: "percent", value: 10, scope: "all", active: true, usedCount: 0, startsAt: future },
+    GONE: { type: "percent", value: 10, scope: "all", active: true, usedCount: 0, expiresAt: past }
+  });
+
+  // سقف الخصم: 50% من 200 = 100 تُقص عند 30؛ مبلغ/شحن العميل يُتجاهلان
+  const capBody = { items: [{ bookId: "b3", qty: 2, unitPrice: 1 }], couponCode: "CAP50",
+    total: 1, discount: 999, shipping: 999, customer };
+  const cap1 = await (await call("/orders/create",
+    { ...json(cust9, capBody), headers: { ...auth(cust9), "Content-Type": "application/json", "Idempotency-Key": "cap-order-1" } })).json();
+  assert.equal(cap1.subtotal, 200);
+  assert.equal(cap1.discount, 30);
+  assert.equal(cap1.shipping, 0);
+  assert.equal(cap1.total, 170);
+  // سجل استخدام غني
+  const redemption = db.coupon_redemptions["CAP50_u9"];
+  assert.equal(redemption.discount, 30);
+  assert.equal(redemption.orderId, cap1.orderId);
+  assert.equal(redemption.userEmail, "nine@example.com");
+  assert.ok(redemption.redeemedAt);
+  assert.equal(db.coupons.CAP50.usedCount, 1);
+
+  // تكرار بنفس مفتاح عدم التكرار: نفس الطلب بلا استهلاك كوبون ثانٍ
+  const dup = await (await call("/orders/create",
+    { ...json(cust9, capBody), headers: { ...auth(cust9), "Content-Type": "application/json", "Idempotency-Key": "cap-order-1" } })).json();
+  assert.equal(dup.duplicate, true);
+  assert.equal(dup.orderId, cap1.orderId);
+  assert.equal(db.coupons.CAP50.usedCount, 1);
+
+  // حد لكل عميل = 2: ثانية تنجح وثالثة تُرفض برسالة واضحة
+  assert.equal((await call("/orders/create", json(cust9, capBody))).status, 201);
+  const third = await call("/orders/create", json(cust9, capBody));
+  assert.equal(third.status, 409);
+  assert.equal((await third.json()).code, "COUPON_PER_CUSTOMER_LIMIT");
+
+  // فئة: الخصم على كتب الفئة فقط (100 من 200)؛ فرع لا يطابق يُرفض
+  const cat = await (await call("/orders/create", json(cust9, {
+    items: [{ bookId: "b3", qty: 1 }, { bookId: "b4", qty: 1 }], couponCode: "CAT10", customer }))).json();
+  assert.equal(cat.discount, 10);
+  const brMiss = await call("/orders/create", json(cust9, {
+    items: [{ bookId: "b3", qty: 1 }], couponCode: "BR10", customer }));
+  assert.equal(brMiss.status, 400);
+  assert.equal((await brMiss.json()).code, "COUPON_SCOPE");
+  const brHit = await (await call("/orders/create", json(cust9, {
+    items: [{ bookId: "b4", qty: 1 }], couponCode: "BR10", customer }))).json();
+  assert.equal(brHit.discount, 10);
+
+  // بداية مستقبلية وانتهاء ومنع جمع أكثر من كوبون
+  const soon = await call("/orders/create", json(cust9, { items: [{ bookId: "b3", qty: 1 }], couponCode: "SOON", customer }));
+  assert.equal((await soon.json()).code, "COUPON_NOT_STARTED");
+  const gone = await call("/orders/create", json(cust9, { items: [{ bookId: "b3", qty: 1 }], couponCode: "GONE", customer }));
+  assert.equal((await gone.json()).code, "COUPON_EXPIRED");
+  const stacked = await call("/orders/create", json(cust9, {
+    items: [{ bookId: "b3", qty: 1 }], couponCodes: ["CAT10", "BR10"], customer }));
+  assert.equal(stacked.status, 400);
+  assert.equal((await stacked.json()).code, "COUPON_STACKING_NOT_ALLOWED");
+
+  // شحن خادمي من إعداد المطور فقط + باكج بسعر خادمي
+  const shipEnv = { ...env, SHIPPING_FLAT_EGP: "30" };
+  const shipped = await (await call("/orders/create", json(cust9, {
+    items: [{ bookId: "bnd1", type: "bundle", qty: 1, unitPrice: 1 }], shipping: 0, customer }), shipEnv)).json();
+  assert.equal(shipped.subtotal, 150);
+  assert.equal(shipped.shipping, 30);
+  assert.equal(shipped.total, 180);
+  const pubCfg = await (await call("/payments/config", {}, shipEnv)).json();
+  assert.deepEqual(pubCfg.shipping, { flat: 30, flatEgp: 30, currency: "EGP", configured: true });
+});
+
+test("PayPal: إعداد مطور بلا سر، تدقيق كامل، وتغيّر إجمالي الطلب يوقف الالتقاط", async () => {
+  const cust9 = token("u9", "nine@example.com");
+  // نقطة إعداد المطور: العميل ممنوع، والمطور يرى القيم غير السرية فقط
+  assert.equal((await call("/admin/payments/config", { headers: auth(cust9) }, payEnv)).status, 403);
+  const devCfgRes = await call("/admin/payments/config", { headers: auth(dev) }, payEnv);
+  assert.equal(devCfgRes.status, 200);
+  const devCfgText = await devCfgRes.text();
+  assert.doesNotMatch(devCfgText, /mock-client-secret/);
+  const devCfg = JSON.parse(devCfgText);
+  assert.equal(devCfg.egpPerUsd, 50);
+  assert.equal(devCfg.mode, "sandbox");
+  assert.equal(devCfg.shippingFlatEgp, 0);
+  assert.equal(devCfg.shippingConfigured, false);
+  assert.match(devCfg.howToChange, /PAYPAL_EGP_PER_USD/);
+  assert.match(devCfg.howToChange, /SHIPPING_FLAT_EGP/);
+
+  assert.equal((await call("/admin/features", json(dev, { key: "payments.online", on: true }))).status, 200);
+  const customer = { name: "عميل", phone: "01001234567", address: "القاهرة" };
+  const order = await (await call("/orders/create", json(cust9, {
+    items: [{ bookId: "b1", qty: 1 }], paymentMode: "paypal", customer }))).json();
+  const created = await (await call("/payments/paypal/create",
+    json(cust9, { kind: "order", orderId: order.orderId, amount: 0.01 }), payEnv)).json();
+  assert.equal(created.amount, "2.00"); // 100 جنيه / 50، مبلغ العميل متجاهَل
+
+  // تلاعب بإجمالي الطلب بعد إنشاء الدفعة: الالتقاط يُرفض قبل أي خصم
+  db.orders[order.orderId].total = 1;
+  const tampered = await call("/payments/paypal/capture",
+    json(cust9, { kind: "order", orderId: order.orderId, paypalOrderId: created.paypalOrderId }), payEnv);
+  assert.equal(tampered.status, 409);
+  assert.equal((await tampered.json()).code, "ORDER_TOTAL_CHANGED");
+  assert.notEqual(db.orders[order.orderId].paymentStatus, "paid");
+  db.orders[order.orderId].total = 100;
+
+  const actions = Object.values(db.audit_logs).map((a) => a.action);
+  for (const expected of ["payments.create", "payments.mismatch", "payments.capture"]) {
+    assert.ok(actions.includes(expected), `سجل تدقيق ${expected}`);
+  }
+  // إطفاء المفتاح يعيد الحالة الافتراضية: لا دفع عام
+  assert.equal((await call("/admin/features", json(dev, { key: "payments.online", on: false }))).status, 200);
+});
+
+test("تجربة وإلغاء تجديد خادميان: المدة من الباقة لا العميل", async () => {
+  db.packages.p1.trialDays = 7;
+  const cust8 = token("u8", "eight@example.com");
+  const trial = await (await call("/subscriptions/trial",
+    json(cust8, { packageId: "p1", durationDays: 999, total: 500 }))).json();
+  assert.equal(trial.durationDays, 7);
+  assert.equal(trial.total, 0);
+  assert.equal(trial.shipping, 0);
+  assert.equal(db.subscription_orders[trial.orderId].kind, "trial");
+  const cancel = await (await call("/subscriptions/cancel-auto-renew", json(cust8, { total: 500 }))).json();
+  assert.equal(cancel.total, 0);
+  assert.equal(db.subscription_orders[cancel.orderId].kind, "cancel_auto_renew");
 });

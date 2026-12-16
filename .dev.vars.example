@@ -8,7 +8,10 @@ FIREBASE_SA_PRIVATE_KEY=
 PAYPAL_CLIENT_ID=
 PAYPAL_CLIENT_SECRET=
 PAYPAL_MODE=sandbox
+# قيمة ابتدائية فقط إن غاب إعداد عملة الكنترول (إعداد الكنترول يغلب دائماً)
 PAYPAL_EGP_PER_USD=
+# قيمة ابتدائية فقط لشحن الورقي إن غاب إعداد عملة الكنترول
+SHIPPING_FLAT_EGP=
 PAYPAL_RETURN_URL=
 PAYPAL_CANCEL_URL=
 
