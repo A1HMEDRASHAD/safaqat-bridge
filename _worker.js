@@ -296,7 +296,7 @@ export default {
       /* =====================================================================
        * 1ج. إشعارات تطبيق «صاد» FCM + فحص تحديث التطبيق (v3.11)
        * =================================================================== */
-      if (pathname === "/app/update" || pathname.startsWith("/app/notifications")) {
+      if (pathname === "/app/update" || pathname === "/app/releases" || pathname.startsWith("/app/notifications")) {
         const appRes = await handleAppRoute(request, env, projectId, bucket, url, pathname, corsHeaders);
         if (appRes) return appRes;
       }
@@ -4130,6 +4130,14 @@ async function handleAppRoute(request, env, projectId, bucket, url, pathname, co
   /* فحص تحديث التطبيق: عام، من app_releases (الأحدث النشط برقم البناء) */
   if (pathname === "/app/update" && (method === "GET" || method === "HEAD")) {
     const releases = await listFirestoreCollection("app_releases", projectId, null, 200).catch(() => []);
+    // بذرة إصدار منشورة بالكود (SAAD 1.1.0): تعمل حتى لو فرغت
+    // app_releases أو تعذّرت قراءتها؛ أي إصدار أحدث في القاعدة يغلبها.
+    releases.push({
+      id: "seed-saad-1.1.0-b2", versionName: "1.1.0", versionCode: 2, active: true,
+      apkUrl: "https://github.com/A1HMEDRASHAD/safaqat-app/releases/download/v1.1.0-b2/SAAD-v1.1.0.apk",
+      changelog: "حماية القراءة من التصوير والنسخ، إشعارات الكتب الجديدة، حد الأجهزة، مزامنة التقدم والمفضلة، وتحسين البحث والبودكاست.",
+      mandatory: false, createdAt: "2026-12-17T02:11:00+03:00"
+    });
     const valid = releases
       .filter((r) => r.active !== false && Number.isInteger(Number(r.versionCode)) && Number(r.versionCode) > 0 &&
         httpsUrlOrEmpty(r.apkUrl || r.downloadUrl || r.url))
@@ -4161,6 +4169,39 @@ async function handleAppRoute(request, env, projectId, bucket, url, pathname, co
       changelog: latest?.changelog || "",
       mandatory: latest?.mandatory || false
     }, 200, { ...corsHeaders, "Cache-Control": "public, max-age=60" });
+  }
+
+  /* نشر إصدار تطبيق: مطور فقط، يُكتب في app_releases بحساب الخدمة */
+  if (pathname === "/app/releases" && method === "POST") {
+    const user = await requireFirebaseUser(request, projectId);
+    if (!user) return jsonResponse({ ok: false, message: "غير مصرح." }, 401, corsHeaders);
+    const roleInfo = await resolveUserRole(user, projectId);
+    if (!roleInfo.isDeveloper) {
+      return jsonResponse({ ok: false, message: "نشر إصدارات التطبيق للمطور فقط." }, 403, corsHeaders);
+    }
+    const body = await request.json().catch(() => ({}));
+    const versionName = String(body.versionName || "").trim().slice(0, 40);
+    const versionCode = Number(body.versionCode);
+    const apkUrl = httpsUrlOrEmpty(body.apkUrl || body.downloadUrl || body.url);
+    if (!versionName || !Number.isInteger(versionCode) || versionCode < 1 || !apkUrl) {
+      return jsonResponse({ ok: false, message: "بيانات إصدار ناقصة: versionName وversionCode موجب ورابط APK https." }, 400, corsHeaders);
+    }
+    const saToken = await getServiceAccountToken(env);
+    if (!saToken) return jsonResponse({ ok: false, message: "سر حساب الخدمة غير مهيأ في الجسر." }, 503, corsHeaders);
+    const docId = `saad-${versionName}-b${versionCode}`.replace(/[^A-Za-z0-9._-]/g, "-");
+    const data = {
+      versionName, versionCode, apkUrl,
+      apkKey: String(body.apkKey || "").slice(0, 300),
+      changelog: String(body.changelog || "").slice(0, 2000),
+      mandatory: body.mandatory === true, active: true,
+      createdAt: new Date().toISOString(), publishedBy: user.email
+    };
+    let written = await createFirestoreDoc("app_releases", docId, data, saToken, projectId);
+    if (written.exists) {
+      written = { ok: await patchFirestoreDoc(`app_releases/${docId}`, data, saToken, projectId) };
+    }
+    if (!written.ok) return jsonResponse({ ok: false, message: "تعذر كتابة الإصدار في قاعدة البيانات." }, 502, corsHeaders);
+    return jsonResponse({ ok: true, id: docId, ...data }, 200, noStore);
   }
 
   const isBroadcast = pathname === "/app/notifications/broadcast" && method === "POST";
