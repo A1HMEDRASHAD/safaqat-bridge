@@ -687,24 +687,46 @@ export default {
 
       // كتالوج خفيف كامل (بحث/فهرسة): حقول بيضاء فقط، بلا مفاتيح ملفات أو بريد مؤلفين
       if (pathname === "/catalog/books.json" && request.method === "GET") {
-        const books = await listFirestoreCollection("books", projectId, null);
+        const [books, authors] = await Promise.all([
+          listFirestoreCollection("books", projectId, null),
+          listFirestoreCollection("authors", projectId, null).catch(() => [])
+        ]);
+        // توثيق المؤلف فقط (بلا بريد): isVerified أو حساب مرتبط
+        const authorMeta = new Map(authors.filter((a) => a.published !== false && a.hidden !== true).map((a) => [a.id, {
+          name: String(a.name || ""),
+          verified: a.isVerified === true || Boolean(a.linkedEmail),
+          url: `${storeOrigin}/?p=author&id=${encodeURIComponent(a.id)}`
+        }]));
         const items = books
           .filter((b) => b.published !== false)
-          .map((b) => ({
+          .map((b) => {
+            const am = b.authorId ? authorMeta.get(b.authorId) : null;
+            return {
             id: b.id,
             title: String(b.title || ""),
             authorId: b.authorId || null,
-            authorName: String(b.authorName || b.author || ""),
+            authorName: String(b.authorName || b.author || am?.name || ""),
+            authorVerified: am ? am.verified : false,
+            authorUrl: am ? am.url : "",
             category: String(b.category || b.categoryName || ""),
+            branch: String(b.branch || b.subcategory || ""),
+            description: String(b.description || b.synopsis || b.summary || "").replace(/\s+/g, " ").slice(0, 600),
             tags: Array.isArray(b.tags) ? b.tags.map(String).slice(0, 20) : [],
+            availability: ["both", "paper_only", "ebook_only"].includes(b.availability) ? b.availability : "",
+            isFree: b.isFree === true || Number(b.paperPrice || 0) === 0,
+            isFeatured: b.isFeatured === true || b.featured === true,
+            pages: Number(b.pages || b.pageCount || 0) || 0,
+            publishYear: Number(b.publishYear || b.year || 0) || 0,
+            rating: Number(b.rating || 0) || 0,
             paperPrice: Number(b.paperPrice || 0),
             oldPaperPrice: Number(b.oldPaperPrice || 0),
             cover: safeHttpUrl(b.coverUrl || b.cover || b.imageUrl || b.image || ""),
             url: `${storeOrigin}/?p=book&id=${encodeURIComponent(b.id)}`,
             updatedAt: isoDate(b.updatedAt || b.createdAt)
-          }));
+            };
+          });
         return jsonResponse(
-          { ok: true, count: items.length, books: items },
+          { ok: true, count: items.length, authorsCount: authorMeta.size, verifiedAuthorsCount: [...authorMeta.values()].filter((a) => a.verified).length, books: items },
           200,
           { ...corsHeaders, "Cache-Control": "public, max-age=900, s-maxage=900" }
         );
