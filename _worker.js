@@ -168,10 +168,14 @@ export default {
         const body = await request.json().catch(() => ({}));
         const profile = await fetchFirestoreDoc(`users/${encodeURIComponent(sessionUser.uid)}`, sessionUser.token, projectId).catch(() => null);
         const ap = (profile && profile.assistantPrefs) || {};
-        const persona = body.persona === "rawi" || body.persona === "mai" ? body.persona : (ap.persona === "rawi" ? "rawi" : "mai");
-        const sid = crypto.randomUUID().replace(/-/g, "");
+        const apAt = Number(ap.personaUpdatedAt || 0);
+        const bodyAt = Number(body.personaUpdatedAt || 0);
+        const persona = (body.persona === "rawi" || body.persona === "mai") && bodyAt >= apAt
+          ? body.persona : (ap.persona === "rawi" ? "rawi" : "mai");
+        const personaUpdatedAt = Math.max(apAt, bodyAt);
+        const sid = cm && !cm[1].includes(".") ? cm[1] : crypto.randomUUID().replace(/-/g, "");
         const rec = { uid: sessionUser.uid, email: sessionUser.email, name: sessionUser.name || "", photo: sessionUser.photo || "",
-          persona, visible: body.visible !== false && ap.visible !== false, exp: Date.now() + 30 * 24 * 3600 * 1000 };
+          persona, personaUpdatedAt, visible: body.visible !== false && ap.visible !== false, exp: Date.now() + 30 * 24 * 3600 * 1000 };
         if (bucket) await bucket.put(`private/sessions/${sid}.json`, JSON.stringify(rec), { httpMetadata: { contentType: "application/json" } });
         return jsonResponse({ ok: true, assistant: { persona, visible: rec.visible } }, 200, { ...corsHeaders, "Cache-Control": "no-store",
           "Set-Cookie": `safaqat_session=${bucket ? sid : sessionUser.token}; Domain=.safaqatkitabiya.com; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${30 * 24 * 3600}` });
@@ -185,7 +189,7 @@ export default {
           const rec = obj ? await obj.json().catch(() => null) : null;
           if (!rec || rec.exp < Date.now()) return jsonResponse({ ok: false, user: null }, 401, { ...corsHeaders, "Cache-Control": "no-store" });
           return jsonResponse({ ok: true, user: { uid: rec.uid, email: rec.email, name: rec.name || "", photo: rec.photo || "" },
-            assistant: { persona: rec.persona === "rawi" ? "rawi" : "mai", visible: rec.visible !== false } },
+            assistant: { persona: rec.persona === "rawi" ? "rawi" : "mai", personaUpdatedAt: Number(rec.personaUpdatedAt || 0), visible: rec.visible !== false } },
             200, { ...corsHeaders, "Cache-Control": "no-store" });
         }
         const sessionUser = await requireFirebaseUser(request, projectId, decodeURIComponent(match[1]));
