@@ -37,9 +37,35 @@ service cloud.firestore {
       allow read: if true;
       allow write: if isDev();
     }
+    // قوالب/إعدادات تحديثات العملاء: غير سرية لكنها إدارية؛ لا قراءة عامة
+    // (الكتابة عبر الجسر بحساب خدمة تتجاوز القواعد، وهذه لتوكنات الكنترول)
+    match /settings/notification_templates {
+      allow read: if hasPerm('notifications.view') || isAdmin();
+      allow write: if hasPerm('notifications.templates') || isAdmin();
+    }
+    match /settings/notification_settings {
+      allow read: if hasPerm('notifications.view') || isAdmin();
+      allow write: if hasPerm('notifications.settings') || isDev();
+    }
     match /settings/{doc} {
-      allow read: if true;
-      allow write: if isAdmin();
+      allow read: if true && doc != 'notification_templates' && doc != 'notification_settings';
+      allow write: if isAdmin() && doc != 'notification_templates' && doc != 'notification_settings';
+    }
+
+    // سجل إرسال التحديثات وتنبيهات الإدارة: إدارة فقط، لا حذف للموظفين
+    match /notification_log/{id} {
+      allow read: if hasPerm('notifications.log') || isAdmin();
+      allow create: if hasPerm('notifications.send_email')
+        || hasPerm('notifications.send_whatsapp') || isAdmin();
+      allow update: if hasPerm('notifications.log') || isAdmin();
+      allow delete: if isDev();
+    }
+    match /admin_alerts/{id} {
+      allow read: if hasPerm('notifications.log') || isAdmin();
+      allow create: if hasPerm('notifications.send_email')
+        || hasPerm('notifications.send_whatsapp') || isAdmin();
+      allow update: if hasPerm('notifications.log') || isAdmin();
+      allow delete: if isDev();
     }
 
     // كتب/مؤلفون: المنشور عام؛ الكتابة بصلاحية الوحدة
@@ -146,8 +172,16 @@ service cloud.firestore {
       allow write: if flagOn('kontrol.employees') && (hasPerm('employees.edit') || isAdmin());
     }
 
+    // ملف العميل يشمل notificationPrefs {email,whatsapp,marketing,whatsappOptIn}
+    // يحررها صاحبها؛ إشعارات داخل الحساب يكتبها الجسر (حساب خدمة) ويقرأها صاحبها
     match /users/{uid} {
       allow read, write: if signedIn() && request.auth.uid == uid;
+      match /notifications/{id} {
+        allow read: if signedIn() && request.auth.uid == uid;
+        allow update: if signedIn() && request.auth.uid == uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read']);
+        allow create, delete: if false; // الجسر فقط
+      }
       match /{sub=**} {
         allow read, write: if signedIn() && request.auth.uid == uid;
       }

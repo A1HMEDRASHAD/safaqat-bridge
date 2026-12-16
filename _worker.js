@@ -1,6 +1,7 @@
 /**
  * ============================================================================
- * Safaqat Bridge v3.5 — الجسر السحابي الموحّد لدار صفقات كتابية ومنصة «ص»
+ * Safaqat Bridge v3.6 — الجسر السحابي الموحّد لدار صفقات كتابية ومنصة «ص»
+ * v3.6: مركز تحديثات عملاء (بريد/واتساب/داخل الحساب/سجل/قوالب/رابط فاتورة موقّع).
  * v3.5: دفع إلكتروني PayPal (Orders API) خلف مفتاح payments.online المطفأ
  * افتراضياً، بجانب الدفع عند الاستلام؛ تسعير خادمي وتحقق مبلغ/عملة ومنع تكرار.
  * v3.4 (مرحلة 2): sitemap/robots/SEO ديناميكي، صلاحيات دقيقة ومفاتيح ميزات
@@ -106,7 +107,7 @@ export default {
           {
             ok: true,
             service: "safaqat-bridge",
-            version: "3.5",
+            version: "3.6",
             // هل أسرار PayPal وسعر التحويل مهيأة في البيئة (بلا قيم)
             paypalConfigured: Boolean(
               env?.PAYPAL_CLIENT_ID && env?.PAYPAL_CLIENT_SECRET && Number(env?.PAYPAL_EGP_PER_USD) > 0
@@ -119,6 +120,14 @@ export default {
               (env?.RESEND_API_KEY && env?.INVOICE_FROM_EMAIL) ||
                 (env?.MAIL_WEBHOOK_URL && env?.MAIL_WEBHOOK_TOKEN)
             ),
+            // مركز تحديثات العملاء v3.6: تهيئة فقط بلا قيم أسرار
+            notificationsConfigured: Boolean(
+              (env?.RESEND_API_KEY && (env?.NOTIFY_FROM_EMAIL || env?.INVOICE_FROM_EMAIL)) ||
+                (env?.MAIL_WEBHOOK_URL && env?.MAIL_WEBHOOK_TOKEN) ||
+                (env?.WHATSAPP_TOKEN && env?.WHATSAPP_PHONE_NUMBER_ID)
+            ),
+            whatsappConfigured: Boolean(env?.WHATSAPP_TOKEN && env?.WHATSAPP_PHONE_NUMBER_ID),
+            invoiceLinkConfigured: String(env?.NOTIFY_LINK_SECRET || "").length >= 16,
             r2Connected,
             bucketBound: Boolean(bucket),
             bucketConnected: connected,
@@ -131,6 +140,18 @@ export default {
           200,
           corsHeaders
         );
+      }
+
+      /* =====================================================================
+       * 1ب. مركز تحديثات العملاء + Webhook واتساب + رابط فاتورة موقّع (v3.6)
+       * =================================================================== */
+      if (
+        pathname.startsWith("/notifications") ||
+        pathname === "/webhooks/whatsapp" ||
+        pathname.startsWith("/invoices/link/")
+      ) {
+        const notifyRes = await handleNotificationsRoute(request, env, projectId, bucket, url, pathname, corsHeaders);
+        if (notifyRes) return notifyRes;
       }
 
       /* =====================================================================
@@ -1837,6 +1858,13 @@ const PERMISSION_CATALOG = {
   "employees.edit": "تعديل موظف", "employees.deactivate": "إيقاف موظف",
   "access.view": "عرض الوصول", "access.grant": "منح وصول", "access.revoke": "سحب وصول",
   "payments.view": "عرض المدفوعات الإلكترونية",
+  "notifications.view": "عرض مركز تحديثات العملاء",
+  "notifications.send_email": "إرسال تحديثات بالبريد",
+  "notifications.send_whatsapp": "إرسال تحديثات بواتساب",
+  "notifications.templates": "تعديل قوالب التحديثات",
+  "notifications.bulk": "إرسال تحديثات جماعي",
+  "notifications.log": "سجل إرسال التحديثات",
+  "notifications.settings": "إعدادات تحديثات العملاء",
   "features.toggle": "تبديل مفاتيح الميزات",
   "settings.branding": "هوية الموقع", "settings.labels": "تسميات", "settings.visibility": "إظهار الأقسام",
   "audit.view": "سجل التدقيق", "files.upload_public": "رفع ملفات عامة", "files.delete": "حذف ملفات",
@@ -1921,6 +1949,12 @@ const FEATURE_CATALOG = {
   "app.landing": { scope: "public", label: "صفحة التطبيق التعريفية", def: true },
   "design.glass_v2": { scope: "public", label: "اللوك الزجاجي الجديد", def: false },
   "kontrol.contracts": { scope: "kontrol", label: "إدارة التعاقدات", def: true },
+  // مركز تحديثات العملاء: طلبه أحمد صراحة فيعمل افتراضياً؛ الأحداث/القنوات
+  // التفصيلية في settings/notification_settings لا في هذا الكتالوج
+  "kontrol.customer_updates": { scope: "kontrol", label: "مركز تحديثات العملاء", def: true },
+  "notifications.auto_email": { scope: "kontrol", label: "إشعارات بريد تلقائية عند تغير الحالة", def: true },
+  "notifications.auto_whatsapp": { scope: "kontrol", label: "إشعارات واتساب تلقائية عند تغير الحالة", def: true },
+  "notifications.bulk": { scope: "kontrol", label: "إرسال تحديثات جماعي", def: false },
   "kontrol.accounting": { scope: "kontrol", label: "وحدة المحاسبة", def: false },
   "kontrol.inventory": { scope: "kontrol", label: "وحدة المخزون", def: false },
   "kontrol.employees": { scope: "kontrol", label: "وحدة الموظفين", def: false }
@@ -2899,6 +2933,996 @@ function bytesToBase64(bytes) {
   return btoa(bin);
 }
 
+
+/* ============================================================================
+ * v3.6: مركز تحديثات العملاء — بريد + واتساب + إشعار داخل الحساب + سجل
+ * القوالب الافتراضية في الكود وتُجاوز من settings/notification_templates،
+ * وإعدادات الأحداث/القنوات في settings/notification_settings (غير سرية).
+ * الأسرار في بيئة Worker فقط؛ غياب مزود = queued_provider بلا ادعاء إرسال.
+ * ========================================================================== */
+
+const NOTIFICATION_TEMPLATE_KEYS = [
+  "order_confirmed", "payment_received", "invoice_issued", "preparing",
+  "shipped", "delivered", "delayed", "cancelled", "refunded",
+  "subscription_activated", "subscription_renewed", "subscription_expiring",
+  "general"
+];
+
+const NOTIFICATION_VARIABLES = [
+  "customerName", "orderNumber", "invoiceNumber", "total", "currency",
+  "status", "paymentStatus", "trackingUrl", "trackingLine", "storeName",
+  "supportEmail", "subscriptionEnd", "subscriptionEndLine", "packageName",
+  "orderId", "storeUrl"
+];
+
+function notifyTemplate(subject, line) {
+  return {
+    subject,
+    body: [
+      "السيد/ة {{customerName}}،",
+      "",
+      "تحية طيبة وبعد،",
+      line,
+      "رقم الطلب: {{orderNumber}} — الإجمالي: {{total}} — الحالة: {{status}}.",
+      "{{trackingLine}}",
+      "{{subscriptionEndLine}}",
+      "لأي استفسار، راسلونا على {{supportEmail}} مع ذكر رقم الطلب.",
+      "",
+      "شاكرين ثقتكم بالدار،",
+      "{{storeName}}"
+    ].join("\n")
+  };
+}
+
+const DEFAULT_NOTIFICATION_TEMPLATES = {
+  order_confirmed: notifyTemplate(
+    "تأكيد طلبكم رقم {{orderNumber}} — {{storeName}}",
+    "يسرّنا تأكيد استلام طلبكم لدى {{storeName}}، وسنبقيكم على اطلاع بمراحل تجهيزه وشحنه."
+  ),
+  payment_received: notifyTemplate(
+    "تم استلام دفعتكم لطلب رقم {{orderNumber}} — {{storeName}}",
+    "نؤكد استلام دفعتكم بنجاح، وسيبدأ فريقنا تجهيز طلبكم فوراً."
+  ),
+  invoice_issued: notifyTemplate(
+    "فاتورة طلبكم رقم {{invoiceNumber}} — {{storeName}}",
+    "صدرت فاتورة طلبكم رقم {{invoiceNumber}}، وتجدونها مرفقة أو عبر الرابط المرفق إن وُجد."
+  ),
+  preparing: notifyTemplate(
+    "طلبكم رقم {{orderNumber}} قيد التجهيز — {{storeName}}",
+    "طلبكم الآن قيد التجهيز والتغليف بعناية في مستودعات الدار."
+  ),
+  shipped: notifyTemplate(
+    "تم شحن طلبكم رقم {{orderNumber}} — {{storeName}}",
+    "تم شحن طلبكم وهو في طريقه إليكم، وسنعلمكم عند التسليم."
+  ),
+  delivered: notifyTemplate(
+    "تم تسليم طلبكم رقم {{orderNumber}} — {{storeName}}",
+    "تم تسليم طلبكم بنجاح. نرجو أن تنال الكتب إعجابكم، ويسعدنا سماع رأيكم."
+  ),
+  delayed: notifyTemplate(
+    "تحديث بشأن طلبكم رقم {{orderNumber}} — {{storeName}}",
+    "نعتذر عن تأخر طلبكم عن الموعد المتوقع؛ نعمل على تسريعه وسنعلمكم بأي جديد فوراً."
+  ),
+  cancelled: notifyTemplate(
+    "إلغاء طلبكم رقم {{orderNumber}} — {{storeName}}",
+    "تم إلغاء طلبكم بناءً على الحالة المسجلة لدينا. إن كان الإلغاء غير مقصود، راسلونا وسنساعدكم."
+  ),
+  refunded: notifyTemplate(
+    "تم استرجاع مبلغ طلبكم رقم {{orderNumber}} — {{storeName}}",
+    "تم تنفيذ استرجاع مبلغ طلبكم، وقد يستغرق ظهوره في حسابكم بضعة أيام عمل بحسب وسيلة الدفع."
+  ),
+  subscription_activated: notifyTemplate(
+    "تم تفعيل اشتراككم — {{storeName}}",
+    "تم تفعيل اشتراككم في منصة «صاد» بنجاح، ويمكنكم الآن الاستمتاع بمكتبتكم الرقمية."
+  ),
+  subscription_renewed: notifyTemplate(
+    "تم تجديد اشتراككم — {{storeName}}",
+    "تم تجديد اشتراككم في منصة «صاد» بنجاح، شاكرين استمرار ثقتكم بالدار."
+  ),
+  subscription_expiring: notifyTemplate(
+    "اشتراككم يقترب من الانتهاء — {{storeName}}",
+    "نذكّركم بأن اشتراككم في منصة «صاد» يقترب من الانتهاء، ويمكنكم تجديده من حسابكم في أي وقت."
+  ),
+  general: notifyTemplate(
+    "تحديث من {{storeName}} بشأن طلبكم رقم {{orderNumber}}",
+    "نود إطلاعكم على تحديث يخص طلبكم لدى {{storeName}}."
+  )
+};
+
+function defaultNotificationSettings() {
+  const events = {};
+  for (const key of NOTIFICATION_TEMPLATE_KEYS) {
+    events[key] = { enabled: true, email: true, whatsapp: true };
+  }
+  return {
+    storeName: "دار صفقات كتابية للنشر والتوزيع",
+    supportEmail: "info@safaqatkitabiya.com",
+    emailProvider: "auto", // auto | resend | webhook (اختيار غير سري)
+    whatsappMode: "auto", // auto | template | text
+    events
+  };
+}
+
+function sanitizeNotificationSettings(raw) {
+  const out = defaultNotificationSettings();
+  if (!raw || typeof raw !== "object") return out;
+  if (typeof raw.storeName === "string" && raw.storeName.trim()) {
+    out.storeName = raw.storeName.replace(/[\r\n<>]/g, " ").trim().slice(0, 120);
+  }
+  if (typeof raw.supportEmail === "string" && isValidEmail(raw.supportEmail.trim())) {
+    out.supportEmail = raw.supportEmail.trim().toLowerCase().slice(0, 160);
+  }
+  if (["auto", "resend", "webhook"].includes(raw.emailProvider)) out.emailProvider = raw.emailProvider;
+  if (["auto", "template", "text"].includes(raw.whatsappMode)) out.whatsappMode = raw.whatsappMode;
+  if (raw.events && typeof raw.events === "object") {
+    for (const key of NOTIFICATION_TEMPLATE_KEYS) {
+      const e = raw.events[key];
+      if (!e || typeof e !== "object") continue;
+      out.events[key] = {
+        enabled: e.enabled !== false,
+        email: e.email !== false,
+        whatsapp: e.whatsapp !== false
+      };
+    }
+  }
+  return out;
+}
+
+function sanitizeNotificationTemplates(raw) {
+  const out = {};
+  if (!raw || typeof raw !== "object") return out;
+  for (const key of NOTIFICATION_TEMPLATE_KEYS) {
+    const t = raw[key];
+    if (!t || typeof t !== "object") continue;
+    const subject = typeof t.subject === "string" ? t.subject.replace(/[\r\n]+/g, " ").trim().slice(0, 300) : "";
+    const body = typeof t.body === "string" ? t.body.replace(/\r\n/g, "\n").trim().slice(0, 6000) : "";
+    if (subject || body) out[key] = { subject, body };
+  }
+  return out;
+}
+
+function mergeNotificationTemplates(overrides) {
+  const clean = sanitizeNotificationTemplates(overrides);
+  const out = {};
+  for (const key of NOTIFICATION_TEMPLATE_KEYS) {
+    out[key] = {
+      subject: clean[key]?.subject || DEFAULT_NOTIFICATION_TEMPLATES[key].subject,
+      body: clean[key]?.body || DEFAULT_NOTIFICATION_TEMPLATES[key].body,
+      overridden: Boolean(clean[key])
+    };
+  }
+  return out;
+}
+
+async function getNotificationConfig(env, projectId, user) {
+  const token = (await getServiceAccountToken(env)) || user?.token || null;
+  const [settingsDoc, templatesDoc] = await Promise.all([
+    fetchFirestoreDoc("settings/notification_settings", token, projectId).catch(() => null),
+    fetchFirestoreDoc("settings/notification_templates", token, projectId).catch(() => null)
+  ]);
+  const overrides = sanitizeNotificationTemplates(templatesDoc?.templates || templatesDoc || {});
+  return {
+    settings: sanitizeNotificationSettings(settingsDoc?.settings || settingsDoc || {}),
+    templates: mergeNotificationTemplates(overrides),
+    overrides
+  };
+}
+
+// استبدال متغيرات آمن: قيم منقاة من التحكم/الأسطر، ومجهول = فارغ.
+// HTML البريد يُبنى لاحقاً بتهريب النص كاملاً، فلا حقن HTML من المتغيرات.
+function renderNotificationTemplate(text, vars) {
+  return String(text || "")
+    .replace(/\{\{\s*([a-zA-Z]+)\s*\}\}/g, (_, name) => {
+      const v = vars && name in vars ? String(vars[name] ?? "") : "";
+      return v.replace(/[\u0000-\u001F\u007F]/g, " ").slice(0, 500);
+    })
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function isValidEmail(v) {
+  return /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]{2,}$/.test(String(v || "").trim());
+}
+
+// تطبيع هاتف حذر: دولي بـ+ أو 00، أو محلي مصري/سعودي/يمني معروف النمط فقط.
+function normalizePhone(raw) {
+  let s = String(raw || "").replace(/[\s\-().]/g, "").trim();
+  if (!s) return { e164: "", valid: false };
+  if (s.startsWith("00")) s = "+" + s.slice(2);
+  if (!s.startsWith("+")) {
+    const d = s.replace(/\D/g, "");
+    if (/^01[0125]\d{8}$/.test(d)) s = "+20" + d.slice(1); // مصر
+    else if (/^05\d{8}$/.test(d)) s = "+966" + d.slice(1); // السعودية
+    else if (/^7\d{8}$/.test(d)) s = "+967" + d; // اليمن
+    else if (/^(20|966|967)\d{8,10}$/.test(d)) s = "+" + d;
+    else return { e164: "", valid: false };
+  }
+  const digits = s.slice(1).replace(/\D/g, "");
+  const valid = /^[1-9]\d{7,14}$/.test(digits);
+  return { e164: valid ? "+" + digits : "", valid };
+}
+
+const NOTIFICATION_STATUS_LABELS = {
+  pending: "قيد المراجعة", pending_whatsapp: "بانتظار التأكيد", pending_payment: "بانتظار الدفع",
+  confirmed: "مؤكد", paid: "مدفوع", preparing: "قيد التجهيز", shipped: "تم الشحن",
+  delivered: "تم التسليم", delayed: "متأخر", cancelled: "ملغي", canceled: "ملغي",
+  refunded: "تم الاسترجاع", active: "مفعّل", expired: "منتهٍ"
+};
+
+function notificationVars(order, kind, orderId, profile, settings, env) {
+  const customer = order.customer && typeof order.customer === "object" ? order.customer : {};
+  const orderNumber = String(order.orderNumber || order.ticketCode || orderId);
+  const currency = String(order.currency || "جنيه مصري");
+  const trackingUrl = safeHttpUrl(order.trackingUrl || order.tracking?.url || "");
+  const subscriptionEnd = isoDate(
+    order.subscriptionEnd || order.endDate || order.expiresAt || order.subscription?.endDate
+  ) || "";
+  const statusRaw = String(order.status || "");
+  const payRaw = String(order.paymentStatus || "");
+  return {
+    customerName: String(customer.name || order.customerName || profile?.displayName || "عميلنا العزيز"),
+    orderNumber,
+    invoiceNumber: orderNumber,
+    total: `${money(order.total ?? 0).toFixed(2)} ${currency}`,
+    currency,
+    status: NOTIFICATION_STATUS_LABELS[statusRaw] || statusRaw || "—",
+    paymentStatus: NOTIFICATION_STATUS_LABELS[payRaw] || payRaw || "—",
+    trackingUrl,
+    trackingLine: trackingUrl ? `رابط تتبع الشحنة: ${trackingUrl}` : "",
+    storeName: settings.storeName,
+    supportEmail: settings.supportEmail,
+    subscriptionEnd,
+    subscriptionEndLine: subscriptionEnd ? `ينتهي اشتراككم بتاريخ: ${subscriptionEnd}.` : "",
+    packageName: String(order.packageName || ""),
+    orderId,
+    storeUrl: String(env?.STORE_ORIGIN || DEFAULT_STORE_ORIGIN).replace(/\/+$/, "")
+  };
+}
+
+// أسماء أحداث/حالات واردة من الكنترول → مفتاح قالب
+function eventTemplateKey(event) {
+  const e = String(event || "").trim().toLowerCase();
+  if (NOTIFICATION_TEMPLATE_KEYS.includes(e)) return e;
+  const aliases = {
+    confirmed: "order_confirmed", created: "order_confirmed", new: "order_confirmed",
+    paid: "payment_received", payment: "payment_received",
+    invoice: "invoice_issued", invoiced: "invoice_issued",
+    preparing: "preparing", processing: "preparing",
+    shipped: "shipped", delivered: "delivered", delayed: "delayed",
+    cancelled: "cancelled", canceled: "cancelled", refunded: "refunded", refund: "refunded",
+    activated: "subscription_activated", active: "subscription_activated",
+    renewed: "subscription_renewed", expiring: "subscription_expiring",
+    expiry_reminder: "subscription_expiring"
+  };
+  return aliases[e] || null;
+}
+
+function notifyEmailConfigured(env, settings) {
+  const resend = Boolean(env?.RESEND_API_KEY && (env?.NOTIFY_FROM_EMAIL || env?.INVOICE_FROM_EMAIL));
+  const webhook = Boolean(env?.MAIL_WEBHOOK_URL && env?.MAIL_WEBHOOK_TOKEN);
+  const choice = settings?.emailProvider || "auto";
+  if (choice === "resend") return resend;
+  if (choice === "webhook") return webhook;
+  return resend || webhook;
+}
+function notifyWhatsappConfigured(env) {
+  return Boolean(env?.WHATSAPP_TOKEN && env?.WHATSAPP_PHONE_NUMBER_ID);
+}
+function invoiceLinkConfigured(env) {
+  return String(env?.NOTIFY_LINK_SECRET || "").length >= 16;
+}
+
+function shortProviderError(prefix, status) {
+  return `${prefix}_http_${Number(status) || 0}`; // بلا جسم رد ولا أسرار
+}
+
+async function dispatchNotificationEmail(env, settings, msg) {
+  const resendReady = Boolean(env?.RESEND_API_KEY && (env?.NOTIFY_FROM_EMAIL || env?.INVOICE_FROM_EMAIL));
+  const webhookReady = Boolean(env?.MAIL_WEBHOOK_URL && env?.MAIL_WEBHOOK_TOKEN);
+  const choice = settings?.emailProvider || "auto";
+  const useResend = choice === "resend" ? resendReady : choice === "webhook" ? false : resendReady;
+  const useWebhook = choice === "webhook" ? webhookReady : choice === "resend" ? false : !resendReady && webhookReady;
+  if (!useResend && !useWebhook) {
+    return { status: "queued_provider", provider: "none", providerMessageId: "", error: "email_provider_not_configured" };
+  }
+  const html = `<div dir="rtl" lang="ar" style="font-family:sans-serif;line-height:1.9">` +
+    msg.body.split("\n").map((l) => `<p style="margin:0">${escapeHtml(l) || "&nbsp;"}</p>`).join("") + `</div>`;
+  const attachments = msg.attachment ? [msg.attachment] : undefined;
+  try {
+    if (useResend) {
+      const res = await fetch("https://api.resend.com/emails", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${env.RESEND_API_KEY}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          from: String(env.NOTIFY_FROM_EMAIL || env.INVOICE_FROM_EMAIL),
+          to: [msg.to], subject: msg.subject, text: msg.body, html, attachments
+        })
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) return { status: "failed", provider: "resend", providerMessageId: "", error: shortProviderError("resend", res.status) };
+      return { status: "sent", provider: "resend", providerMessageId: String(json.id || ""), error: "" };
+    }
+    const res = await fetch(String(env.MAIL_WEBHOOK_URL), {
+      method: "POST",
+      headers: { Authorization: `Bearer ${env.MAIL_WEBHOOK_TOKEN}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ to: msg.to, subject: msg.subject, text: msg.body, html, attachments })
+    });
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok) return { status: "failed", provider: "mail_webhook", providerMessageId: "", error: shortProviderError("mail_webhook", res.status) };
+    return { status: "sent", provider: "mail_webhook", providerMessageId: String(json.id || json.messageId || ""), error: "" };
+  } catch (_) {
+    return { status: "failed", provider: useResend ? "resend" : "mail_webhook", providerMessageId: "", error: "email_provider_unreachable" };
+  }
+}
+
+async function dispatchNotificationWhatsApp(env, settings, msg) {
+  if (!notifyWhatsappConfigured(env)) {
+    return { status: "queued_provider", provider: "none", providerMessageId: "", error: "whatsapp_provider_not_configured" };
+  }
+  const version = /^v\d+\.\d+$/.test(String(env?.WHATSAPP_API_VERSION || "")) ? String(env.WHATSAPP_API_VERSION) : "v21.0";
+  const endpoint = `https://graph.facebook.com/${version}/${encodeURIComponent(String(env.WHATSAPP_PHONE_NUMBER_ID))}/messages`;
+  const headers = { Authorization: `Bearer ${env.WHATSAPP_TOKEN}`, "Content-Type": "application/json" };
+  const to = msg.toE164.replace(/^\+/, "");
+  const mode = settings?.whatsappMode || "auto";
+  const templateName = String(env?.WHATSAPP_TEMPLATE_NAME || "").trim();
+  const useTemplate = mode === "template" || (mode === "auto" && Boolean(templateName));
+  if (mode === "template" && !templateName) {
+    return { status: "queued_provider", provider: "none", providerMessageId: "", error: "whatsapp_template_not_configured" };
+  }
+  const post = async (payload) => {
+    const res = await fetch(endpoint, { method: "POST", headers, body: JSON.stringify(payload) });
+    const json = await res.json().catch(() => ({}));
+    return { res, json, id: String(json?.messages?.[0]?.id || "") };
+  };
+  try {
+    let main;
+    if (useTemplate) {
+      // قالب معتمد خارج نافذة 24 ساعة؛ المعاملات بترتيب موثق في README
+      const param = (v) => ({ type: "text", text: String(v || "—").replace(/[\r\n\t]+/g, " ").slice(0, 200) });
+      main = await post({
+        messaging_product: "whatsapp", to, type: "template",
+        template: {
+          name: templateName,
+          language: { code: String(env?.WHATSAPP_TEMPLATE_LANG || "ar") },
+          components: [{ type: "body", parameters: [param(msg.vars?.customerName), param(msg.vars?.orderNumber), param(msg.vars?.status)] }]
+        }
+      });
+    } else {
+      main = await post({
+        messaging_product: "whatsapp", to, type: "text",
+        text: { body: msg.body.slice(0, 4000), preview_url: false }
+      });
+    }
+    if (!main.res.ok) {
+      return { status: "failed", provider: "whatsapp_cloud", providerMessageId: "", error: shortProviderError("whatsapp", main.res.status) };
+    }
+    let documentMessageId = "";
+    let warning = "";
+    if (msg.attachInvoice && msg.invoiceLink) {
+      const doc = await post({
+        messaging_product: "whatsapp", to, type: "document",
+        document: { link: msg.invoiceLink, filename: `safaqat-invoice-${msg.vars?.invoiceNumber || "invoice"}.pdf` }
+      }).catch(() => null);
+      if (doc && doc.res.ok) documentMessageId = doc.id;
+      else warning = "invoice_document_failed";
+    } else if (msg.attachInvoice && !msg.invoiceLink) {
+      warning = "invoice_link_unavailable";
+    }
+    return {
+      status: "sent", provider: "whatsapp_cloud", providerMessageId: main.id,
+      documentProviderMessageId: documentMessageId, error: warning
+    };
+  } catch (_) {
+    return { status: "failed", provider: "whatsapp_cloud", providerMessageId: "", error: "whatsapp_provider_unreachable" };
+  }
+}
+
+/* ---------- رابط فاتورة موقّع HMAC-SHA256 (72 ساعة) ---------- */
+
+function base64UrlEncodeBytes(bytes) {
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+async function hmacBytes(secret, data) {
+  const key = await crypto.subtle.importKey(
+    "raw", new TextEncoder().encode(String(secret)),
+    { name: "HMAC", hash: "SHA-256" }, false, ["sign"]
+  );
+  return new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(String(data))));
+}
+async function sha256Hex(str) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(String(str)));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+function timingSafeEqualStr(a, b) {
+  const x = String(a || ""), y = String(b || "");
+  if (x.length !== y.length) return false;
+  let diff = 0;
+  for (let i = 0; i < x.length; i++) diff |= x.charCodeAt(i) ^ y.charCodeAt(i);
+  return diff === 0;
+}
+
+async function createInvoiceLink(env, origin, kind, orderId, uid) {
+  if (!invoiceLinkConfigured(env)) return ""; // لا رابط عام بلا سر توقيع
+  const payload = base64UrlEncodeBytes(new TextEncoder().encode(JSON.stringify({
+    k: kind, o: orderId, u: String(uid || "unknown"),
+    exp: Math.floor(Date.now() / 1000) + 72 * 3600
+  })));
+  const sig = base64UrlEncodeBytes(await hmacBytes(env.NOTIFY_LINK_SECRET, payload));
+  return `${String(origin).replace(/\/+$/, "")}/invoices/link/${payload}.${sig}`;
+}
+
+async function verifyInvoiceLinkToken(env, token) {
+  if (!invoiceLinkConfigured(env)) return null;
+  const [payload, sig] = String(token || "").split(".");
+  if (!payload || !sig) return null;
+  const expected = base64UrlEncodeBytes(await hmacBytes(env.NOTIFY_LINK_SECRET, payload));
+  if (!timingSafeEqualStr(sig, expected)) return null;
+  try {
+    const data = JSON.parse(decodeBase64UrlToString(payload));
+    if (!data.o || Number(data.exp || 0) <= Math.floor(Date.now() / 1000)) return null;
+    return { kind: data.k === "subscription" ? "subscription" : "order", orderId: String(data.o), uid: String(data.u || "unknown") };
+  } catch (_) { return null; }
+}
+
+// إصدار/حفظ PDF الفاتورة دون إرسال بريد (الإرسال قرار قناة الإشعار)
+async function ensureInvoicePdf(env, projectId, user, kind, orderId, order, bucket) {
+  const profile = order.userId
+    ? await fetchFirestoreDoc(`users/${encodeURIComponent(order.userId)}`, (await getServiceAccountToken(env)) || user.token, projectId).catch(() => null)
+    : null;
+  const customerEmail = String(order.userEmail || order.customer?.email || profile?.email || user.email || "").toLowerCase();
+  const invoice = buildInvoiceData(kind, orderId, order, profile, customerEmail);
+  const pdfBytes = buildInvoicePdf(invoice);
+  if (bucket) {
+    await bucket.put(invoiceR2Key(order, orderId), pdfBytes, {
+      httpMetadata: { contentType: "application/pdf" },
+      customMetadata: { orderId, ownerUid: String(order.userId || "unknown"), issuedBy: user.email }
+    });
+  }
+  return { invoice, pdfBytes };
+}
+
+function maskRecipient(channel, value) {
+  const s = String(value || "");
+  if (channel === "email") {
+    const [name, domain] = s.split("@");
+    return domain ? `${(name || "").slice(0, 2)}***@${domain}` : "***";
+  }
+  return s.length > 4 ? `***${s.slice(-4)}` : "***";
+}
+
+function canNotify(roleInfo, perm) {
+  return Boolean(roleInfo && (roleInfo.isDeveloper || roleInfo.isAdmin || hasPermission(roleInfo, perm)));
+}
+
+/* ---------- إرسال إشعار طلب واحد (قلب المركز) ---------- */
+
+async function sendOrderNotification(env, projectId, user, bucket, origin, opts) {
+  const kind = opts.kind === "subscription" ? "subscription" : "order";
+  const orderId = String(opts.orderId || "").trim();
+  const templateKey = NOTIFICATION_TEMPLATE_KEYS.includes(opts.templateKey) ? opts.templateKey : "general";
+  const channels = [...new Set((opts.channels || []).filter((c) => c === "email" || c === "whatsapp"))];
+  if (!orderId || !channels.length) return { ok: false, httpStatus: 400, message: "يلزم رقم الطلب وقناة واحدة على الأقل." };
+
+  const order = await fetchOrderDoc(env, projectId, user, kind, orderId);
+  if (!order) return { ok: false, httpStatus: 404, message: "الطلب غير موجود." };
+
+  const { settings, templates } = await getNotificationConfig(env, projectId, user);
+  const writeToken = (await getServiceAccountToken(env)) || user.token;
+  const profile = order.userId
+    ? await fetchFirestoreDoc(`users/${encodeURIComponent(order.userId)}`, writeToken, projectId).catch(() => null)
+    : null;
+  const prefs = profile?.notificationPrefs && typeof profile.notificationPrefs === "object" ? profile.notificationPrefs : {};
+  const marketing = opts.marketing === true || (templateKey === "general" && opts.marketing !== false);
+  const vars = notificationVars(order, kind, orderId, profile, settings, env);
+  const tpl = templates[templateKey];
+  const subject = renderNotificationTemplate(opts.customSubject || tpl.subject, vars).replace(/[\r\n]+/g, " ").slice(0, 300);
+  const body = renderNotificationTemplate(opts.customBody || tpl.body, vars).slice(0, 6000);
+  const attachInvoice = opts.attachInvoice === true;
+  const idempotencyKey = String(
+    opts.idempotencyKey ||
+    (opts.event ? `event:${kind}:${orderId}:${opts.event}:${order.status || order.paymentStatus || ""}` : "") ||
+    `manual:${crypto.randomUUID()}`
+  ).slice(0, 200);
+
+  const customer = order.customer && typeof order.customer === "object" ? order.customer : {};
+  const recipientEmail = String(order.userEmail || customer.email || profile?.email || "").trim().toLowerCase();
+  const phone = normalizePhone(customer.phone || order.customerPhone || profile?.phone || "");
+
+  // مرفق/رابط الفاتورة مرة واحدة لكل القنوات
+  let attachment = null, invoiceLink = "", invoiceWarning = "";
+  if (attachInvoice) {
+    try {
+      const { invoice, pdfBytes } = await ensureInvoicePdf(env, projectId, user, kind, orderId, order, bucket);
+      attachment = { filename: `safaqat-invoice-${invoice.number}.pdf`, content: bytesToBase64(pdfBytes) };
+      if (bucket) invoiceLink = await createInvoiceLink(env, origin, kind, orderId, order.userId);
+      if (!invoiceLink) invoiceWarning = "invoice_link_unavailable";
+    } catch (_) {
+      invoiceWarning = "invoice_pdf_failed";
+    }
+  }
+
+  const results = [];
+  for (const channel of channels) {
+    const logId = "n_" + (await sha256Hex(`${idempotencyKey}:${channel}`)).slice(0, 40);
+    const existing = await fetchFirestoreDoc(`notification_log/${logId}`, writeToken, projectId).catch(() => null);
+    if (existing && existing.status === "sent") {
+      results.push({ channel, logId, status: "sent", duplicate: true, providerMessageId: existing.providerMessageId || "" });
+      continue;
+    }
+    if (existing && !opts.forceRetry && ["queued_provider", "skipped", "sending"].includes(existing.status)) {
+      results.push({ channel, logId, status: existing.status, duplicate: true, error: existing.error || "" });
+      continue;
+    }
+
+    // تفضيلات العميل والتحقق من الوجهة
+    let skipReason = "";
+    if (channel === "email") {
+      if (!isValidEmail(recipientEmail)) skipReason = "invalid_email";
+      else if (marketing && (prefs.marketing === false || prefs.email === false)) skipReason = "marketing_opt_out";
+      else if (!marketing && templateKey === "general" && prefs.email === false) skipReason = "email_opt_out";
+    } else {
+      if (!phone.valid) skipReason = "invalid_phone";
+      else if (prefs.whatsapp === false || prefs.whatsappOptIn === false) skipReason = "whatsapp_opt_out";
+      else if (marketing && prefs.marketing === false) skipReason = "marketing_opt_out";
+    }
+
+    const recipient = channel === "email" ? recipientEmail : phone.e164;
+    const nowIso = new Date().toISOString();
+    const logBase = {
+      actorEmail: user.email, kind, orderId, orderNumber: vars.orderNumber,
+      invoiceNumber: vars.invoiceNumber, userId: String(order.userId || ""),
+      channel, templateKey, event: String(opts.event || ""), marketing,
+      recipientMasked: maskRecipient(channel, recipient),
+      subject, bodyPreview: body.slice(0, 500),
+      idempotencyKey, attachInvoice,
+      payload: {
+        kind, orderId, templateKey, channel,
+        customSubject: String(opts.customSubject || "").slice(0, 300),
+        customBody: String(opts.customBody || "").slice(0, 6000),
+        attachInvoice, marketing, event: String(opts.event || "")
+      },
+      attempts: Number(existing?.attempts || 0) + 1,
+      createdAt: existing?.createdAt || nowIso, updatedAt: nowIso
+    };
+
+    // حجز السجل قبل الإرسال (منع تكرار متزامن بنفس مفتاح عدم التكرار)
+    let logWriteFailed = false;
+    if (existing) {
+      logWriteFailed = !(await patchFirestoreDoc(`notification_log/${logId}`, { ...logBase, status: "sending" }, writeToken, projectId));
+    } else {
+      const created = await createFirestoreDoc("notification_log", logId, { ...logBase, status: "sending" }, writeToken, projectId);
+      if (!created.ok && created.exists) {
+        const raced = await fetchFirestoreDoc(`notification_log/${logId}`, writeToken, projectId).catch(() => null);
+        results.push({ channel, logId, status: raced?.status || "sending", duplicate: true });
+        continue;
+      }
+      logWriteFailed = !created.ok;
+    }
+
+    let outcome;
+    if (skipReason) {
+      outcome = { status: "skipped", provider: "none", providerMessageId: "", error: skipReason };
+    } else if (channel === "email") {
+      outcome = await dispatchNotificationEmail(env, settings, { to: recipientEmail, subject, body, attachment });
+    } else {
+      outcome = await dispatchNotificationWhatsApp(env, settings, {
+        toE164: phone.e164, body, vars, attachInvoice, invoiceLink
+      });
+    }
+    if (invoiceWarning && !outcome.error) outcome = { ...outcome, error: invoiceWarning };
+
+    const finalLog = {
+      ...logBase, status: outcome.status, provider: outcome.provider || "none",
+      providerMessageId: outcome.providerMessageId || "",
+      documentProviderMessageId: outcome.documentProviderMessageId || "",
+      error: outcome.error || "", updatedAt: new Date().toISOString()
+    };
+    const patched = await patchFirestoreDoc(`notification_log/${logId}`, finalLog, writeToken, projectId).catch(() => false);
+    logWriteFailed = logWriteFailed || !patched;
+
+    // إشعار داخل حساب العميل عند الإرسال أو الانتظار في الطابور
+    if (order.userId && ["sent", "queued_provider"].includes(outcome.status)) {
+      await createFirestoreDoc(
+        `users/${encodeURIComponent(String(order.userId))}/notifications`,
+        "ntf_" + (await sha256Hex(logId)).slice(0, 32),
+        {
+          title: subject, body: body.slice(0, 1000), type: "order_update",
+          kind, orderId, orderNumber: vars.orderNumber, channel,
+          deliveryStatus: outcome.status, read: false, createdAt: nowIso
+        },
+        writeToken, projectId
+      ).catch(() => null);
+    }
+    // تنبيه إدارة عند الفشل أو غياب المزود
+    if (["failed", "queued_provider"].includes(outcome.status)) {
+      await createFirestoreDoc(
+        "admin_alerts",
+        "al_" + (await sha256Hex(`${logId}:${finalLog.attempts}:${outcome.status}`)).slice(0, 32),
+        {
+          type: outcome.status === "failed" ? "notification_failed" : "notification_queued_provider",
+          logId, channel, kind, orderId, error: outcome.error || "",
+          resolved: false, createdAt: nowIso
+        },
+        writeToken, projectId
+      ).catch(() => null);
+    }
+
+    results.push({
+      channel, logId, status: outcome.status, provider: outcome.provider || "none",
+      providerMessageId: outcome.providerMessageId || "", error: outcome.error || "",
+      duplicate: false, ...(logWriteFailed ? { logWriteFailed: true } : {})
+    });
+  }
+
+  await writeAuditLog(env, projectId, user, opts.event ? "notifications.event" : "notifications.send", {
+    kind, orderId, templateKey, channels, statuses: results.map((r) => `${r.channel}:${r.status}`)
+  }).catch(() => {});
+  return { ok: true, kind, orderId, orderNumber: vars.orderNumber, templateKey, idempotencyKey, results };
+}
+
+/* ---------- نقاط مركز التحديثات ---------- */
+
+async function handleNotificationsRoute(request, env, projectId, bucket, url, pathname, corsHeaders) {
+  const method = request.method;
+
+  // رابط فاتورة موقّع (عام بالتوقيع فقط، 72 ساعة)
+  if (pathname.startsWith("/invoices/link/") && (method === "GET" || method === "HEAD")) {
+    const token = pathname.slice("/invoices/link/".length);
+    const verified = await verifyInvoiceLinkToken(env, token);
+    if (!verified) return jsonResponse({ ok: false, message: "رابط الفاتورة غير صالح أو منتهٍ." }, 403, corsHeaders);
+    if (!bucket) return jsonResponse({ ok: false, message: "خزنة R2 غير مربوطة." }, 500, corsHeaders);
+    const key = `private/invoices/${sanitizeSegment(verified.uid) || "unknown"}/${sanitizeSegment(verified.orderId) || "order"}.pdf`;
+    let obj = await bucket.get(key);
+    if (!obj) {
+      // إصدار عند الحاجة بحساب خدمة فقط (لا توكن عميل في رابط عام)
+      const saToken = await getServiceAccountToken(env);
+      if (saToken) {
+        const pseudo = { uid: verified.uid, email: "bridge@safaqatkitabiya.com", token: saToken };
+        const order = await fetchOrderDoc(env, projectId, pseudo, verified.kind, verified.orderId);
+        if (order) {
+          await ensureInvoicePdf(env, projectId, pseudo, verified.kind, verified.orderId, order, bucket).catch(() => null);
+          obj = await bucket.get(key);
+        }
+      }
+    }
+    if (!obj) return jsonResponse({ ok: false, code: "INVOICE_NOT_ISSUED", message: "لم تُصدر فاتورة لهذا الطلب بعد." }, 404, corsHeaders);
+    const headers = new Headers(corsHeaders);
+    headers.set("Content-Type", "application/pdf");
+    headers.set("Content-Disposition", `attachment; filename="safaqat-invoice-${sanitizeSegment(verified.orderId)}.pdf"`);
+    headers.set("Cache-Control", "private, no-store");
+    headers.set("Content-Length", String(obj.size || 0));
+    return new Response(method === "HEAD" ? null : obj.body, { status: 200, headers });
+  }
+
+  // Webhook واتساب (تحقق Meta + تحديث حالة التسليم)
+  if (pathname === "/webhooks/whatsapp") {
+    if (method === "GET") {
+      const mode = url.searchParams.get("hub.mode");
+      const verifyToken = url.searchParams.get("hub.verify_token");
+      const challenge = url.searchParams.get("hub.challenge") || "";
+      if (mode === "subscribe" && env?.WHATSAPP_VERIFY_TOKEN && timingSafeEqualStr(verifyToken, String(env.WHATSAPP_VERIFY_TOKEN))) {
+        return new Response(challenge, { status: 200, headers: { "Content-Type": "text/plain" } });
+      }
+      return jsonResponse({ ok: false, message: "فشل تحقق Webhook واتساب." }, 403, corsHeaders);
+    }
+    if (method === "POST") {
+      const raw = await request.text();
+      if (env?.WHATSAPP_APP_SECRET) {
+        const given = String(request.headers.get("X-Hub-Signature-256") || "").replace(/^sha256=/, "");
+        const expected = [...(await hmacBytes(env.WHATSAPP_APP_SECRET, raw))]
+          .map((b) => b.toString(16).padStart(2, "0")).join("");
+        if (!timingSafeEqualStr(given, expected)) {
+          return jsonResponse({ ok: false, message: "توقيع Webhook غير صالح." }, 403, corsHeaders);
+        }
+      }
+      let payload = {};
+      try { payload = JSON.parse(raw || "{}"); } catch (_) { payload = {}; }
+      const statuses = [];
+      for (const entry of payload.entry || []) {
+        for (const change of entry.changes || []) {
+          for (const st of change.value?.statuses || []) statuses.push(st);
+        }
+      }
+      let updated = 0;
+      if (statuses.length) {
+        const token = await getServiceAccountToken(env);
+        if (token) {
+          const logs = await listFirestoreCollection("notification_log", projectId, token, 1000).catch(() => []);
+          for (const st of statuses) {
+            const log = logs.find((l) => l.providerMessageId === st.id || l.documentProviderMessageId === st.id);
+            if (!log) continue;
+            const delivery = String(st.status || "");
+            const patch = { deliveryStatus: delivery, deliveryUpdatedAt: new Date().toISOString() };
+            if (delivery === "failed") {
+              patch.status = "failed";
+              patch.error = `whatsapp_delivery_failed_${Number(st.errors?.[0]?.code) || 0}`;
+            }
+            if (await patchFirestoreDoc(`notification_log/${log.id}`, patch, token, projectId).catch(() => false)) updated++;
+          }
+        }
+      }
+      return jsonResponse({ ok: true, received: statuses.length, updated }, 200, corsHeaders);
+    }
+  }
+
+  if (!pathname.startsWith("/notifications")) return null;
+
+  const user = await requireFirebaseUser(request, projectId);
+  if (!user) return jsonResponse({ ok: false, message: "غير مصرح." }, 401, corsHeaders);
+  const roleInfo = await resolveUserRole(user, projectId);
+  const flags = await getFeatureFlags(projectId, user.token);
+  const centerOn = flagOn(flags, "kontrol.customer_updates");
+  const writeToken = (await getServiceAccountToken(env)) || user.token;
+  const forbid = (perm) => jsonResponse(
+    { ok: false, code: "PERMISSION_DENIED", message: `يلزم صلاحية ${perm}.` }, 403, corsHeaders
+  );
+  const featureOff = () => jsonResponse(
+    { ok: false, code: "FEATURE_DISABLED", message: "مركز تحديثات العملاء موقوف من الإدارة." }, 403, corsHeaders
+  );
+
+  if (pathname === "/notifications/status" && method === "GET") {
+    if (!canNotify(roleInfo, "notifications.view")) return forbid("notifications.view");
+    const { settings } = await getNotificationConfig(env, projectId, user);
+    return jsonResponse({
+      ok: true,
+      providers: {
+        email: {
+          configured: notifyEmailConfigured(env, settings),
+          provider: env?.RESEND_API_KEY && (env?.NOTIFY_FROM_EMAIL || env?.INVOICE_FROM_EMAIL)
+            ? "resend" : env?.MAIL_WEBHOOK_URL && env?.MAIL_WEBHOOK_TOKEN ? "mail_webhook" : "none"
+        },
+        whatsapp: {
+          configured: notifyWhatsappConfigured(env),
+          templateConfigured: Boolean(env?.WHATSAPP_TEMPLATE_NAME),
+          webhookVerifyConfigured: Boolean(env?.WHATSAPP_VERIFY_TOKEN)
+        },
+        invoiceLinkConfigured: invoiceLinkConfigured(env)
+      },
+      flags: {
+        "kontrol.customer_updates": centerOn,
+        "notifications.auto_email": flagOn(flags, "notifications.auto_email"),
+        "notifications.auto_whatsapp": flagOn(flags, "notifications.auto_whatsapp"),
+        "notifications.bulk": flagOn(flags, "notifications.bulk")
+      },
+      settings,
+      templateKeys: NOTIFICATION_TEMPLATE_KEYS,
+      variables: NOTIFICATION_VARIABLES
+    }, 200, { ...corsHeaders, "Cache-Control": "no-store" });
+  }
+
+  if (pathname === "/notifications/templates" && method === "GET") {
+    if (!canNotify(roleInfo, "notifications.view")) return forbid("notifications.view");
+    const { templates, overrides } = await getNotificationConfig(env, projectId, user);
+    return jsonResponse({ ok: true, templates, overrides, defaults: DEFAULT_NOTIFICATION_TEMPLATES, variables: NOTIFICATION_VARIABLES }, 200, corsHeaders);
+  }
+  if (pathname === "/notifications/templates" && method === "PUT") {
+    if (!canNotify(roleInfo, "notifications.templates")) return forbid("notifications.templates");
+    if (!centerOn) return featureOff();
+    const body = await request.json().catch(() => ({}));
+    const overrides = sanitizeNotificationTemplates(body.templates || body);
+    const okWrite = await patchFirestoreDoc("settings/notification_templates", {
+      templates: overrides, updatedBy: user.email, updatedAt: new Date().toISOString()
+    }, writeToken, projectId);
+    if (!okWrite) return jsonResponse({ ok: false, code: "TEMPLATES_WRITE_FAILED", message: "تعذر حفظ القوالب؛ غالباً قواعد Firestore أو غياب حساب خدمة." }, 502, corsHeaders);
+    await writeAuditLog(env, projectId, user, "notifications.templates", { keys: Object.keys(overrides) }).catch(() => {});
+    return jsonResponse({ ok: true, templates: mergeNotificationTemplates(overrides), overrides }, 200, corsHeaders);
+  }
+
+  if (pathname === "/notifications/settings" && method === "GET") {
+    if (!canNotify(roleInfo, "notifications.view")) return forbid("notifications.view");
+    const { settings } = await getNotificationConfig(env, projectId, user);
+    return jsonResponse({ ok: true, settings, defaults: defaultNotificationSettings() }, 200, corsHeaders);
+  }
+  if (pathname === "/notifications/settings" && method === "PUT") {
+    if (!roleInfo.isDeveloper && !canNotify(roleInfo, "notifications.settings")) return forbid("notifications.settings");
+    if (!centerOn) return featureOff();
+    const body = await request.json().catch(() => ({}));
+    const settings = sanitizeNotificationSettings(body.settings || body);
+    const okWrite = await patchFirestoreDoc("settings/notification_settings", {
+      settings, updatedBy: user.email, updatedAt: new Date().toISOString()
+    }, writeToken, projectId);
+    if (!okWrite) return jsonResponse({ ok: false, code: "SETTINGS_WRITE_FAILED", message: "تعذر حفظ الإعدادات؛ غالباً قواعد Firestore أو غياب حساب خدمة." }, 502, corsHeaders);
+    await writeAuditLog(env, projectId, user, "notifications.settings", {}).catch(() => {});
+    return jsonResponse({ ok: true, settings }, 200, corsHeaders);
+  }
+
+  if (pathname === "/notifications/send" && method === "POST") {
+    if (!centerOn) return featureOff();
+    const body = await request.json().catch(() => ({}));
+    const channels = [...new Set((Array.isArray(body.channels) ? body.channels : []).filter((c) => c === "email" || c === "whatsapp"))];
+    if (!channels.length) return jsonResponse({ ok: false, message: "اختر قناة إرسال واحدة على الأقل." }, 400, corsHeaders);
+    for (const ch of channels) {
+      const perm = ch === "email" ? "notifications.send_email" : "notifications.send_whatsapp";
+      if (!canNotify(roleInfo, perm)) return forbid(perm);
+    }
+    if (body.templateKey && !NOTIFICATION_TEMPLATE_KEYS.includes(body.templateKey)) {
+      return jsonResponse({ ok: false, message: "قالب غير معروف." }, 400, corsHeaders);
+    }
+    const result = await sendOrderNotification(env, projectId, user, bucket, url.origin, {
+      kind: body.kind, orderId: body.orderId, templateKey: body.templateKey || "general",
+      channels, customSubject: body.customSubject, customBody: body.customBody,
+      attachInvoice: body.attachInvoice === true,
+      idempotencyKey: body.idempotencyKey || request.headers.get("Idempotency-Key") || "",
+      marketing: typeof body.marketing === "boolean" ? body.marketing : undefined
+    });
+    return jsonResponse(result, result.httpStatus || 200, corsHeaders);
+  }
+
+  if (pathname === "/notifications/event" && method === "POST") {
+    if (!centerOn) return featureOff();
+    const body = await request.json().catch(() => ({}));
+    const templateKey = eventTemplateKey(body.event);
+    if (!templateKey) return jsonResponse({ ok: false, message: "حدث غير معروف." }, 400, corsHeaders);
+    const { settings } = await getNotificationConfig(env, projectId, user);
+    const ev = settings.events[templateKey] || { enabled: true, email: true, whatsapp: true };
+    let channels = [];
+    if (ev.enabled) {
+      if (ev.email && flagOn(flags, "notifications.auto_email")) channels.push("email");
+      if (ev.whatsapp && flagOn(flags, "notifications.auto_whatsapp")) channels.push("whatsapp");
+    }
+    if (Array.isArray(body.channels)) channels = channels.filter((c) => body.channels.includes(c));
+    if (!channels.length) {
+      return jsonResponse({ ok: true, skipped: true, reason: "event_or_channel_disabled", templateKey, results: [] }, 200, corsHeaders);
+    }
+    // الحدث التلقائي لا يفشل كلياً لصلاحية قناة واحدة؛ يُرسل بما يملكه المستدعي
+    channels = channels.filter((ch) =>
+      canNotify(roleInfo, ch === "email" ? "notifications.send_email" : "notifications.send_whatsapp"));
+    if (!channels.length) return forbid("notifications.send_email / notifications.send_whatsapp");
+    const result = await sendOrderNotification(env, projectId, user, bucket, url.origin, {
+      kind: body.kind, orderId: body.orderId, templateKey, channels,
+      attachInvoice: body.attachInvoice === true || templateKey === "invoice_issued",
+      event: String(body.event || templateKey), marketing: false
+    });
+    return jsonResponse(result, result.httpStatus || 200, corsHeaders);
+  }
+
+  if (pathname === "/notifications/log" && method === "GET") {
+    if (!canNotify(roleInfo, "notifications.log")) return forbid("notifications.log");
+    const limit = Math.min(200, Math.max(1, Number(url.searchParams.get("limit")) || 50));
+    const search = String(url.searchParams.get("search") || "").trim().toLowerCase();
+    const logs = await listFirestoreCollection("notification_log", projectId, writeToken, 1000).catch(() => []);
+    const items = logs
+      .filter((l) => !search || [l.orderId, l.orderNumber, l.invoiceNumber, l.channel, l.templateKey, l.status, l.actorEmail, l.recipientMasked]
+        .join(" ").toLowerCase().includes(search))
+      .sort((a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")))
+      .slice(0, limit)
+      .map((l) => ({
+        id: l.id, actorEmail: l.actorEmail || "", createdAt: l.createdAt || "", updatedAt: l.updatedAt || "",
+        kind: l.kind || "", orderId: l.orderId || "", orderNumber: l.orderNumber || "",
+        invoiceNumber: l.invoiceNumber || "", channel: l.channel || "", templateKey: l.templateKey || "",
+        event: l.event || "", status: l.status || "", deliveryStatus: l.deliveryStatus || "",
+        provider: l.provider || "", providerMessageId: l.providerMessageId || "",
+        error: l.error || "", recipientMasked: l.recipientMasked || "",
+        attempts: Number(l.attempts || 0), idempotencyKey: l.idempotencyKey || ""
+      }));
+    return jsonResponse({ ok: true, count: items.length, items }, 200, { ...corsHeaders, "Cache-Control": "no-store" });
+  }
+
+  if (pathname === "/notifications/retry" && method === "POST") {
+    if (!centerOn) return featureOff();
+    const body = await request.json().catch(() => ({}));
+    const logId = String(body.logId || "").trim();
+    if (!logId) return jsonResponse({ ok: false, message: "يلزم معرّف السجل." }, 400, corsHeaders);
+    const log = await fetchFirestoreDoc(`notification_log/${encodeURIComponent(logId)}`, writeToken, projectId).catch(() => null);
+    if (!log) return jsonResponse({ ok: false, message: "سجل الإشعار غير موجود." }, 404, corsHeaders);
+    const channelPerm = log.channel === "whatsapp" ? "notifications.send_whatsapp" : "notifications.send_email";
+    if (!canNotify(roleInfo, "notifications.log") && !canNotify(roleInfo, channelPerm)) return forbid("notifications.log");
+    if (log.status === "sent") return jsonResponse({ ok: true, duplicate: true, logId, status: "sent" }, 200, corsHeaders);
+    if (log.kind === "test") {
+      return jsonResponse(await sendTestNotification(env, projectId, user, log.channel, log), 200, corsHeaders);
+    }
+    const p = log.payload || {};
+    if (!p.orderId) return jsonResponse({ ok: false, message: "لا توجد حمولة كافية لإعادة المحاولة." }, 400, corsHeaders);
+    const result = await sendOrderNotification(env, projectId, user, bucket, url.origin, {
+      kind: p.kind, orderId: p.orderId, templateKey: p.templateKey,
+      channels: [log.channel], customSubject: p.customSubject, customBody: p.customBody,
+      attachInvoice: p.attachInvoice === true, marketing: p.marketing === true,
+      event: p.event || "", idempotencyKey: log.idempotencyKey, forceRetry: true
+    });
+    return jsonResponse(result, result.httpStatus || 200, corsHeaders);
+  }
+
+  if (pathname === "/notifications/test" && method === "POST") {
+    if (!roleInfo.isDeveloper) return jsonResponse({ ok: false, message: "إرسال الاختبار للمطور فقط." }, 403, corsHeaders);
+    const body = await request.json().catch(() => ({}));
+    const channel = body.channel === "whatsapp" ? "whatsapp" : "email";
+    const result = await sendTestNotification(env, projectId, user, channel, null);
+    return jsonResponse(result, result.httpStatus || 200, corsHeaders);
+  }
+
+  if (pathname === "/notifications/bulk" && method === "POST") {
+    if (!centerOn) return featureOff();
+    if (!flagOn(flags, "notifications.bulk")) {
+      return jsonResponse({ ok: false, code: "FEATURE_DISABLED", message: "الإرسال الجماعي موقوف؛ فعّل مفتاح notifications.bulk أولاً." }, 403, corsHeaders);
+    }
+    if (!canNotify(roleInfo, "notifications.bulk")) return forbid("notifications.bulk");
+    const body = await request.json().catch(() => ({}));
+    const channels = [...new Set((Array.isArray(body.channels) ? body.channels : []).filter((c) => c === "email" || c === "whatsapp"))];
+    const orderIds = [...new Set((Array.isArray(body.orderIds) ? body.orderIds : []).map((x) => String(x).trim()).filter(Boolean))];
+    if (!channels.length || !orderIds.length) return jsonResponse({ ok: false, message: "يلزم قناة وقائمة طلبات." }, 400, corsHeaders);
+    if (orderIds.length > 50) return jsonResponse({ ok: false, message: "الحد الأقصى للإرسال الجماعي 50 طلباً في المرة." }, 400, corsHeaders);
+    for (const ch of channels) {
+      const perm = ch === "email" ? "notifications.send_email" : "notifications.send_whatsapp";
+      if (!canNotify(roleInfo, perm)) return forbid(perm);
+    }
+    if (body.templateKey && !NOTIFICATION_TEMPLATE_KEYS.includes(body.templateKey)) {
+      return jsonResponse({ ok: false, message: "قالب غير معروف." }, 400, corsHeaders);
+    }
+    const bulkKey = String(body.idempotencyKey || `bulk:${crypto.randomUUID()}`).slice(0, 120);
+    const results = [];
+    for (const orderId of orderIds) {
+      // تسلسلي عمداً احتراماً لحدود المزودين
+      results.push(await sendOrderNotification(env, projectId, user, bucket, url.origin, {
+        kind: body.kind, orderId, templateKey: body.templateKey || "general", channels,
+        customSubject: body.customSubject, customBody: body.customBody,
+        attachInvoice: body.attachInvoice === true,
+        idempotencyKey: `${bulkKey}:${orderId}`,
+        marketing: typeof body.marketing === "boolean" ? body.marketing : undefined
+      }));
+    }
+    const summary = { sent: 0, queued_provider: 0, failed: 0, skipped: 0, duplicate: 0 };
+    for (const r of results) for (const x of r.results || []) {
+      if (x.duplicate) summary.duplicate++;
+      else if (summary[x.status] !== undefined) summary[x.status]++;
+    }
+    await writeAuditLog(env, projectId, user, "notifications.bulk", { count: orderIds.length, channels, summary }).catch(() => {});
+    return jsonResponse({ ok: true, count: orderIds.length, summary, results }, 200, corsHeaders);
+  }
+
+  return jsonResponse({ ok: false, message: "نقطة إشعارات غير معروفة." }, 404, corsHeaders);
+}
+
+// اختبار للمطور فقط، ولوجهته هو من البيئة حصراً (لا وجهة من الطلب)
+async function sendTestNotification(env, projectId, user, channel, existingLog) {
+  const { settings } = await getNotificationConfig(env, projectId, user);
+  const writeToken = (await getServiceAccountToken(env)) || user.token;
+  const subject = "رسالة اختبار — مركز تحديثات دار صفقات كتابية";
+  const body = "هذه رسالة اختبار من مركز تحديثات عملاء دار صفقات كتابية للتأكد من تهيئة قناة الإرسال.";
+  let outcome, recipient = "";
+  if (channel === "email") {
+    recipient = String(env?.TEST_NOTIFY_EMAIL || "").trim().toLowerCase();
+    if (!isValidEmail(recipient)) {
+      return { ok: false, httpStatus: 400, code: "TEST_RECIPIENT_NOT_CONFIGURED", message: "اضبط TEST_NOTIFY_EMAIL في بيئة Worker أولاً؛ لا يُرسل الاختبار لأي عميل." };
+    }
+    outcome = await dispatchNotificationEmail(env, settings, { to: recipient, subject, body, attachment: null });
+  } else {
+    const phone = normalizePhone(env?.TEST_NOTIFY_PHONE || "");
+    if (!phone.valid) {
+      return { ok: false, httpStatus: 400, code: "TEST_RECIPIENT_NOT_CONFIGURED", message: "اضبط TEST_NOTIFY_PHONE برقم دولي صالح في بيئة Worker أولاً؛ لا يُرسل الاختبار لأي عميل." };
+    }
+    recipient = phone.e164;
+    outcome = await dispatchNotificationWhatsApp(env, settings, {
+      toE164: phone.e164, body, attachInvoice: false, invoiceLink: "",
+      vars: { customerName: "المطور", orderNumber: "TEST", status: "اختبار", invoiceNumber: "TEST" }
+    });
+  }
+  const nowIso = new Date().toISOString();
+  const logId = existingLog?.id || "n_" + (await sha256Hex(`test:${channel}:${crypto.randomUUID()}`)).slice(0, 40);
+  const logData = {
+    actorEmail: user.email, kind: "test", orderId: "", orderNumber: "", invoiceNumber: "",
+    userId: user.uid, channel, templateKey: "general", event: "test", marketing: false,
+    recipientMasked: maskRecipient(channel, recipient), subject, bodyPreview: body,
+    idempotencyKey: existingLog?.idempotencyKey || `test:${logId}`, attachInvoice: false,
+    payload: { kind: "test", orderId: "", templateKey: "general", channel, customSubject: "", customBody: "", attachInvoice: false, marketing: false, event: "test" },
+    attempts: Number(existingLog?.attempts || 0) + 1,
+    createdAt: existingLog?.createdAt || nowIso, updatedAt: nowIso,
+    status: outcome.status, provider: outcome.provider || "none",
+    providerMessageId: outcome.providerMessageId || "", error: outcome.error || ""
+  };
+  if (existingLog) await patchFirestoreDoc(`notification_log/${logId}`, logData, writeToken, projectId).catch(() => false);
+  else await createFirestoreDoc("notification_log", logId, logData, writeToken, projectId).catch(() => null);
+  if (["failed", "queued_provider"].includes(outcome.status)) {
+    await createFirestoreDoc("admin_alerts",
+      "al_" + (await sha256Hex(`${logId}:${logData.attempts}:${outcome.status}`)).slice(0, 32),
+      { type: outcome.status === "failed" ? "notification_failed" : "notification_queued_provider", logId, channel, kind: "test", orderId: "", error: outcome.error || "", resolved: false, createdAt: nowIso },
+      writeToken, projectId).catch(() => null);
+  }
+  return { ok: true, channel, logId, status: outcome.status, provider: outcome.provider || "none", error: outcome.error || "" };
+}
+
+
 /* ---------- تشكيل عربي مبسط (أشكال تقديمية) لفاتورة PDF ---------- */
 
 const ARABIC_FORMS = {
@@ -3169,4 +4193,10 @@ function assemblePdf(pagesOps, inv) {
 }
 
 // للاختبارات المحلية فقط
-export const __test = { buildInvoicePdf, shapeArabic, visualSegments, hasPermission, flagOn, normalizePermissions };
+export const __test = {
+  buildInvoicePdf, shapeArabic, visualSegments, hasPermission, flagOn, normalizePermissions,
+  renderNotificationTemplate, normalizePhone, eventTemplateKey,
+  sanitizeNotificationSettings, sanitizeNotificationTemplates, mergeNotificationTemplates,
+  DEFAULT_NOTIFICATION_TEMPLATES, NOTIFICATION_TEMPLATE_KEYS,
+  createInvoiceLink, verifyInvoiceLinkToken
+};

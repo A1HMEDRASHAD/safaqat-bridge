@@ -1,4 +1,4 @@
-# جسر صفقات كتابية (safaqat-bridge) — v3.5
+# جسر صفقات كتابية (safaqat-bridge) — v3.6
 
 Cloudflare Worker + R2 + Firebase Auth (RS256). لا أسرار في الكود؛ الأسرار
 تُضبط في بيئة Worker فقط (انظر «التهيئة المطلوبة»).
@@ -6,7 +6,7 @@ Cloudflare Worker + R2 + Firebase Auth (RS256). لا أسرار في الكود�
 ## نقاط النهاية
 
 ### عامة / فهرسة
-- `GET /health` — جاهزية، وهل مزود بريد الفواتير مهيأ (بلا قيم أسرار).
+- `GET /health` — جاهزية، وهل مزودا بريد الفواتير/الإشعارات وواتساب ورابط الفاتورة الموقّع مهيأة (بلا قيم أسرار).
 - `GET /sitemap.xml` — خريطة ديناميكية: كل الكتب المنشورة والمؤلفين بروابط
   متجر حقيقية (`?p=book&id=` / `?p=author&id=`) + التعاقدات المنشورة +
   صفحات ثابتة، مع `lastmod` حقيقي. تُبنى بصفحات Firestore (300/صفحة).
@@ -62,6 +62,47 @@ Cloudflare Worker + R2 + Firebase Auth (RS256). لا أسرار في الكود�
   مرفقاً لبريد العميل إن هُيئ مزود بريد؛ وإلا ترجع `queued_provider`.
 - `GET /invoices/:orderId.pdf` — تحميل لصاحب الطلب أو `orders.view` فقط.
 
+### مركز تحديثات العملاء (v3.6) — بريد + واتساب + داخل الحساب
+صلاحيات دقيقة: `notifications.view/send_email/send_whatsapp/templates/bulk/log/settings`
+(المطور/الأدمن يمران دائماً). مفاتيح: `kontrol.customer_updates` و
+`notifications.auto_email` و`notifications.auto_whatsapp` مفعّلة افتراضياً،
+و`notifications.bulk` مطفأ افتراضياً. إعدادات كل حدث/قناة في
+`settings/notification_settings` (`events{key:{enabled,email,whatsapp}}` +
+اختيار مزود غير سري)، والقوالب العربية الافتراضية في الكود وتُجاوز من
+`settings/notification_templates`. متغيرات القالب: `{{customerName}}`
+`{{orderNumber}}` `{{invoiceNumber}}` `{{total}}` `{{status}}`
+`{{trackingUrl}}` `{{storeName}}` `{{supportEmail}}` `{{subscriptionEnd}}`
+وغيرها؛ HTML البريد يُهرَّب كاملاً فلا حقن من المتغيرات.
+- `GET /notifications/status` — تهيئة المزودين (بلا قيم) والمفاتيح والإعدادات.
+- `GET/PUT /notifications/templates` و`GET/PUT /notifications/settings`.
+- `POST /notifications/send` — `{kind, orderId, templateKey, channels,
+  customSubject?, customBody?, attachInvoice?, idempotencyKey?, marketing?}`
+  بصلاحية لكل قناة. `general` تسويقي افتراضياً ما لم `marketing:false`.
+- `POST /notifications/event` — `{kind, orderId, event}` عند تغير الحالة
+  (أسماء القوالب أو حالات مثل `paid/shipped`)؛ يحترم إعداد الحدث/القناة
+  ومفتاحي الأتمتة، وعدم تكرار بمفتاح حدث+طلب+حالة.
+- `GET /notifications/log?limit&search`، `POST /notifications/retry {logId}`،
+  `POST /notifications/bulk` (خلف المفتاح+الصلاحية، 50 طلباً كحد أقصى)،
+  `POST /notifications/test {channel}` للمطور فقط ولوجهته من
+  `TEST_NOTIFY_EMAIL/PHONE` حصراً.
+- الإرسال: بريد Resend (`RESEND_API_KEY` + `NOTIFY_FROM_EMAIL` أو
+  `INVOICE_FROM_EMAIL`) مع مرفق PDF عند `attachInvoice`، أو `MAIL_WEBHOOK_*`؛
+  واتساب Meta Cloud API (`WHATSAPP_TOKEN` + `WHATSAPP_PHONE_NUMBER_ID`)،
+  قالب معتمد `WHATSAPP_TEMPLATE_NAME/LANG` إن ضُبط (معاملاته بالترتيب:
+  اسم العميل، رقم الطلب، الحالة) وإلا نص + مستند فاتورة برابط موقّع.
+  غياب المزود = `queued_provider` محفوظ في `notification_log` بحمولة إعادة
+  محاولة، وفشل المزود = `failed` بخطأ مختصر بلا أسرار.
+- `GET /invoices/link/:token` — رابط فاتورة HMAC-SHA256 بسر
+  `NOTIFY_LINK_SECRET` (16 حرفاً فأكثر) ينتهي بعد 72 ساعة ويخدم PDF من R2؛
+  بلا السر لا يُولَّد أي رابط عام.
+- `GET/POST /webhooks/whatsapp` — تحقق `WHATSAPP_VERIFY_TOKEN` (وتوقيع
+  `WHATSAPP_APP_SECRET` إن ضُبط) وتحديث حالة التسليم في السجل.
+- تفضيلات العميل `users/{uid}.notificationPrefs`: التسويقي يحترم إلغاء
+  الاشتراك، والمعاملة لا تُمنع به، وواتساب يحتاج رقماً دولياً صالحاً
+  (تطبيع محلي مصري/سعودي/يمني) وموافقة صريحة `false` تُحترم دائماً.
+  كل إرسال/طابور يكتب `users/{uid}/notifications`، وكل فشل/طابور يكتب
+  `admin_alerts`. الكتابة المميزة تحتاج حساب خدمة Firebase كما أعلاه.
+
 ### ملفات وصلاحيات دقيقة
 - `POST /upload` — الموظف يحتاج فعل وحدته (مثلاً `books.ebook_file` لملفات
   الكتب، `contracts.create` لصور التعاقدات) لا مجرد كونه موظفاً؛ المفاتيح
@@ -96,7 +137,15 @@ Cloudflare Worker + R2 + Firebase Auth (RS256). لا أسرار في الكود�
    تنبيه: فتح حساب PayPal للاستلام والسحب قد يتطلب تحقق هوية/حساباً
    بنكياً حسب البلد، والاستلام غير متاح في كل الدول؛ وPayPal يخصم عمولة
    عن كل عملية. تأكد من أهلية حساب الاستلام قبل قلب المفتاح.
-4. متغيرات عادية: `FIREBASE_PROJECT_ID`، `STORE_ORIGIN` (في wrangler.toml).
+4. **مركز تحديثات العملاء** (v3.6): `NOTIFY_FROM_EMAIL` (اختياري، وإلا
+   `INVOICE_FROM_EMAIL`)، واتساب: `WHATSAPP_TOKEN` (Secret) +
+   `WHATSAPP_PHONE_NUMBER_ID` + اختيارياً `WHATSAPP_TEMPLATE_NAME` /
+   `WHATSAPP_TEMPLATE_LANG` / `WHATSAPP_VERIFY_TOKEN` (Secret) /
+   `WHATSAPP_APP_SECRET` (Secret) / `WHATSAPP_API_VERSION`، ورابط الفاتورة:
+   `NOTIFY_LINK_SECRET` (Secret، 16 حرفاً فأكثر)، واختبار المطور:
+   `TEST_NOTIFY_EMAIL` / `TEST_NOTIFY_PHONE`. بلا مزود تبقى الرسائل
+   `queued_provider` في السجل ولا تُدّعى مرسلة.
+5. متغيرات عادية: `FIREBASE_PROJECT_ID`، `STORE_ORIGIN` (في wrangler.toml).
 
 ## ربط الفهرسة بنطاق المتجر (Cloudflare، بلا كود)
 الخريطة تعمل الآن على نطاق الجسر وتشير لروابط المتجر. لتقديمها من نطاق
@@ -108,4 +157,5 @@ Cloudflare Worker + R2 + Firebase Auth (RS256). لا أسرار في الكود�
 `node --test tests/bridge.test.mjs` — محاكاة Firestore/R2/بريد/PayPal وJWT
 حقيقي: sitemap، كتالوج/تعاقدات، تسعير وكوبون ذرّي، اشتراك، دفع PayPal
 (رفض والمفتاح مطفأ، تحويل خادمي، منع تكرار، عدم تطابق مبلغ)، فاتورة PDF
-وبريد، صلاحيات دقيقة، إيصالات خاصة، مفاتيح ميزات، وانحدار مرحلة 1.
+وبريد، صلاحيات دقيقة، إيصالات خاصة، مفاتيح ميزات، مركز تحديثات العملاء
+(قوالب/هاتف/طابور/واتساب/رابط موقّع/Webhook/تفضيلات/جماعي)، وانحدار مرحلة 1.
