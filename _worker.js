@@ -2198,6 +2198,9 @@ const FEATURE_CATALOG = {
   "notifications.bulk": { scope: "kontrol", label: "إرسال تحديثات جماعي", def: false },
   "notifications.auto": { scope: "kontrol", label: "تحديثات تلقائية عند تغير الحالة", def: true },
   "kontrol.attendance": { scope: "kontrol", label: "الحضور والإجازات", def: false },
+  "kontrol.tasks": { scope: "kontrol", label: "المهام والإشعارات الداخلية", def: false },
+  "kontrol.reports": { scope: "kontrol", label: "تقارير المؤسسة", def: false },
+  "kontrol.assistant": { scope: "kontrol", label: "مساعد الكنترول الذكي", def: true },
   // أقسام المتجر القائمة: مفاتيحها في سجل الكنترول، فيجب أن يقبل الجسر تبديلها
   "store.section.paperBooks": { scope: "public", label: "قسم الكتب الورقية", def: true },
   "store.section.ebooks": { scope: "public", label: "قسم الكتب الإلكترونية", def: true },
