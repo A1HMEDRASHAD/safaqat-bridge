@@ -315,6 +315,7 @@ export default {
           .replace(/^\/+|\/+$/g, "");
         const bookId = String(formData.get("bookId") || "").trim();
         const replaceKey = String(formData.get("replaceKey") || "").trim();
+        const oldKey = String(formData.get("oldKey") || "").trim();
 
         if (!file || typeof file.arrayBuffer !== "function") {
           return jsonResponse({ ok: false, message: "لم يتم إرفاق أي ملف." }, 400, corsHeaders);
@@ -412,14 +413,17 @@ export default {
         // فلا تتراكم نسخ الغلاف/ملف الكتاب. يُقبل فقط داخل مجلد الرفع نفسه
         // وبامتداد الملف نفسه، حتى لا يُستعمل لحذف/تغطية ملفات أخرى.
         const ext = (cleanName.match(/\.[a-z0-9]+$/i) || [""])[0].toLowerCase();
-        const validReplaceKey =
-          replaceKey &&
-          !replaceKey.includes("..") &&
-          /^[a-z0-9/_.-]+$/i.test(replaceKey) &&
-          replaceKey.startsWith(`${rawFolder}/`) &&
-          ext && replaceKey.toLowerCase().endsWith(ext)
-            ? replaceKey
-            : "";
+        // قاعدة الاستبدال العامة: أي ملف يُستبدل يُحذف قديمه فعلاً.
+        // replaceKey بمفتاح ثابت (حتى لو تغيّر الامتداد: نفس الجذع + امتداد جديد
+        // ويُحذف القديم)، وoldKey للمفتاح السابق العشوائي يُحذف بعد نجاح الرفع.
+        const validKeyInFolder = (k) =>
+          k && !k.includes("..") && /^[a-z0-9/_.-]+$/i.test(k) && k.startsWith(`${rawFolder}/`);
+        const validReplaceKey = validKeyInFolder(replaceKey) && ext
+          ? (replaceKey.toLowerCase().endsWith(ext)
+              ? replaceKey
+              : replaceKey.replace(/\.[a-z0-9]+$/i, "") + ext)
+          : "";
+        const validOldKey = validKeyInFolder(oldKey) ? oldKey : "";
         const key = validReplaceKey ||
           (rawFolder === "books"
             ? `books/${sanitizeSegment(bookId) || Date.now()}_${rand}_${cleanName}`
@@ -445,6 +449,13 @@ export default {
             originalName: cleanName
           }
         });
+        // حذف القديم فعلاً: المفتاح السابق العشوائي، ومفتاح الاستبدال بامتداده القديم
+        const deletedOld = [];
+        for (const k of [validOldKey, replaceKey]) {
+          if (k && k !== key && validKeyInFolder(k)) {
+            await bucket.delete(k).then(() => deletedOld.push(k)).catch(() => {});
+          }
+        }
         // إن تغيّر الامتداد عند الاستبدال، احذف شقيق المفتاح الثابت القديم
         if (validReplaceKey || rawFolder === "public/apk") {
           const stem = key.replace(/\.[a-z0-9]+$/i, "");
@@ -472,7 +483,8 @@ export default {
             key,
             url: fileUrl,
             size: file.size,
-            contentType
+            contentType,
+            deletedOld
           },
           200,
           corsHeaders
@@ -601,10 +613,15 @@ export default {
         }
         // حذف مقيد بنطاق صلاحية الوحدة: لا حذف أي مفتاح R2 لمجرد كون الحساب موظفاً
         const deletePerm = keyDeletePermission(key);
-        const canDelete =
+        let canDelete =
           roleInfo.isDeveloper ||
           roleInfo.isAdmin ||
           (deletePerm && hasPermission(roleInfo, deletePerm) && hasPermission(roleInfo, "files.delete"));
+        // صاحب الصورة يحذف صورته القديمة بنفسه عند الاستبدال (أفاتار/بنر)
+        if (!canDelete && key.startsWith("public/avatars/")) {
+          const head = await bucket.head(key).catch(() => null);
+          if (head?.customMetadata?.uploadedBy && head.customMetadata.uploadedBy === user.email) canDelete = true;
+        }
         if (!canDelete) {
           return jsonResponse(
             { ok: false, message: `الحذف من هذا النطاق يحتاج صلاحية ${deletePerm || "files.delete"}.` },
