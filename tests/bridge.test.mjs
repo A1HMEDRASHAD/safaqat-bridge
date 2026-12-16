@@ -456,6 +456,27 @@ test("مفاتيح الميزات: تبديل للمطور فقط", async () => 
   assert.equal(ok.status, 200);
   assert.equal(db.settings.features.flags["design.glass_v2"].on, true);
   assert.equal((await call("/admin/features", json(dev, { key: "store.guest_checkout", on: true }))).status, 400);
+  // مفاتيح أقسام المتجر والإشعارات العامة من سجل الكنترول مقبولة لا «مجهولة»
+  assert.equal((await call("/admin/features", json(dev, { key: "store.section.reviews", on: false }))).status, 200);
+  assert.equal(db.settings.features.flags["store.section.reviews"].on, false);
+  // خريطة كاملة من الكنترول: تُحفظ مفاتيحها، والمجهول يُسقط، والضيف يُفرض مطفأً
+  const full = await call("/admin/features", json(dev, {
+    key: "kontrol.inventory", on: true,
+    flags: {
+      "kontrol.inventory": { on: true },
+      "store.section.reviews": { on: true },
+      "store.guest_checkout": { on: true },
+      "unknown.key": { on: true }
+    }
+  }));
+  assert.equal(full.status, 200);
+  assert.equal(db.settings.features.flags["kontrol.inventory"].on, true);
+  assert.equal(db.settings.features.flags["store.section.reviews"].on, true);
+  assert.equal(db.settings.features.flags["store.guest_checkout"].on, false);
+  assert.equal(db.settings.features.flags["unknown.key"], undefined);
+  // إعادة الحالة كما كانت لبقية الاختبارات
+  await call("/admin/features", json(dev, { key: "kontrol.inventory", on: false }));
+  await call("/admin/features", json(dev, { key: "design.glass_v2", on: false }));
 });
 
 test("انحدار مرحلة 1: معاينة مقتطعة وRange وCORS مقيد", async () => {

@@ -109,6 +109,11 @@ export default {
             service: "safaqat-bridge",
             version: "3.6",
             // هل أسرار PayPal وسعر التحويل مهيأة في البيئة (بلا قيم)
+            // هل سر حساب خدمة Firebase مهيأ (قيمة منطقية فقط، بلا أي سر):
+            // بدونه كتابة settings/features بتوكن المستخدم وترفضها القواعد الحية
+            serviceAccountConfigured: Boolean(
+              env?.FIREBASE_SA_CLIENT_EMAIL && env?.FIREBASE_SA_PRIVATE_KEY
+            ),
             paypalConfigured: Boolean(
               env?.PAYPAL_CLIENT_ID && env?.PAYPAL_CLIENT_SECRET && Number(env?.PAYPAL_EGP_PER_USD) > 0
             ),
@@ -135,7 +140,6 @@ export default {
             podcastProxy: true,
             podcastAudioProxy: true,
             saadCompatible: true,
-            serviceAccountConfigured: Boolean(env?.FIREBASE_SA_CLIENT_EMAIL && env?.FIREBASE_SA_PRIVATE_KEY),
             timestamp: new Date().toISOString()
           },
           200,
@@ -911,47 +915,68 @@ export default {
         }
         const body = await request.json().catch(() => ({}));
         const key = String(body.key || "").trim();
-        // كتالوج الجسر جزء من كتالوج الكنترول الأوسع: المطور وحده يصل هنا،
-        // فنقبل أي مفتاح كنترول بصيغة سليمة مع scope/label منه، عدا الملغي نهائياً.
-        // هذا هو مسار الكتابة الرسمي لأن قواعد Firestore الحية تمنع كتابة
-        // settings/features مباشرة من الكنترول (Missing or insufficient permissions).
-        const catalogEntry = FEATURE_CATALOG[key] || null;
-        const scope = catalogEntry ? catalogEntry.scope
-          : (["public", "kontrol", "design"].includes(String(body.scope || "")) ? String(body.scope) : "kontrol");
-        const label = catalogEntry ? catalogEntry.label : String(body.label || key).slice(0, 160);
-        if (!/^[a-z][a-z0-9_]*(\.[a-zA-Z0-9_]+)+$/.test(key) || key === "store.guest_checkout") {
+        if (!FEATURE_CATALOG[key] || key === "store.guest_checkout") {
           return jsonResponse({ ok: false, message: "مفتاح ميزة غير معروف أو ملغي بقرار الإدارة." }, 400, corsHeaders);
         }
         const on = body.on === true;
         const saToken = await getServiceAccountToken(env);
-        const current = (await fetchFirestoreDoc("settings/features", saToken || user.token, projectId)) || {};
+        // القراءة بحساب الخدمة إن وُجد: قواعد Firestore الحية تمنع حتى قراءة
+        // settings/features بتوكن المستخدم، فبدونه تبدو الوثيقة غائبة دائماً.
+        const current =
+          (await fetchFirestoreDoc("settings/features", saToken || user.token, projectId)) || {};
         const flags = { ...(current.flags || {}) };
+        // الكنترول يرسل خريطة مفاتيحه كاملة حتى لا تُطمس مفاتيح أخرى عند
+        // أول كتابة؛ تُقبل فقط مفاتيح السجل وبقيم منطقية، والشراء كضيف
+        // يُفرض مطفأً مهما أُرسل (قرار إدارة ملزم).
+        if (body.flags && typeof body.flags === "object") {
+          for (const [k, v] of Object.entries(body.flags)) {
+            if (!FEATURE_CATALOG[k]) continue;
+            const entryOn = typeof v === "boolean" ? v : v && typeof v === "object" ? v.on === true : null;
+            if (entryOn === null) continue;
+            flags[k] = {
+              ...(typeof flags[k] === "object" && flags[k] ? flags[k] : {}),
+              on: k === "store.guest_checkout" ? false : entryOn,
+              scope: FEATURE_CATALOG[k].scope,
+              label: FEATURE_CATALOG[k].label
+            };
+          }
+        }
         flags[key] = {
           ...(typeof flags[key] === "object" && flags[key] ? flags[key] : {}),
           on,
-          scope,
-          label,
+          scope: FEATURE_CATALOG[key].scope,
+          label: FEATURE_CATALOG[key].label,
           updatedBy: user.email,
           updatedAt: new Date().toISOString()
         };
+        const writeToken = saToken || user.token;
         const okWrite = await patchFirestoreDoc(
           "settings/features",
           { version: Number(current.version || 0) + 1, flags, updatedBy: user.email, updatedAt: new Date().toISOString() },
-          saToken || user.token,
+          writeToken,
           projectId
         );
         if (!okWrite) {
           return jsonResponse(
-            { ok: false, code: "FEATURE_WRITE_FAILED", serviceAccountConfigured: Boolean(saToken), message: saToken
-              ? "تعذر حفظ المفتاح رغم حساب خدمة الجسر؛ راجع صلاحيات حساب الخدمة في Firebase."
-              : "تعذر حفظ المفتاح: قواعد Firestore تمنع الكتابة المباشرة، ويلزم ضبط سرّي FIREBASE_SA_CLIENT_EMAIL وFIREBASE_SA_PRIVATE_KEY في الجسر ليكتب بحساب خدمة." },
+            {
+              ok: false,
+              code: "FEATURE_WRITE_FAILED",
+              serviceAccountConfigured: Boolean(saToken),
+              message: saToken
+                ? "تعذر حفظ المفتاح رغم حساب الخدمة؛ راجع صلاحيات حساب الخدمة على مشروع Firebase."
+                : "تعذر حفظ المفتاح: قواعد Firestore تمنع كتابة settings/features بتوكن المستخدم، وسر حساب خدمة Firebase غير مهيأ في الجسر (FIREBASE_SA_CLIENT_EMAIL + FIREBASE_SA_PRIVATE_KEY) أو يلزم نشر قاعدة تسمح للمطور بالكتابة."
+            },
             502,
             corsHeaders
           );
         }
         featureFlagsCache = { flags: null, expiresAt: 0 };
         await writeAuditLog(env, projectId, user, "features.toggle", { key, on }).catch(() => {});
-        return jsonResponse({ ok: true, key, on, flags }, 200, corsHeaders);
+        return jsonResponse(
+          { ok: true, key, on, viaServiceAccount: Boolean(saToken) },
+          200,
+          corsHeaders
+        );
       }
 
       if (pathname === "/admin/permissions" && request.method === "GET") {
@@ -2063,6 +2088,19 @@ const FEATURE_CATALOG = {
   "notifications.auto_email": { scope: "kontrol", label: "إشعارات بريد تلقائية عند تغير الحالة", def: true },
   "notifications.auto_whatsapp": { scope: "kontrol", label: "إشعارات واتساب تلقائية عند تغير الحالة", def: true },
   "notifications.bulk": { scope: "kontrol", label: "إرسال تحديثات جماعي", def: false },
+  "notifications.auto": { scope: "kontrol", label: "تحديثات تلقائية عند تغير الحالة", def: true },
+  "kontrol.attendance": { scope: "kontrol", label: "الحضور والإجازات", def: false },
+  // أقسام المتجر القائمة: مفاتيحها في سجل الكنترول، فيجب أن يقبل الجسر تبديلها
+  "store.section.paperBooks": { scope: "public", label: "قسم الكتب الورقية", def: true },
+  "store.section.ebooks": { scope: "public", label: "قسم الكتب الإلكترونية", def: true },
+  "store.section.accessories": { scope: "public", label: "قسم الإكسسوارات", def: true },
+  "store.section.authors": { scope: "public", label: "دليل المؤلفين", def: true },
+  "store.section.authorSnippets": { scope: "public", label: "مقتطفات المؤلفين", def: true },
+  "store.section.offers": { scope: "public", label: "العروض والباكجات", def: true },
+  "store.section.events": { scope: "public", label: "المعارض والفعاليات", def: true },
+  "store.section.distribution": { scope: "public", label: "نقاط التوزيع", def: true },
+  "store.section.reviews": { scope: "public", label: "التقييمات", def: true },
+  "store.section.podcast": { scope: "public", label: "البودكاست", def: true },
   "kontrol.accounting": { scope: "kontrol", label: "وحدة المحاسبة", def: false },
   "kontrol.inventory": { scope: "kontrol", label: "وحدة المخزون", def: false },
   "kontrol.employees": { scope: "kontrol", label: "وحدة الموظفين", def: false }

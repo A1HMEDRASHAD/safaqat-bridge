@@ -47,9 +47,15 @@ service cloud.firestore {
       allow read: if hasPerm('notifications.view') || isAdmin();
       allow write: if hasPerm('notifications.settings') || isDev();
     }
+    // إعدادات الدفع: لا قراءة عامة أبداً (قد تحمل معرفات حسابات)
+    match /settings/payments {
+      allow read, write: if isDev() || isAdmin();
+    }
     match /settings/{doc} {
-      allow read: if true && doc != 'notification_templates' && doc != 'notification_settings';
-      allow write: if isAdmin() && doc != 'notification_templates' && doc != 'notification_settings';
+      allow read: if true && doc != 'notification_templates' && doc != 'notification_settings'
+        && doc != 'payments' && doc != 'features';
+      allow write: if isAdmin() && doc != 'notification_templates' && doc != 'notification_settings'
+        && doc != 'payments' && doc != 'features';
     }
 
     // سجل إرسال التحديثات وتنبيهات الإدارة: إدارة فقط، لا حذف للموظفين
