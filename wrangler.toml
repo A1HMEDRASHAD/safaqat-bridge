@@ -4,6 +4,11 @@ compatibility_date = "2026-01-01"
 
 [vars]
 FIREBASE_PROJECT_ID = "safaqat-kitabiya"
+EMAIL_PROVIDER = "resend"
+EMAIL_ENABLED = "true"
+INVOICE_FROM_EMAIL = "info@safaqatkitabiya.com"
+NOTIFY_FROM_EMAIL = "info@safaqatkitabiya.com"
+TEST_NOTIFY_EMAIL = "rawialshamal@gmail.com"
 
 [[r2_buckets]]
 binding = "SAFAQAT_BUCKET"
