@@ -3080,7 +3080,7 @@ async function createBookOrder(env, projectId, user, body, idempotencyKey) {
   if (!payMode.ok) return payMode;
   const orderId = await deterministicOrderId(user, idempotencyKey || body.idempotencyKey, "ord");
   const payload = {
-    orderNumber: newOrderNumber("SFQ"),
+    orderNumber: newOrderNumber("SFQ"), invoiceNumber: newOrderNumber("INV"),
     isGuest: false, userId: user.uid, userEmail: user.email,
     customer: { name, phone, address },
     status: payMode.online ? "pending_payment" : "pending_whatsapp",
@@ -3128,7 +3128,7 @@ async function createSubscriptionOrder(env, projectId, user, body, idempotencyKe
   const orderId = await deterministicOrderId(user, idempotencyKey || body.idempotencyKey, "sub");
   const receiptKey = String(body.receiptKey || "").trim().slice(0, 300);
   const payload = {
-    ticketCode: newOrderNumber("SFQ-SUB"),
+    ticketCode: newOrderNumber("SFQ-SUB"), invoiceNumber: newOrderNumber("INV"),
     userId: user.uid, userEmail: user.email, targetEmail: user.email,
     customerName: String(body.customerName || "").trim().slice(0, 120),
     customerPhone: String(body.customerPhone || "").trim().slice(0, 30),
@@ -3614,6 +3614,40 @@ async function issueInvoice(env, projectId, user, kind, orderId, bucket) {
   };
 }
 
+const OFFICIAL_SUPPORT_EMAIL = "info@safaqatkitabiya.com";
+const CURRENCY_LABELS = { EGP: "جنيه مصري", SAR: "ر.س", USD: "دولار أمريكي", YER: "ريال يمني", AED: "درهم إماراتي" };
+function currencyCodeOf(order) {
+  const c = String(order?.currency || order?.currencyCode || "").trim().toUpperCase();
+  if (CURRENCY_LABELS[c]) return c;
+  if (/جنيه|EGP/i.test(c)) return "EGP";
+  if (/ر\.س|ريال سعودي|SAR/i.test(c)) return "SAR";
+  return "EGP";
+}
+function currencyLabel(code) { return CURRENCY_LABELS[code] || code || CURRENCY_LABELS.EGP; }
+function invoiceNumberOf(order, orderId) {
+  const code = String(order?.orderNumber || order?.ticketCode || orderId || "").replace(/^#/, "");
+  const stored = String(order?.invoiceNumber || "").replace(/^#/, "").trim();
+  if (stored && stored !== code) return stored;
+  const date = String(order?.createdAt || "").slice(0, 10).replace(/-/g, "") || "00000000";
+  let h = 2166136261;
+  for (const ch of String(orderId || code)) { h ^= ch.codePointAt(0); h = Math.imul(h, 16777619) >>> 0; }
+  return `INV-${date}-${h.toString(16).toUpperCase().padStart(8, "0")}`;
+}
+function subscriptionEndOf(order) {
+  const direct = isoDate(order?.subscriptionEnd || order?.endDate || order?.expiresAt || order?.subscription?.expiresAt || order?.subscription?.endDate);
+  if (direct) return direct;
+  let days = Math.floor(Number(order?.durationDays || order?.package?.durationDays || 0));
+  if (!(days > 0)) {
+    const name = String(order?.packageName || order?.package?.name || "");
+    if (/سنو|سنة|عام/.test(name)) days = 365;
+    else if (/شهر/.test(name)) days = 30;
+    else if (/أسبوع|اسبوع/.test(name)) days = 7;
+    else { const m = name.match(/(\d+)\s*يوم/); if (m) days = Number(m[1]); }
+  }
+  const baseRaw = order?.subscriptionActivatedAt || order?.activatedAt || order?.approvedAt || order?.paidAt || order?.createdAt;
+  const base = baseRaw ? Date.parse(String(baseRaw)) : NaN;
+  return days > 0 && Number.isFinite(base) ? new Date(base + days * 864e5).toISOString().slice(0, 10) : "";
+}
 function buildInvoiceData(kind, orderId, order, profile, customerEmail) {
   const customer = order.customer && typeof order.customer === "object" ? order.customer : {};
   const items = Array.isArray(order.items) && order.items.length
@@ -3630,7 +3664,9 @@ function buildInvoiceData(kind, orderId, order, profile, customerEmail) {
   const total = money(order.total ?? Math.max(0, subtotal - discount));
   return {
     kind, orderId,
-    number: String(order.orderNumber || order.ticketCode || orderId),
+    number: invoiceNumberOf(order, orderId),
+    orderNumber: String(order.orderNumber || order.ticketCode || orderId),
+    currency: currencyCodeOf(order),
     issuedAt: new Date().toISOString().slice(0, 10),
     customerName: String(customer.name || order.customerName || profile?.displayName || ""),
     customerEmail,
@@ -3651,9 +3687,9 @@ async function sendInvoiceEmail(env, invoice, pdfBytes) {
     "",
     "تحية طيبة وبعد،",
     "يسرّ دار صفقات كتابية للنشر والتوزيع أن ترفق لكم فاتورة طلبكم بصيغة PDF،",
-    `رقم الفاتورة: ${invoice.number} — الإجمالي: ${invoice.total.toFixed(2)} جنيه مصري.`,
+    `رقم الفاتورة: ${invoice.number} — الإجمالي: ${invoice.total.toFixed(2)} ${currencyLabel(invoice.currency)}.`,
     `بيانات التسجيل: البريد ${invoice.customerEmail}${invoice.registeredAt ? ` — تاريخ إنشاء الحساب ${invoice.registeredAt}` : ""}.`,
-    "لأي استفسار عن طلبكم، راسلونا على info@safaqatkitabiya.com مع ذكر رقم الفاتورة.",
+    `لأي استفسار عن طلبكم، راسلونا على ${OFFICIAL_SUPPORT_EMAIL} مع ذكر رقم الفاتورة.`,
     "",
     "شاكرين ثقتكم بالدار،",
     "دار صفقات كتابية للنشر والتوزيع"
@@ -3805,7 +3841,7 @@ function defaultNotificationSettings() {
   }
   return {
     storeName: "دار صفقات كتابية للنشر والتوزيع",
-    supportEmail: "info@safaqatkitabiya.com",
+    supportEmail: OFFICIAL_SUPPORT_EMAIL,
     emailProvider: "auto", // auto | resend | webhook (اختيار غير سري)
     whatsappMode: "auto", // auto | template | text
     events
@@ -3818,9 +3854,8 @@ function sanitizeNotificationSettings(raw) {
   if (typeof raw.storeName === "string" && raw.storeName.trim()) {
     out.storeName = raw.storeName.replace(/[\r\n<>]/g, " ").trim().slice(0, 120);
   }
-  if (typeof raw.supportEmail === "string" && isValidEmail(raw.supportEmail.trim())) {
-    out.supportEmail = raw.supportEmail.trim().toLowerCase().slice(0, 160);
-  }
+  // إعداد واحد رسمي: أي support@ قديم في الإعدادات يُوحَّد إلى info@
+  out.supportEmail = OFFICIAL_SUPPORT_EMAIL;
   if (["auto", "resend", "webhook"].includes(raw.emailProvider)) out.emailProvider = raw.emailProvider;
   if (["auto", "template", "text"].includes(raw.whatsappMode)) out.whatsappMode = raw.whatsappMode;
   if (raw.events && typeof raw.events === "object") {
@@ -3843,8 +3878,8 @@ function sanitizeNotificationTemplates(raw) {
   for (const key of NOTIFICATION_TEMPLATE_KEYS) {
     const t = raw[key];
     if (!t || typeof t !== "object") continue;
-    const subject = typeof t.subject === "string" ? t.subject.replace(/[\r\n]+/g, " ").trim().slice(0, 300) : "";
-    const body = typeof t.body === "string" ? t.body.replace(/\r\n/g, "\n").trim().slice(0, 6000) : "";
+    const subject = typeof t.subject === "string" ? t.subject.replaceAll("support@safaqatkitabiya.com", OFFICIAL_SUPPORT_EMAIL).replace(/[\r\n]+/g, " ").trim().slice(0, 300) : "";
+    const body = typeof t.body === "string" ? t.body.replaceAll("support@safaqatkitabiya.com", OFFICIAL_SUPPORT_EMAIL).replace(/\r\n/g, "\n").trim().slice(0, 6000) : "";
     if (subject || body) out[key] = { subject, body };
   }
   return out;
@@ -3881,7 +3916,8 @@ async function getNotificationConfig(env, projectId, user) {
 // HTML البريد يُبنى لاحقاً بتهريب النص كاملاً، فلا حقن HTML من المتغيرات.
 function renderNotificationTemplate(text, vars) {
   return String(text || "")
-    .replace(/\{\{\s*([a-zA-Z]+)\s*\}\}/g, (_, name) => {
+    .replaceAll("support@safaqatkitabiya.com", OFFICIAL_SUPPORT_EMAIL)
+    .replace(/\{\{?\s*([a-zA-Z]+)\s*\}?\}\}?/g, (_, name) => {
       const v = vars && name in vars ? String(vars[name] ?? "") : "";
       return v.replace(/[\u0000-\u001F\u007F]/g, " ").slice(0, 500);
     })
@@ -3921,28 +3957,30 @@ const NOTIFICATION_STATUS_LABELS = {
 function notificationVars(order, kind, orderId, profile, settings, env) {
   const customer = order.customer && typeof order.customer === "object" ? order.customer : {};
   const orderNumber = String(order.orderNumber || order.ticketCode || orderId);
-  const currency = String(order.currency || "جنيه مصري");
+  const currency = currencyCodeOf(order);
   const trackingUrl = safeHttpUrl(order.trackingUrl || order.tracking?.url || "");
-  const subscriptionEnd = isoDate(
-    order.subscriptionEnd || order.endDate || order.expiresAt || order.subscription?.endDate
-  ) || "";
+const subscriptionEnd = subscriptionEndOf(order);
   const statusRaw = String(order.status || "");
   const payRaw = String(order.paymentStatus || "");
   return {
     customerName: String(customer.name || order.customerName || profile?.displayName || "عميلنا العزيز"),
     orderNumber,
-    invoiceNumber: orderNumber,
-    total: `${money(order.total ?? 0).toFixed(2)} ${currency}`,
+    invoiceNumber: invoiceNumberOf(order, orderId),
+    total: `${money(order.total ?? 0).toFixed(2)} ${currencyLabel(currency)}`,
     currency,
     status: NOTIFICATION_STATUS_LABELS[statusRaw] || statusRaw || "—",
     paymentStatus: NOTIFICATION_STATUS_LABELS[payRaw] || payRaw || "—",
     trackingUrl,
     trackingLine: trackingUrl ? `رابط تتبع الشحنة: ${trackingUrl}` : "",
     storeName: settings.storeName,
-    supportEmail: settings.supportEmail,
+    supportEmail: OFFICIAL_SUPPORT_EMAIL,
     subscriptionEnd,
     subscriptionEndLine: subscriptionEnd ? `ينتهي اشتراككم بتاريخ: ${subscriptionEnd}.` : "",
     packageName: String(order.packageName || ""),
+    name: String(customer.name || order.customerName || profile?.displayName || "عميلنا العزيز"),
+    email: String(order.userEmail || customer.email || profile?.email || ""),
+    expiresAt: subscriptionEnd,
+    trackingNumber: String(order.trackingNumber || order.tracking?.number || ""),
     orderId,
     storeUrl: String(env?.STORE_ORIGIN || DEFAULT_STORE_ORIGIN).replace(/\/+$/, "")
   };
@@ -4456,6 +4494,15 @@ async function handleNotificationsRoute(request, env, projectId, bucket, url, pa
         "notifications.bulk": flagOn(flags, "notifications.bulk")
       },
       settings,
+      supportEmail: OFFICIAL_SUPPORT_EMAIL,
+      autoState: {
+        centerHiddenForNonDeveloper: !centerOn,
+        emailAutoOn: flagOn(flags, "notifications.auto_email"),
+        whatsappAutoOn: flagOn(flags, "notifications.auto_whatsapp"),
+        bulkOn: flagOn(flags, "notifications.bulk"),
+        bulkDefaultOn: false,
+        providersConfigured: { email: notifyEmailConfigured(env, settings), whatsapp: notifyWhatsappConfigured(env) }
+      },
       templateKeys: NOTIFICATION_TEMPLATE_KEYS,
       variables: NOTIFICATION_VARIABLES
     }, 200, { ...corsHeaders, "Cache-Control": "no-store" });
@@ -4855,7 +4902,7 @@ function buildInvoicePdf(inv) {
   if (inv.customerPhone) row("رقم الهاتف", inv.customerPhone);
   if (inv.customerAddress) row("العنوان", inv.customerAddress.slice(0, 80));
   if (inv.registeredAt) row("تاريخ إنشاء الحساب", inv.registeredAt);
-  row("رقم الطلب", inv.orderId);
+  row("رقم الطلب", inv.orderNumber || inv.orderId);
   y -= 8;
   ops.push(`0.85 0.85 0.85 RG 1 w ${M} ${y + 14} m ${W - M} ${y + 14} l S`);
 
@@ -4876,16 +4923,16 @@ function buildInvoicePdf(inv) {
   }
   y -= 6;
   ops.push(`0.85 0.85 0.85 RG 1 w ${M} ${y + 14} m ${W - M} ${y + 14} l S`);
-  row("المجموع الفرعي بالجنيه المصري", inv.subtotal.toFixed(2));
+  row(`المجموع الفرعي (${currencyLabel(inv.currency)})`, inv.subtotal.toFixed(2));
   if (inv.discount > 0) row("الخصم", "-" + inv.discount.toFixed(2) + (inv.couponCode ? ` (${inv.couponCode})` : ""));
   newPageIfNeeded(30);
-  text("الإجمالي المستحق بالجنيه المصري", W - M, 14, "right", brand);
+  text(`الإجمالي المستحق (${currencyLabel(inv.currency)})`, W - M, 14, "right", brand);
   text(inv.total.toFixed(2), M, 14, "left", brand);
   y -= 40;
   newPageIfNeeded(70);
   text("شكراً لثقتكم بدار صفقات كتابية. هذه الفاتورة صادرة آلياً ومرسلة إلى بريدكم المسجل.", W - M, 11, "right", gray);
   y -= 20;
-  text("للاستفسار: info@safaqatkitabiya.com مع ذكر رقم الفاتورة.", W - M, 11, "right", gray);
+  text(`للاستفسار: ${OFFICIAL_SUPPORT_EMAIL} مع ذكر رقم الفاتورة.`, W - M, 11, "right", gray);
   y -= 20;
   text("safaqatkitabiya.com", M, 11, "left", gray);
 
@@ -4968,7 +5015,7 @@ function assemblePdf(pagesOps, inv) {
 export const __test = {
   buildInvoicePdf, shapeArabic, visualSegments, hasPermission, flagOn, normalizePermissions,
   renderNotificationTemplate, normalizePhone, eventTemplateKey, adminDefaultPermissions,
-  sanitizeNotificationSettings, sanitizeNotificationTemplates, mergeNotificationTemplates,
+  sanitizeNotificationSettings, sanitizeNotificationTemplates, mergeNotificationTemplates, notificationVars, invoiceNumberOf, subscriptionEndOf, currencyCodeOf, buildInvoiceData, OFFICIAL_SUPPORT_EMAIL,
   DEFAULT_NOTIFICATION_TEMPLATES, NOTIFICATION_TEMPLATE_KEYS,
   createInvoiceLink, verifyInvoiceLinkToken,
   buildMerchantXml, buildCatalogCsv, feedItemFromBook, sanitizePreviewSettings, buildSeoPage,

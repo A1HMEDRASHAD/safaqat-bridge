@@ -712,3 +712,21 @@ test("إصلاحات تدقيق: حارس آخر دفع، مفتاح تلقائ�
   });
   assert.equal(noAuth.status, 403);
 });
+
+test("إصلاحات مركز التحديثات 2026-12-16: متغيرات/بريد/عملة/فاتورة/انتهاء", () => {
+  const order = { ticketCode: "SFQ-SUB-1", invoiceNumber: "SFQ-SUB-1", packageName: "باقة شهرية", durationDays: 30, createdAt: "2026-12-01T00:00:00Z", subscriptionActivatedAt: "2026-12-02T00:00:00Z", total: 0, currency: "EGP", customerName: "عميل", userEmail: "c@example.com" };
+  const vars = __test.notificationVars(order, "subscription", "sub1", null, __test.sanitizeNotificationSettings({ supportEmail: "support@safaqatkitabiya.com" }), {});
+  assert.equal(vars.supportEmail, "info@safaqatkitabiya.com");
+  assert.equal(vars.total, "0.00 جنيه مصري");
+  assert.equal(vars.currency, "EGP");
+  assert.notEqual(vars.invoiceNumber, vars.orderNumber);
+  assert.match(vars.invoiceNumber, /^INV-20261201-[0-9A-F]{8}$/);
+  assert.equal(vars.subscriptionEnd, "2027-01-01");
+  assert.match(vars.subscriptionEndLine, /2027-01-01/);
+  const rendered = __test.renderNotificationTemplate("{{trackingLine}}\n{{subscriptionEndLine}}\n{{unknownThing}}\nsupport@safaqatkitabiya.com", vars);
+  assert.doesNotMatch(rendered, /\{\{|support@/);
+  assert.match(rendered, /info@safaqatkitabiya\.com/);
+  const inv = __test.buildInvoiceData("subscription", "sub1", order, null, "c@example.com");
+  assert.equal(inv.number, vars.invoiceNumber);
+  assert.equal(inv.currency, "EGP");
+});
