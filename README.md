@@ -1,4 +1,4 @@
-# جسر صفقات كتابية (safaqat-bridge) — v3.10
+# جسر صفقات كتابية (safaqat-bridge) — v3.11
 
 Cloudflare Worker + R2 + Firebase Auth (RS256). لا أسرار في الكود؛ الأسرار
 تُضبط في بيئة Worker فقط (انظر «التهيئة المطلوبة»).
@@ -168,7 +168,7 @@ Cloudflare Worker + R2 + Firebase Auth (RS256). لا أسرار في الكود�
   مرفقاً لبريد العميل إن هُيئ مزود بريد؛ وإلا ترجع `queued_provider`.
 - `GET /invoices/:orderId.pdf` — تحميل لصاحب الطلب أو `orders.view` فقط.
 
-### مركز تحديثات العملاء (v3.10) — بريد + واتساب يدوي + داخل الحساب + تنبيهات داخلية
+### مركز تحديثات العملاء (v3.11) — بريد + واتساب يدوي + داخل الحساب + تنبيهات داخلية
 صلاحيات دقيقة: `notifications.view/send_email/send_whatsapp/templates/bulk/log/settings`
 (المطور/الأدمن يمران دائماً). مفاتيح: `kontrol.customer_updates` و
 `notifications.auto_email` و`notifications.auto_whatsapp` مفعّلة افتراضياً،
@@ -227,7 +227,7 @@ Cloudflare Worker + R2 + Firebase Auth (RS256). لا أسرار في الكود�
   كل إرسال/طابور يكتب `users/{uid}/notifications`، وكل فشل/طابور يكتب
   `admin_alerts`. الكتابة المميزة تحتاج حساب خدمة Firebase كما أعلاه.
 
-### تنبيهات داخلية للموظفين + واتساب يدوي (v3.10)
+### تنبيهات داخلية للموظفين + واتساب يدوي (v3.11)
 - عند إنشاء طلب (`POST /orders/create`) أو اشتراك (`POST /subscriptions/order`)
   أو التقاط دفع مؤكد (`POST /payments/paypal/capture`) يُطلق تنبيه داخلي فوري
   للموظفين المسؤولين **بريداً وإشعار كنترول فقط** (لا واتساب API في هذا المسار):
@@ -264,6 +264,32 @@ Cloudflare Worker + R2 + Firebase Auth (RS256). لا أسرار في الكود�
   وبحالة صادقة `manual_sent` (أكّد الموظف) أو `manual_opened` (فُتح فقط)،
   مع نسخة التحديث في حساب العميل عند التأكيد. لا ربط ولا API جديد.
 
+### إشعارات تطبيق «صاد» FCM + تحديث التطبيق (v3.11)
+FCM HTTP v1 من سر بيئة Worker واحد `FIREBASE_SERVICE_ACCOUNT_JSON` (JSON حساب
+الخدمة كاملاً كما ينزله Firebase؛ لا قيمة له في الكود ولا تعود لأي واجهة).
+الصلاحية `app.notify` في الكتالوج، **للمطور أو بمنح صريح فقط — ليست من
+افتراضيات إدارة الدار ولا تمر المديرة بصفتها** (المنح الصريح في وثيقتها
+`admin_accounts`/`staff_accounts` وحده يفتحها لها). الإرسال إلى موضوع
+`saad_all` حصراً، وبلا السر يرجع 503 `FCM_NOT_CONFIGURED` بصدق.
+- `POST /app/notifications/broadcast` — `{title, body, imageUrl?, link?, data?,
+  idempotencyKey?}` بصلاحية `app.notify`. صورة https فقط، وبيانات مسطحة بلا
+  مفاتيح محجوزة، وموضوع غير `saad_all` يُرفض.
+- `POST /app/notifications/new-book` — `{bookId, title?, body?, force?}`:
+  يتحقق خادمياً أن الكتاب موجود و`published:true` وغير مخفي وله غلاف https
+  (غير المنشور/بلا غلاف = 422 بلا إرسال)، ويرسل بصورة الغلاف من وثيقة الكتاب
+  نفسها إلى `saad_all` مع `data{type:new_book,bookId,coverUrl,url}`. منع
+  تكرار في R2 الخاص `private/app-notifications/dedupe/` (إعادة الإرسال ترجع
+  `duplicate:true` بلا إرسال ثانٍ؛ `force:true` الصريح وحده يعيد، وفشل FCM
+  يحرر الحجز لإعادة المحاولة).
+- `GET /app/notifications/status` و`GET /app/notifications/log?limit=` —
+  بصلاحية `app.notify`: تهيئة FCM (قيمة منطقية فقط) والموضوع وآخر إرسال،
+  وسجل الإرسال/الفشل من R2 الخاص `private/app-notifications/log/` (بلا أسرار).
+- `GET /app/update?versionCode=` — عام: أحدث إصدار نشط من `app_releases`
+  بأعلى `versionCode` وله `apkUrl` https (غير النشط يُتجاهل)، مع
+  `hasUpdate` مقابل رقم بناء العميل و`latest{versionName,versionCode,apkUrl,
+  changelog,mandatory}`.
+- `GET /health` يضيف `fcmConfigured`/`appNotifyTopic` (تهيئة فقط).
+
 ### ملفات وصلاحيات دقيقة
 - `POST /upload` — الموظف يحتاج فعل وحدته (مثلاً `books.ebook_file` لملفات
   الكتب، `contracts.create` لصور التعاقدات) لا مجرد كونه موظفاً؛ المفاتيح
@@ -290,8 +316,10 @@ Cloudflare Worker + R2 + Firebase Auth (RS256). لا أسرار في الكود�
      `info@safaqatkitabiya.com` بعد توثيق النطاق لدى المزود بـSPF/DKIM)، أو
    - `MAIL_WEBHOOK_URL` + `MAIL_WEBHOOK_TOKEN` (Secret).
    بدونهما تصدر الفاتورة وتُحفظ ولا تُرسل (`queued_provider`) — لا إرسال وهمي.
-2. **حساب خدمة Firebase** (للكتابة المميزة ومنع تجاوز العميل المباشر):
-   `FIREBASE_SA_CLIENT_EMAIL` + `FIREBASE_SA_PRIVATE_KEY` (Secret).
+2. **حساب خدمة Firebase** (للكتابة المميزة ومنع تجاوز العميل المباشر وإشعارات
+   FCM): `FIREBASE_SERVICE_ACCOUNT_JSON` (Secret، JSON كامل — الأساس لإشعارات
+   التطبيق)، أو المتغيران المنفصلان القديمان `FIREBASE_SA_CLIENT_EMAIL` +
+   `FIREBASE_SA_PRIVATE_KEY` (Secret) للكتابة المميزة فقط.
    بدونه يكتب الجسر بتوكن العميل، فيبقى منع الكتابة المباشرة رهن قواعد
    Firestore وحدها (انظر `firestore.rules.draft`). استثناء: مفاتيح
    الميزات لا تحتاجه منذ v3.7 (تُحفظ في R2 الخاص بالجسر، انظر أعلاه).
@@ -327,7 +355,7 @@ Cloudflare Worker + R2 + Firebase Auth (RS256). لا أسرار في الكود�
 (واختيارياً `www.` مثلهما)، ثم أرسل الخريطة في Search Console وBing.
 
 ## اختبارات
-`node --test tests/*.mjs` — تشمل bridge وprovider-config وinternal-alerts
+`node --test tests/*.mjs` — تشمل bridge وapp-notifications (FCM/صلاحية app.notify/تحديث) وprovider-config وinternal-alerts
 وseo-bundle وcurrency (معاينة/تطبيق/تراجع/صلاحيات/PayPal بسعر الكنترول)؛ محاكاة Firestore/R2/بريد/PayPal وJWT
 حقيقي: sitemap، كتالوج/تعاقدات، تسعير وكوبون ذرّي، اشتراك، دفع PayPal
 (رفض والمفتاح مطفأ، تحويل خادمي، منع تكرار، عدم تطابق مبلغ)، فاتورة PDF

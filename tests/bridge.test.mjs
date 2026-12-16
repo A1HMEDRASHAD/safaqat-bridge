@@ -229,7 +229,7 @@ const json = (t, body) => ({ method: "POST", headers: { ...auth(t), "Content-Typ
 
 test("health + robots + sitemap ديناميكي بكل المنشور فقط", async () => {
   const h = await (await call("/health")).json();
-  assert.equal(h.version, "3.10");
+  assert.equal(h.version, "3.11");
   assert.equal(h.featuresStorage, "r2");
   assert.equal(h.notificationsConfigured, false);
   assert.equal(h.whatsappConfigured, false);

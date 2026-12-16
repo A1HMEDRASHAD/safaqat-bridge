@@ -1,6 +1,9 @@
 /**
  * ============================================================================
- * Safaqat Bridge v3.10 — الجسر السحابي الموحّد لدار صفقات كتابية ومنصة «ص»
+ * Safaqat Bridge v3.11 — الجسر السحابي الموحّد لدار صفقات كتابية ومنصة «ص»
+ * v3.11: إشعارات تطبيق «صاد» FCM HTTP v1 (موضوع saad_all) بصلاحية app.notify
+ * للمطور أو الممنوحة صراحة فقط — ليست من افتراضيات إدارة الدار — مع منع
+ * تكرار كتاب جديد وسجل في R2 الخاص، وGET /app/update من app_releases.
  * v3.7: مفاتيح الميزات تُحفظ في R2 الخاص بالجسر بعد تحقق المطور خادمياً،
  * فلا تتوقف على سر حساب خدمة Firebase ولا على قاعدة Firestore منشورة.
  * v3.6: مركز تحديثات عملاء (بريد/واتساب/داخل الحساب/سجل/قوالب/رابط فاتورة موقّع).
@@ -34,6 +37,10 @@ const CURRENCY_R2_KEY = "private/settings/currency.json";
 const CURRENCY_BACKUP_PREFIX = "private/settings/currency-backups/";
 const CATALOG_CACHE_R2_KEY = "private/catalog/books.json";
 const QUOTES_CACHE_R2_KEY = "private/catalog/quotes.json";
+// إشعارات تطبيق «صاد» (FCM): سجل ومنع تكرار في R2 الخاص، لا يُخدم علناً
+const APP_NOTIFY_TOPIC = "saad_all";
+const APP_NOTIFY_LOG_PREFIX = "private/app-notifications/log/";
+const APP_NOTIFY_DEDUPE_PREFIX = "private/app-notifications/dedupe/";
 // اقتباسات أدبية احتياطية (نفس مجموعة شريط الاقتباس في المتجر): تُخدم فقط عند
 // غياب مقولات كتّاب موثقين (حصة Firestore/فراغ المصدر)، وبـ verified:false صراحة
 // فلا تُنسب لكتّاب الدار ولا تندمج في قائمة الموثقة بالواجهة.
@@ -149,14 +156,16 @@ export default {
           {
             ok: true,
             service: "safaqat-bridge",
-            version: "3.10",
+            version: "3.11",
             // هل أسرار PayPal وسعر التحويل مهيأة في البيئة (بلا قيم)
             // هل سر حساب خدمة Firebase مهيأ (قيمة منطقية فقط، بلا أي سر).
             // لم يعد شرطاً لمفاتيح الميزات: مصدرها R2 الخاص بالجسر (أدناه)،
             // وحساب الخدمة إن وُجد يُزامن نسخة Firestore فقط.
-            serviceAccountConfigured: Boolean(
-              env?.FIREBASE_SA_CLIENT_EMAIL && env?.FIREBASE_SA_PRIVATE_KEY
-            ),
+            serviceAccountConfigured: Boolean(parseServiceAccount(env)),
+            // إشعارات FCM لتطبيق «صاد»: تهيئة فقط بلا أي قيمة سر
+            fcmConfigured: fcmConfigured(env),
+            appNotificationsConfigured: fcmConfigured(env),
+            appNotifyTopic: APP_NOTIFY_TOPIC,
             featuresStorage: bucket ? "r2" : "firestore-only",
             paypalConfigured: Boolean(
               env?.PAYPAL_CLIENT_ID && env?.PAYPAL_CLIENT_SECRET &&
@@ -271,6 +280,14 @@ export default {
       ) {
         const notifyRes = await handleNotificationsRoute(request, env, projectId, bucket, url, pathname, corsHeaders);
         if (notifyRes) return notifyRes;
+      }
+
+      /* =====================================================================
+       * 1ج. إشعارات تطبيق «صاد» FCM + فحص تحديث التطبيق (v3.11)
+       * =================================================================== */
+      if (pathname === "/app/update" || pathname.startsWith("/app/notifications")) {
+        const appRes = await handleAppRoute(request, env, projectId, bucket, url, pathname, corsHeaders);
+        if (appRes) return appRes;
       }
 
       /* =====================================================================
@@ -2424,7 +2441,23 @@ async function resolveUserRole(user, projectId) {
     return { isDeveloper: true, isAdmin: true, isStaff: true, permissions: { "*": true } };
   }
   if (user.email === PRIMARY_ADMIN_EMAIL) {
-    return { isDeveloper: false, isAdmin: true, isStaff: true, permissions: {} };
+    // إدارة الدار: لا افتراضيات هنا (المسارات تسمح لها بصفتها isAdmin)،
+    // لكن المنح الصريح في وثيقتها يُحترم — وبه وحده تصل app.notify مثلاً،
+    // فهي ليست افتراضية لها ولا تُمنح إلا بقرار صريح من المطور.
+    const enc = encodeURIComponent(user.email);
+    const [admDoc, stfDoc] = await Promise.all([
+      fetchFirestoreDoc(`admin_accounts/${enc}`, user.token, projectId),
+      fetchFirestoreDoc(`staff_accounts/${enc}`, user.token, projectId)
+    ]);
+    const explicit = {};
+    for (const doc of [stfDoc, admDoc]) {
+      if (!doc || doc.active === false || !doc.permissions) continue;
+      for (const [k, v] of Object.entries(doc.permissions)) {
+        if (v === true) explicit[k] = true;
+        else if (v === false) delete explicit[k];
+      }
+    }
+    return { isDeveloper: false, isAdmin: true, isStaff: true, permissions: normalizePermissions(explicit) };
   }
 
   const encEmail = encodeURIComponent(user.email);
@@ -2615,7 +2648,8 @@ const PERMISSION_CATALOG = {
   "settings.currency": "إدارة عملة المتجر وأسعار التحويل",
   "settings.currency_apply": "تطبيق تحويل العملة جماعياً على الأسعار والتراجع",
   "audit.view": "سجل التدقيق", "files.upload_public": "رفع ملفات عامة", "files.delete": "حذف ملفات",
-  "storage.view": "استعراض الخزنة", "app.publish": "نشر التطبيق"
+  "storage.view": "استعراض الخزنة", "app.publish": "نشر التطبيق",
+  "app.notify": "إرسال إشعارات تطبيق صاد (FCM)"
 };
 
 // ترجمة المفاتيح الخشنة القديمة إلى أفعال (توافق انتقالي بلا قطع للموظفين الحاليين)
@@ -2643,11 +2677,13 @@ function normalizePermissions(raw) {
 }
 
 // افتراضيات إدارة الدار: كل أفعال العمل عدا المحاسبة ومنح الصلاحيات
-// ومفاتيح الميزات (مطابقة لكتالوج الكنترول).
+// ومفاتيح الميزات وإشعارات التطبيق app.notify (للمطور أو بمنح صريح فقط،
+// فلا تصل المديرة افتراضياً) — مطابقة لكتالوج الكنترول.
 function adminDefaultPermissions() {
   const out = {};
   for (const key of Object.keys(PERMISSION_CATALOG)) {
-    if (key.startsWith("accounting.") || key.startsWith("access.") || key === "features.toggle") continue;
+    if (key.startsWith("accounting.") || key.startsWith("access.") ||
+        key === "features.toggle" || key === "app.notify") continue;
     out[key] = true;
   }
   return out;
@@ -2713,6 +2749,7 @@ const FEATURE_CATALOG = {
   // مركز تحديثات العملاء: طلبه أحمد صراحة فيعمل افتراضياً؛ الأحداث/القنوات
   // التفصيلية في settings/notification_settings لا في هذا الكتالوج
   "kontrol.customer_updates": { scope: "kontrol", label: "مركز تحديثات العملاء", def: true },
+  "kontrol.app_notifications": { scope: "kontrol", label: "إشعارات تطبيق SAAD", def: true },
   // تنبيهات داخلية فورية (طلب/دفع/اشتراك) بريداً وإشعار كنترول فقط — أمر أحمد
   "kontrol.internal_alerts": { scope: "kontrol", label: "التنبيهات الداخلية للموظفين", def: true },
   "notifications.auto_email": { scope: "kontrol", label: "إشعارات بريد تلقائية عند تغير الحالة", def: true },
@@ -3378,15 +3415,54 @@ function docResourceName(projectId, path) {
 
 /* ---------- حساب خدمة Firebase (اختياري، سره في بيئة Worker فقط) ---------- */
 
-let saTokenCache = { token: null, expiresAt: 0 };
-
-async function getServiceAccountToken(env) {
+// مصدر حساب الخدمة: سر FIREBASE_SERVICE_ACCOUNT_JSON (JSON كامل كما ينزله
+// Firebase: client_email/private_key/project_id) هو الأساس لإشعارات FCM،
+// والمتغيران المنفصلان القديمان بديل متوافق للكتابة المميزة. لا قيمة سر
+// تعود لأي واجهة أبداً؛ التهيئة تُعرض قيمة منطقية فقط.
+function parseServiceAccount(env) {
+  const rawJson = env?.FIREBASE_SERVICE_ACCOUNT_JSON;
+  if (rawJson !== undefined && rawJson !== null && String(rawJson).trim() !== "") {
+    try {
+      const doc = typeof rawJson === "object" ? rawJson : JSON.parse(String(rawJson));
+      const email = String(doc?.client_email || "").trim();
+      const privateKey = String(doc?.private_key || "").trim();
+      const projectId = String(doc?.project_id || "").trim();
+      if (!email || !privateKey) return null;
+      return { email, privateKey, projectId, source: "json" };
+    } catch (_) {
+      return null; // JSON فاسد = غير مهيأ، بلا تسريب ولا انهيار
+    }
+  }
   const email = String(env?.FIREBASE_SA_CLIENT_EMAIL || "").trim();
-  const rawKey = String(env?.FIREBASE_SA_PRIVATE_KEY || "").trim();
-  if (!email || !rawKey) return null;
-  if (saTokenCache.token && saTokenCache.expiresAt > Date.now()) return saTokenCache.token;
+  const privateKey = String(env?.FIREBASE_SA_PRIVATE_KEY || "").trim();
+  if (!email || !privateKey) return null;
+  return { email, privateKey, projectId: "", source: "split" };
+}
+
+function fcmProjectId(env, projectId) {
+  const sa = parseServiceAccount(env);
+  return String(sa?.projectId || env?.FIREBASE_PROJECT_ID || projectId || DEFAULT_FIREBASE_PROJECT_ID).trim();
+}
+
+// FCM يحتاج سر JSON صراحة (قرار أحمد)؛ المتغيران المنفصلان لا يكفيان له
+// حتى لا يُرسل إشعار بحساب لم يُقصد له، وproject_id من السر نفسه.
+function fcmConfigured(env) {
+  const rawJson = env?.FIREBASE_SERVICE_ACCOUNT_JSON;
+  if (rawJson === undefined || rawJson === null || String(rawJson).trim() === "") return false;
+  const sa = parseServiceAccount(env);
+  return Boolean(sa && sa.source === "json");
+}
+
+const saTokenCache = new Map(); // `${email}|${scope}` -> {token, expiresAt}
+
+async function getServiceAccountToken(env, scope = "https://www.googleapis.com/auth/datastore") {
+  const sa = parseServiceAccount(env);
+  if (!sa) return null;
+  const cacheKey = `${sa.email}|${scope}`;
+  const cached = saTokenCache.get(cacheKey);
+  if (cached?.token && cached.expiresAt > Date.now()) return cached.token;
   try {
-    const pem = rawKey.replace(/\\n/g, "\n");
+    const pem = sa.privateKey.replace(/\\n/g, "\n");
     const b64 = pem.replace(/-----[^-]+-----/g, "").replace(/\s+/g, "");
     const der = decodeBase64UrlToBytes(b64.replace(/\+/g, "-").replace(/\//g, "_"));
     const key = await crypto.subtle.importKey(
@@ -3396,9 +3472,9 @@ async function getServiceAccountToken(env) {
     const enc = (obj) =>
       btoa(JSON.stringify(obj)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
     const unsigned = `${enc({ alg: "RS256", typ: "JWT" })}.${enc({
-      iss: email, sub: email,
+      iss: sa.email, sub: sa.email,
       aud: "https://oauth2.googleapis.com/token",
-      scope: "https://www.googleapis.com/auth/datastore",
+      scope,
       iat: now, exp: now + 3600
     })}`;
     const sig = await crypto.subtle.sign("RSASSA-PKCS1-v1_5", key, new TextEncoder().encode(unsigned));
@@ -3415,11 +3491,356 @@ async function getServiceAccountToken(env) {
     if (!res.ok) return null;
     const json = await res.json().catch(() => ({}));
     if (!json.access_token) return null;
-    saTokenCache = { token: json.access_token, expiresAt: Date.now() + 50 * 60 * 1000 };
+    const ttlMs = Math.max(60, Math.min(3600, Number(json.expires_in) || 3600) - 300) * 1000;
+    saTokenCache.set(cacheKey, { token: json.access_token, expiresAt: Date.now() + ttlMs });
     return json.access_token;
   } catch (_) {
     return null;
   }
+}
+
+/* ============================================================================
+ * إشعارات تطبيق «صاد» — FCM HTTP v1 إلى موضوع saad_all (v3.11)
+ * الصلاحية app.notify للمطور أو بمنح صريح فقط: لا تجاوز لإدارة الدار هنا
+ * (بعكس canNotify لمركز تحديثات العملاء)، وليست من افتراضيات المديرة.
+ * ========================================================================== */
+
+function httpsUrlOrEmpty(v) {
+  const u = safeHttpUrl(v);
+  return u.startsWith("https://") ? u : "";
+}
+
+// بيانات FCM: خريطة نصية مسطحة، بلا مفاتيح محجوزة (from / google.* / gcm.*)
+function sanitizeFcmData(raw, base = {}) {
+  const out = { ...base };
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    for (const [k, v] of Object.entries(raw).slice(0, 20)) {
+      const key = String(k).trim();
+      if (!/^[A-Za-z0-9_.-]{1,64}$/.test(key)) continue;
+      if (key === "from" || key.startsWith("google.") || key.startsWith("gcm.")) continue;
+      if (v === null || v === undefined || typeof v === "object") continue;
+      out[key] = String(v).slice(0, 500);
+    }
+  }
+  for (const [k, v] of Object.entries(out)) out[k] = String(v ?? "").slice(0, 500);
+  return out;
+}
+
+function buildFcmMessage({ title, body, imageUrl, data }) {
+  const notification = { title, body };
+  if (imageUrl) notification.image = imageUrl;
+  const message = {
+    topic: APP_NOTIFY_TOPIC,
+    notification,
+    data: sanitizeFcmData(data),
+    android: { priority: "HIGH", notification: imageUrl ? { image: imageUrl } : {} },
+    apns: {
+      payload: { aps: { "mutable-content": 1, sound: "default" } },
+      ...(imageUrl ? { fcm_options: { image: imageUrl } } : {})
+    }
+  };
+  return { message };
+}
+
+async function sendFcmToTopic(env, projectId, payload) {
+  if (!fcmConfigured(env)) {
+    return { ok: false, status: 503, code: "FCM_NOT_CONFIGURED",
+      message: "إشعارات التطبيق غير مهيأة: يلزم سر FIREBASE_SERVICE_ACCOUNT_JSON في بيئة الجسر." };
+  }
+  const token = await getServiceAccountToken(env, "https://www.googleapis.com/auth/firebase.messaging");
+  if (!token) {
+    return { ok: false, status: 502, code: "FCM_AUTH_FAILED",
+      message: "تعذر الحصول على توكن FCM من حساب الخدمة؛ تحقق من سر FIREBASE_SERVICE_ACCOUNT_JSON." };
+  }
+  const pid = fcmProjectId(env, projectId);
+  const res = await fetch(`https://fcm.googleapis.com/v1/projects/${encodeURIComponent(pid)}/messages:send`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify(buildFcmMessage(payload))
+  }).catch(() => null);
+  if (!res) {
+    return { ok: false, status: 502, code: "FCM_SEND_FAILED", message: "تعذر الاتصال بخدمة FCM." };
+  }
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    // رمز خطأ FCM فقط، بلا أي سر أو توكن
+    const fcmCode = String(json?.error?.status || json?.error?.code || res.status).slice(0, 80);
+    return { ok: false, status: 502, code: "FCM_SEND_FAILED", fcmStatus: res.status, fcmCode,
+      message: `رفضت FCM الإرسال (${fcmCode}).` };
+  }
+  return { ok: true, messageId: String(json.name || "") };
+}
+
+async function writeAppNotifyLog(env, entry) {
+  const bucket = resolveR2Bucket(env);
+  if (!bucket) return null;
+  const id = entry.id || crypto.randomUUID();
+  const doc = { ...entry, id, createdAt: entry.createdAt || new Date().toISOString() };
+  const stamp = doc.createdAt.replace(/[^0-9]/g, "").slice(0, 17); // حتى الملي ثانية: ترتيب مفاتيح = ترتيب زمني
+  try {
+    await bucket.put(`${APP_NOTIFY_LOG_PREFIX}${stamp}-${id}.json`, JSON.stringify(doc),
+      { httpMetadata: { contentType: "application/json" } });
+    return doc;
+  } catch (_) {
+    return null;
+  }
+}
+
+async function readAppNotifyLog(env, limit = 50) {
+  const bucket = resolveR2Bucket(env);
+  if (!bucket || typeof bucket.list !== "function") return [];
+  const capped = Math.max(1, Math.min(200, Number(limit) || 50));
+  try {
+    // مفاتيح السجل مختومة بالوقت، فالفرز تنازلياً = الأحدث أولاً.
+    // نطلب أكثر من الحد لأن list يعيد بترتيب المفاتيح تصاعدياً.
+    const listed = await bucket.list({ prefix: APP_NOTIFY_LOG_PREFIX, limit: 1000 });
+    const keys = (listed?.objects || []).map((o) => o.key).filter(Boolean).sort().reverse().slice(0, capped);
+    const docs = await Promise.all(keys.map((k) => readR2Json(bucket, k)));
+    return docs.filter(Boolean)
+      .sort((a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")));
+  } catch (_) {
+    return [];
+  }
+}
+
+// حجز منع تكرار في R2: موجود سلفاً (مرسل/قيد الإرسال) = تكرار لا يُعاد إرساله.
+// عند فشل FCM يُحرَّر الحجز حتى تنجح إعادة المحاولة، وعند النجاح يُختم مرسلاً.
+async function claimAppNotifyDedupe(bucket, key, doc) {
+  const existing = await readR2Json(bucket, key);
+  if (existing && (existing.status === "sent" || existing.status === "sending")) {
+    return { claimed: false, existing };
+  }
+  try {
+    const claimDoc = JSON.stringify({ ...doc, status: "sending", claimedAt: new Date().toISOString() });
+    const opts = { httpMetadata: { contentType: "application/json" } };
+    // كتابة مشروطة بعدم الوجود تمنع سباق طلبين متزامنين في R2 الحقيقي
+    // (ترجع null إن سبقنا حجز)؛ وثيقة فشل قديمة تُستبدل كتابة عادية.
+    const put = existing
+      ? await bucket.put(key, claimDoc, opts)
+      : await bucket.put(key, claimDoc, { ...opts, onlyIf: { etagDoesNotMatch: "*" } });
+    if (put === null) {
+      return { claimed: false, existing: await readR2Json(bucket, key) };
+    }
+  } catch (_) {
+    return { claimed: false, existing: null, error: true };
+  }
+  return { claimed: true, existing: null };
+}
+
+async function handleAppRoute(request, env, projectId, bucket, url, pathname, corsHeaders) {
+  const method = request.method;
+  const noStore = { ...corsHeaders, "Cache-Control": "no-store" };
+
+  /* فحص تحديث التطبيق: عام، من app_releases (الأحدث النشط برقم البناء) */
+  if (pathname === "/app/update" && (method === "GET" || method === "HEAD")) {
+    const releases = await listFirestoreCollection("app_releases", projectId, null, 200).catch(() => []);
+    const valid = releases
+      .filter((r) => r.active !== false && Number.isInteger(Number(r.versionCode)) && Number(r.versionCode) > 0 &&
+        httpsUrlOrEmpty(r.apkUrl || r.downloadUrl || r.url))
+      .sort((a, b) => (Number(b.versionCode) - Number(a.versionCode)) ||
+        String(b.createdAt || "").localeCompare(String(a.createdAt || "")));
+    const latest = valid[0] ? {
+      id: valid[0].id,
+      versionName: String(valid[0].versionName || valid[0].version || ""),
+      versionCode: Number(valid[0].versionCode),
+      apkUrl: httpsUrlOrEmpty(valid[0].apkUrl || valid[0].downloadUrl || valid[0].url),
+      downloadUrl: httpsUrlOrEmpty(valid[0].apkUrl || valid[0].downloadUrl || valid[0].url),
+      changelog: String(valid[0].changelog || valid[0].notes || "").slice(0, 2000),
+      mandatory: valid[0].mandatory === true,
+      forceUpdate: valid[0].mandatory === true,
+      active: true,
+      createdAt: valid[0].createdAt || null
+    } : null;
+    const currentRaw = url.searchParams.get("versionCode") || url.searchParams.get("currentVersionCode") ||
+      url.searchParams.get("vc") || "";
+    const currentVersionCode = /^\d+$/.test(currentRaw) ? Number(currentRaw) : null;
+    const hasUpdate = Boolean(latest && (currentVersionCode === null || latest.versionCode > currentVersionCode));
+    return jsonResponse({
+      ok: true, hasUpdate, updateAvailable: hasUpdate,
+      currentVersionCode,
+      latest, release: latest,
+      versionName: latest?.versionName || null,
+      versionCode: latest?.versionCode ?? null,
+      apkUrl: latest?.apkUrl || null,
+      changelog: latest?.changelog || "",
+      mandatory: latest?.mandatory || false
+    }, 200, { ...corsHeaders, "Cache-Control": "public, max-age=60" });
+  }
+
+  const isBroadcast = pathname === "/app/notifications/broadcast" && method === "POST";
+  const isNewBook = pathname === "/app/notifications/new-book" && method === "POST";
+  const isStatus = pathname === "/app/notifications/status" && method === "GET";
+  const isLog = pathname === "/app/notifications/log" && method === "GET";
+  if (!isBroadcast && !isNewBook && !isStatus && !isLog) {
+    return jsonResponse({ ok: false, code: "NOT_FOUND", message: "مسار التطبيق غير موجود." }, 404, corsHeaders);
+  }
+
+  // app.notify حصراً: المطور دائماً، وغيره بمنح صريح — إدارة الدار لا تمر
+  // بصفتها، ولا افتراضياتها تشملها.
+  const user = await requireFirebaseUser(request, projectId);
+  if (!user) return jsonResponse({ ok: false, message: "غير مصرح." }, 401, corsHeaders);
+  const roleInfo = await resolveUserRole(user, projectId);
+  if (!hasPermission(roleInfo, "app.notify") && !(isNewBook && hasPermission(roleInfo, "books.publish"))) {
+    return jsonResponse({ ok: false, code: "PERMISSION_DENIED",
+      message: "يلزم صلاحية app.notify (للمطور أو بمنح صريح)." }, 403, corsHeaders);
+  }
+
+  if (isStatus) {
+    const log = await readAppNotifyLog(env, 50);
+    return jsonResponse({
+      ok: true,
+      configured: fcmConfigured(env),
+      fcmConfigured: fcmConfigured(env),
+      topic: APP_NOTIFY_TOPIC,
+      permission: "app.notify",
+      canNotify: true,
+      isDeveloper: roleInfo.isDeveloper,
+      r2Bound: Boolean(bucket),
+      lastSentAt: log.find((e) => e.status === "sent")?.createdAt || null,
+      lastLogAt: log[0]?.createdAt || null
+    }, 200, noStore);
+  }
+
+  if (isLog) {
+    const entries = await readAppNotifyLog(env, url.searchParams.get("limit"));
+    return jsonResponse({ ok: true, topic: APP_NOTIFY_TOPIC, count: entries.length, entries, log: entries },
+      200, noStore);
+  }
+
+  const body = await request.json().catch(() => ({}));
+  const storeOrigin = String(env?.STORE_ORIGIN || DEFAULT_STORE_ORIGIN).replace(/\/+$/, "");
+
+  let type, title, text, imageUrl, data, book = null, dedupeKey = null;
+  if (isBroadcast) {
+    type = "broadcast";
+    const topic = String(body.topic || APP_NOTIFY_TOPIC).trim();
+    if (topic !== APP_NOTIFY_TOPIC) {
+      return jsonResponse({ ok: false, code: "TOPIC_NOT_ALLOWED",
+        message: `البث إلى موضوع ${APP_NOTIFY_TOPIC} فقط.` }, 400, corsHeaders);
+    }
+    title = String(body.title || "").replace(/\s+/g, " ").trim().slice(0, 120);
+    text = String(body.body || body.message || "").trim().slice(0, 500);
+    if (!title || !text) {
+      return jsonResponse({ ok: false, code: "TITLE_BODY_REQUIRED",
+        message: "يلزم عنوان ونص للإشعار." }, 400, corsHeaders);
+    }
+    imageUrl = httpsUrlOrEmpty(body.imageUrl || body.image || "");
+    if ((body.imageUrl || body.image) && !imageUrl) {
+      return jsonResponse({ ok: false, code: "IMAGE_URL_INVALID",
+        message: "رابط صورة الإشعار يجب أن يكون https صالحاً." }, 400, corsHeaders);
+    }
+    const link = httpsUrlOrEmpty(body.link || body.url || "");
+    data = sanitizeFcmData(body.data, {
+      type, ...(link ? { link, url: link } : {}),
+      ...(body.bookId ? { bookId: String(body.bookId).slice(0, 128) } : {})
+    });
+    const idem = String(body.idempotencyKey || request.headers.get("Idempotency-Key") || "").trim().slice(0, 200);
+    if (idem) dedupeKey = `${APP_NOTIFY_DEDUPE_PREFIX}broadcast-${await sha256Hex(idem)}.json`;
+  } else {
+    type = "new_book";
+    const bookId = String(body.bookId || body.id || "").trim();
+    if (!bookId || bookId.includes("/") || bookId.length > 200) {
+      return jsonResponse({ ok: false, code: "BOOK_ID_REQUIRED", message: "يلزم معرّف الكتاب." },
+        400, corsHeaders);
+    }
+    if (!bucket) {
+      return jsonResponse({ ok: false, code: "R2_NOT_BOUND",
+        message: "خزنة R2 غير مربوطة؛ لا يمكن ضمان منع تكرار إشعار الكتاب." }, 503, corsHeaders);
+    }
+    const doc = await fetchFirestoreDoc(`books/${encodeURIComponent(bookId)}`, user.token, projectId)
+      .catch(() => null);
+    if (!doc) {
+      return jsonResponse({ ok: false, code: "BOOK_NOT_FOUND", message: "الكتاب غير موجود." },
+        404, corsHeaders);
+    }
+    const status = String(doc.status || "").trim().toLowerCase();
+    const isPublished = doc.published === true && doc.hidden !== true &&
+      !["draft", "unpublished", "hidden", "archived"].includes(status) &&
+      String(doc.title || "").trim() !== "";
+    if (!isPublished) {
+      return jsonResponse({ ok: false, code: "BOOK_NOT_PUBLISHED",
+        message: "الكتاب غير منشور؛ لا يُرسل إشعار كتاب جديد إلا لكتاب منشور." }, 422, corsHeaders);
+    }
+    imageUrl = httpsUrlOrEmpty(doc.coverUrl || doc.cover || doc.imageUrl || doc.image || "");
+    if (!imageUrl) {
+      return jsonResponse({ ok: false, code: "BOOK_COVER_REQUIRED",
+        message: "الكتاب بلا غلاف https واضح؛ لا يُرسل إشعاره بلا صورة غلاف." }, 422, corsHeaders);
+    }
+    book = {
+      id: bookId,
+      title: String(doc.title).trim(),
+      authorName: String(doc.authorName || doc.author || "").trim(),
+      coverUrl: imageUrl,
+      url: `${storeOrigin}/?p=book&id=${encodeURIComponent(bookId)}`
+    };
+    title = String(body.title || `كتاب جديد في صَاد: ${book.title}`)
+      .replace(/\s+/g, " ").trim().slice(0, 120);
+    text = String(body.body || body.message ||
+      (book.authorName ? `وصل حديثاً «${book.title}» لـ${book.authorName}. اقرأه الآن في تطبيق صَاد.`
+        : `وصل حديثاً «${book.title}». اقرأه الآن في تطبيق صَاد.`)).trim().slice(0, 500);
+    data = sanitizeFcmData(body.data, {
+      type, bookId, title: book.title, coverUrl: imageUrl, link: book.url, url: book.url
+    });
+    // الغلاف والكتاب من الخادم دائماً؛ بيانات العميل لا تستبدلهما
+    data.bookId = bookId; data.coverUrl = imageUrl; data.type = type;
+    data.title = book.title; data.link = book.url; data.url = book.url;
+    if (body.force !== true) {
+      dedupeKey = `${APP_NOTIFY_DEDUPE_PREFIX}new-book-${await sha256Hex(bookId)}.json`;
+    }
+  }
+
+  let claim = null;
+  if (dedupeKey && bucket) {
+    claim = await claimAppNotifyDedupe(bucket, dedupeKey, {
+      type, bookId: book?.id || null, title, actorEmail: user.email
+    });
+    if (claim.error) {
+      return jsonResponse({ ok: false, code: "DEDUPE_WRITE_FAILED",
+        message: "تعذرت كتابة منع التكرار في R2؛ لم يُرسل شيء." }, 502, corsHeaders);
+    }
+    if (!claim.claimed) {
+      return jsonResponse({
+        ok: true, sent: false, duplicate: true, topic: APP_NOTIFY_TOPIC, type,
+        book, messageId: claim.existing?.messageId || null,
+        sentAt: claim.existing?.sentAt || claim.existing?.claimedAt || null,
+        message: "أُرسل هذا الإشعار من قبل؛ لم يُكرَّر."
+      }, 200, noStore);
+    }
+  }
+
+  const result = await sendFcmToTopic(env, projectId, { title, body: text, imageUrl, data });
+  const logEntry = await writeAppNotifyLog(env, {
+    type, topic: APP_NOTIFY_TOPIC, title, body: text, imageUrl: imageUrl || null,
+    bookId: book?.id || data.bookId || null,
+    actorEmail: user.email, actorUid: user.uid,
+    status: result.ok ? "sent" : "failed",
+    messageId: result.messageId || null,
+    error: result.ok ? null : (result.fcmCode || result.code || "FCM_SEND_FAILED")
+  });
+
+  if (!result.ok) {
+    // تحرير الحجز: فشل الإرسال لا يحرق منع التكرار، إعادة المحاولة مسموحة
+    if (dedupeKey && bucket) await bucket.delete(dedupeKey).catch(() => {});
+    return jsonResponse({ ok: false, sent: false, code: result.code,
+      fcmStatus: result.fcmStatus || null, message: result.message, logId: logEntry?.id || null },
+      result.status || 502, noStore);
+  }
+
+  if (dedupeKey && bucket) {
+    await bucket.put(dedupeKey, JSON.stringify({
+      type, bookId: book?.id || null, title, actorEmail: user.email,
+      status: "sent", messageId: result.messageId, sentAt: new Date().toISOString()
+    }), { httpMetadata: { contentType: "application/json" } }).catch(() => {});
+  }
+  await writeAuditLog(env, projectId, user,
+    type === "new_book" ? "app.notify.new_book" : "app.notify.broadcast",
+    { topic: APP_NOTIFY_TOPIC, bookId: book?.id || null, title, messageId: result.messageId }).catch(() => {});
+
+  return jsonResponse({
+    ok: true, sent: true, duplicate: false, topic: APP_NOTIFY_TOPIC, type,
+    title, body: text, imageUrl: imageUrl || null, book,
+    messageId: result.messageId, logId: logEntry?.id || null
+  }, 200, noStore);
 }
 
 async function writeAuditLog(env, projectId, user, action, detail) {
@@ -7948,5 +8369,7 @@ export const __test = {
   STORE_CURRENCIES, PAYPAL_CURRENCIES, defaultCurrencyConfig, sanitizeCurrencyConfig,
   publicCurrencyConfig, canManageCurrency, convertPrice, roundConverted,
   normalizeCurrencyRequest, computeCurrencyPreview, currencyPreviewHash,
-  readCurrencyConfig, expectedCharge, paypalConfig, feedPrice
+  readCurrencyConfig, expectedCharge, paypalConfig, feedPrice,
+  PERMISSION_CATALOG, parseServiceAccount, fcmConfigured, buildFcmMessage,
+  sanitizeFcmData, APP_NOTIFY_TOPIC
 };
