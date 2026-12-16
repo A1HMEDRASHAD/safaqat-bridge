@@ -1,6 +1,8 @@
 /**
  * ============================================================================
- * Safaqat Bridge v3.6 — الجسر السحابي الموحّد لدار صفقات كتابية ومنصة «ص»
+ * Safaqat Bridge v3.7 — الجسر السحابي الموحّد لدار صفقات كتابية ومنصة «ص»
+ * v3.7: مفاتيح الميزات تُحفظ في R2 الخاص بالجسر بعد تحقق المطور خادمياً،
+ * فلا تتوقف على سر حساب خدمة Firebase ولا على قاعدة Firestore منشورة.
  * v3.6: مركز تحديثات عملاء (بريد/واتساب/داخل الحساب/سجل/قوالب/رابط فاتورة موقّع).
  * v3.5: دفع إلكتروني PayPal (Orders API) خلف مفتاح payments.online المطفأ
  * افتراضياً، بجانب الدفع عند الاستلام؛ تسعير خادمي وتحقق مبلغ/عملة ومنع تكرار.
@@ -22,6 +24,8 @@ const DEFAULT_FIREBASE_PROJECT_ID = "safaqat-kitabiya";
 const DEFAULT_STORE_ORIGIN = "https://safaqatkitabiya.com";
 const PRIMARY_DEV_EMAIL = "rawialshamal@gmail.com";
 const PRIMARY_ADMIN_EMAIL = "safaqatkitabiya@gmail.com";
+// وثيقة مفاتيح الميزات في R2 الخاص (لا تُخدم علناً: ليست تحت public/)
+const FEATURES_R2_KEY = "private/settings/features.json";
 const GOOGLE_JWKS_URL =
   "https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com";
 
@@ -107,13 +111,15 @@ export default {
           {
             ok: true,
             service: "safaqat-bridge",
-            version: "3.6",
+            version: "3.7",
             // هل أسرار PayPal وسعر التحويل مهيأة في البيئة (بلا قيم)
-            // هل سر حساب خدمة Firebase مهيأ (قيمة منطقية فقط، بلا أي سر):
-            // بدونه كتابة settings/features بتوكن المستخدم وترفضها القواعد الحية
+            // هل سر حساب خدمة Firebase مهيأ (قيمة منطقية فقط، بلا أي سر).
+            // لم يعد شرطاً لمفاتيح الميزات: مصدرها R2 الخاص بالجسر (أدناه)،
+            // وحساب الخدمة إن وُجد يُزامن نسخة Firestore فقط.
             serviceAccountConfigured: Boolean(
               env?.FIREBASE_SA_CLIENT_EMAIL && env?.FIREBASE_SA_PRIVATE_KEY
             ),
+            featuresStorage: bucket ? "r2" : "firestore-only",
             paypalConfigured: Boolean(
               env?.PAYPAL_CLIENT_ID && env?.PAYPAL_CLIENT_SECRET && Number(env?.PAYPAL_EGP_PER_USD) > 0
             ),
@@ -219,7 +225,7 @@ export default {
           (!isAdminLevel && (USER_UPLOAD_FOLDERS.has(rawFolder) || rawFolder === "private/receipts"));
         // مفاتيح الميزات: مجلد التعاقدات يقف إن أُطفئت إدارة التعاقدات (لغير المطور)
         if (rawFolder === "public/contracts" && !roleInfo.isDeveloper) {
-          const flags = await getFeatureFlags(projectId, user.token);
+          const flags = await getFeatureFlags(projectId, user.token, false, env);
           if (!flagOn(flags, "kontrol.contracts")) {
             return jsonResponse({ ok: false, code: "FEATURE_DISABLED", message: "وحدة التعاقدات موقوفة حالياً من الإدارة." }, 403, corsHeaders);
           }
@@ -423,6 +429,7 @@ export default {
         const publicBase = (env?.PUBLIC_R2_URL || "").replace(/\/+$/, "");
 
         const files = (listed.objects || [])
+          .filter((obj) => obj.key !== FEATURES_R2_KEY || roleInfo.isDeveloper)
           .map((obj) => ({
             key: obj.key,
             size: obj.size || 0,
@@ -478,6 +485,12 @@ export default {
         if (!key || key.includes("..")) {
           return jsonResponse({ ok: false, message: "مفتاح الملف غير صالح." }, 400, corsHeaders);
         }
+        if (key === FEATURES_R2_KEY) {
+          return jsonResponse(
+            { ok: false, message: "وثيقة مفاتيح الميزات لا تُحذف من مستعرض الملفات؛ بدّل المفاتيح من شاشة «الميزات» في الكنترول." },
+            403, corsHeaders
+          );
+        }
         // حذف مقيد بنطاق صلاحية الوحدة: لا حذف أي مفتاح R2 لمجرد كون الحساب موظفاً
         const deletePerm = keyDeletePermission(key);
         const canDelete =
@@ -492,7 +505,7 @@ export default {
           );
         }
         if (key.startsWith("public/contracts/") && !roleInfo.isDeveloper) {
-          const flags = await getFeatureFlags(projectId, user.token);
+          const flags = await getFeatureFlags(projectId, user.token, false, env);
           if (!flagOn(flags, "kontrol.contracts")) {
             return jsonResponse({ ok: false, code: "FEATURE_DISABLED", message: "وحدة التعاقدات موقوفة حالياً من الإدارة." }, 403, corsHeaders);
           }
@@ -644,7 +657,7 @@ export default {
       }
 
       if (pathname === "/sitemap.xml" && (request.method === "GET" || request.method === "HEAD")) {
-        const flags = await getFeatureFlags(projectId, null);
+        const flags = await getFeatureFlags(projectId, null, false, env);
         if (!flagOn(flags, "seo.sitemap")) {
           return jsonResponse({ ok: false, code: "FEATURE_DISABLED", message: "خريطة الموقع موقوفة." }, 404, corsHeaders);
         }
@@ -762,7 +775,7 @@ export default {
 
       // عبارات الكتّاب الموثقين فقط (منشورة من kontrol) للعبارات المتداولة
       if (pathname === "/catalog/quotes.json" && request.method === "GET") {
-        const flags = await getFeatureFlags(projectId, null, true);
+        const flags = await getFeatureFlags(projectId, null, true, env);
         if (!flagOn(flags, "assistant.quotes")) {
           return jsonResponse({ ok: true, count: 0, quotes: [], disabled: true }, 200, { ...corsHeaders, "Cache-Control": "no-store" });
         }
@@ -785,7 +798,7 @@ export default {
       // مساعد ذكي: نموذج حقيقي عند وضع سرّ AI_API_KEY في الجسر، وإلا 501 فيعمل المحرك المحلي في الواجهة.
       // المفتاح سرّ خادمي قابل للتبديل (Gemini أو OpenAI-compatible) ومستقل عن أي اشتراك شخصي؛ لا يخرج للواجهة أبداً.
       if (pathname === "/ai/chat" && request.method === "POST") {
-        const flags = await getFeatureFlags(projectId, null, true);
+        const flags = await getFeatureFlags(projectId, null, true, env);
         if (!flagOn(flags, "assistant.mai")) {
           return jsonResponse({ ok: false, code: "FEATURE_DISABLED", message: "المساعدة مي موقوفة مؤقتاً للصيانة." }, 403, { ...corsHeaders, "Cache-Control": "no-store" });
         }
@@ -873,7 +886,7 @@ export default {
 
       // تعاقدات: المنشور فقط، وحقول بيضاء (المسودات لا تخرج حتى لو سمحت القواعد بقراءتها)
       if (pathname === "/contracts" && request.method === "GET") {
-        const flags = await getFeatureFlags(projectId, null);
+        const flags = await getFeatureFlags(projectId, null, false, env);
         if (!flagOn(flags, "contracts.tab")) {
           return jsonResponse({ ok: false, code: "FEATURE_DISABLED", message: "تبويبة التعاقدات موقوفة." }, 404, corsHeaders);
         }
@@ -912,7 +925,7 @@ export default {
 
       // مفاتيح الميزات العامة (قراءة) — الشراء كضيف ملغي بقرار أحمد مهما كانت الوثيقة
       if (pathname === "/features" && request.method === "GET") {
-        const flags = await getFeatureFlags(projectId, null, true);
+        const flags = await getFeatureFlags(projectId, null, true, env);
         const publicFlags = {};
         for (const [key, def] of Object.entries(FEATURE_CATALOG)) {
           if (def.scope === "public") publicFlags[key] = flagOn(flags, key);
@@ -923,6 +936,30 @@ export default {
           ...corsHeaders,
           "Cache-Control": "no-store"
         });
+      }
+
+      // قراءة كل مفاتيح الميزات للكنترول (مطور/إدارة/موظف): مصدرها R2 الخاص
+      // بالجسر، فلا تحتاج قراءة settings/features التي تمنعها القواعد الحية.
+      if (pathname === "/admin/features" && request.method === "GET") {
+        const user = await requireFirebaseUser(request, projectId);
+        if (!user) return jsonResponse({ ok: false, message: "غير مصرح." }, 401, corsHeaders);
+        const roleInfo = await resolveUserRole(user, projectId);
+        if (!roleInfo.isDeveloper && !roleInfo.isAdmin && !roleInfo.isStaff) {
+          return jsonResponse({ ok: false, message: "مفاتيح الميزات لفريق الكنترول فقط." }, 403, corsHeaders);
+        }
+        const doc = await readFeatureDoc(env, projectId, user.token);
+        return jsonResponse(
+          {
+            ok: true,
+            flags: doc && typeof doc.flags === "object" && doc.flags ? doc.flags : {},
+            version: Number(doc?.version || 0),
+            updatedBy: doc?.updatedBy || "",
+            updatedAt: doc?.updatedAt || null,
+            source: doc?.__source || "defaults"
+          },
+          200,
+          { ...corsHeaders, "Cache-Control": "no-store" }
+        );
       }
 
       // تبديل مفتاح ميزة: مطور فقط خادمياً (لا admin ولا staff)
@@ -940,11 +977,17 @@ export default {
         }
         const on = body.on === true;
         const saToken = await getServiceAccountToken(env);
-        // القراءة بحساب الخدمة إن وُجد: قواعد Firestore الحية تمنع حتى قراءة
-        // settings/features بتوكن المستخدم، فبدونه تبدو الوثيقة غائبة دائماً.
-        const current =
-          (await fetchFirestoreDoc("settings/features", saToken || user.token, projectId)) || {};
-        const flags = { ...(current.flags || {}) };
+        // الحالة الحالية من R2 الخاص بالجسر أولاً (مصدر الحقيقة)، وإلا من
+        // Firestore ترحيلاً لما قبل v3.7. قواعد Firestore الحية تمنع قراءة
+        // settings/features بتوكن المستخدم، فلا يُعتمد عليها وحدها.
+        const current = (await readFeatureDoc(env, projectId, saToken || user.token)) || {};
+        // بذرة افتراضية كاملة أولاً حتى لا تُطمس مفاتيح لم تصل في الطلب
+        // عند أول كتابة (وثيقة Firestore القديمة قد تكون غير قابلة للقراءة)
+        const flags = {};
+        for (const [k, def] of Object.entries(FEATURE_CATALOG)) {
+          flags[k] = { on: k === "store.guest_checkout" ? false : def.def, scope: def.scope, label: def.label };
+        }
+        Object.assign(flags, current.flags || {});
         // الكنترول يرسل خريطة مفاتيحه كاملة حتى لا تُطمس مفاتيح أخرى عند
         // أول كتابة؛ تُقبل فقط مفاتيح السجل وبقيم منطقية، والشراء كضيف
         // يُفرض مطفأً مهما أُرسل (قرار إدارة ملزم).
@@ -969,22 +1012,37 @@ export default {
           updatedBy: user.email,
           updatedAt: new Date().toISOString()
         };
-        const writeToken = saToken || user.token;
-        const okWrite = await patchFirestoreDoc(
-          "settings/features",
-          { version: Number(current.version || 0) + 1, flags, updatedBy: user.email, updatedAt: new Date().toISOString() },
-          writeToken,
-          projectId
-        );
-        if (!okWrite) {
+        const doc = {
+          version: Number(current.version || 0) + 1,
+          flags,
+          updatedBy: user.email,
+          updatedAt: new Date().toISOString()
+        };
+        // الحفظ الأساسي في R2 الخاص بالجسر: الجسر تحقق خادمياً من توكن
+        // Firebase (RS256) ومن دور المطور أعلاه، وخزنة R2 مربوطة بالجسر
+        // نفسه، فلا سر حساب خدمة ولا قاعدة Firestore لازمة. مفتاح API أو
+        // توكن مستخدم وحدهما لا يتجاوزان قواعد Firestore، لذا لا يُدّعى
+        // أن الكتابة المباشرة فيها ستنجح.
+        const r2Saved = await writeFeatureDocToR2(env, doc);
+        // مزامنة Firestore إن أمكن (حساب خدمة، أو توكن المطور إن نُشرت
+        // لاحقاً قاعدة تسمح له) حتى تبقى الوثيقة القديمة متسقة لمن يقرأها.
+        let firestoreSaved = false;
+        if (saToken) {
+          firestoreSaved = await patchFirestoreDoc("settings/features", doc, saToken, projectId);
+        }
+        if (!firestoreSaved) {
+          firestoreSaved = await patchFirestoreDoc("settings/features", doc, user.token, projectId);
+        }
+        if (!r2Saved && !firestoreSaved) {
           return jsonResponse(
             {
               ok: false,
               code: "FEATURE_WRITE_FAILED",
               serviceAccountConfigured: Boolean(saToken),
-              message: saToken
-                ? "تعذر حفظ المفتاح رغم حساب الخدمة؛ راجع صلاحيات حساب الخدمة على مشروع Firebase."
-                : "تعذر حفظ المفتاح: قواعد Firestore تمنع كتابة settings/features بتوكن المستخدم، وسر حساب خدمة Firebase غير مهيأ في الجسر (FIREBASE_SA_CLIENT_EMAIL + FIREBASE_SA_PRIVATE_KEY) أو يلزم نشر قاعدة تسمح للمطور بالكتابة."
+              featuresStorage: bucket ? "r2-failed" : "none",
+              message: bucket
+                ? "لم يُحفظ المفتاح ولم يتغير شيء: تعذرت الكتابة في خزنة R2 الخاصة بالجسر وتعذرت مزامنة Firestore. تحقق من ربط SAFAQAT_BUCKET بالجسر في Cloudflare ثم أعد المحاولة."
+                : "لم يُحفظ المفتاح ولم يتغير شيء: خزنة R2 غير مربوطة بالجسر، وقواعد Firestore تمنع كتابة settings/features بتوكن المستخدم. اربط SAFAQAT_BUCKET بالجسر في Cloudflare (أو أضف سر حساب خدمة Firebase، أو انشر قاعدة تسمح للمطور بكتابة settings/features) ثم أعد المحاولة."
             },
             502,
             corsHeaders
@@ -993,7 +1051,13 @@ export default {
         featureFlagsCache = { flags: null, expiresAt: 0 };
         await writeAuditLog(env, projectId, user, "features.toggle", { key, on }).catch(() => {});
         return jsonResponse(
-          { ok: true, key, on, viaServiceAccount: Boolean(saToken) },
+          {
+            ok: true, key, on,
+            via: r2Saved ? "r2" : "firestore",
+            viaServiceAccount: Boolean(saToken && firestoreSaved),
+            firestoreSynced: firestoreSaved,
+            flags, updatedBy: doc.updatedBy, updatedAt: doc.updatedAt
+          },
           200,
           corsHeaders
         );
@@ -1028,7 +1092,7 @@ export default {
             corsHeaders
           );
         }
-        const flags = await getFeatureFlags(projectId, user.token);
+        const flags = await getFeatureFlags(projectId, user.token, false, env);
         if (!flagOn(flags, "store.checkout")) {
           return jsonResponse({ ok: false, code: "FEATURE_DISABLED", message: "الشراء موقوف مؤقتاً من الإدارة." }, 403, corsHeaders);
         }
@@ -1053,7 +1117,7 @@ export default {
             corsHeaders
           );
         }
-        const flags = await getFeatureFlags(projectId, user.token);
+        const flags = await getFeatureFlags(projectId, user.token, false, env);
         if (!flagOn(flags, "store.subscriptions")) {
           return jsonResponse({ ok: false, code: "FEATURE_DISABLED", message: "بيع الاشتراكات موقوف مؤقتاً من الإدارة." }, 403, corsHeaders);
         }
@@ -1075,7 +1139,7 @@ export default {
        *     المبلغ من وثيقة الطلب/الاشتراك المسعّرة خادمياً، لا من العميل.
        * =================================================================== */
       if (pathname === "/payments/config" && request.method === "GET") {
-        const flags = await getFeatureFlags(projectId, null);
+        const flags = await getFeatureFlags(projectId, null, false, env);
         const online = flagOn(flags, "payments.online");
         const cfg = paypalConfig(env);
         return jsonResponse(
@@ -1100,7 +1164,7 @@ export default {
         (pathname === "/payments/paypal/create" || pathname === "/payments/paypal/capture") &&
         request.method === "POST"
       ) {
-        const flags = await getFeatureFlags(projectId, null);
+        const flags = await getFeatureFlags(projectId, null, false, env);
         if (!flagOn(flags, "payments.online")) {
           return jsonResponse(
             { ok: false, code: "FEATURE_DISABLED", message: "الدفع الإلكتروني غير مفعّل حالياً؛ الدفع عند الاستلام متاح." },
@@ -1140,7 +1204,7 @@ export default {
       if (pathname === "/invoices/email" && request.method === "POST") {
         const user = await requireFirebaseUser(request, projectId);
         if (!user) return jsonResponse({ ok: false, code: "ACCOUNT_REQUIRED", message: "يلزم تسجيل الدخول ببريد موثّق." }, 401, corsHeaders);
-        const flags = await getFeatureFlags(projectId, user.token);
+        const flags = await getFeatureFlags(projectId, user.token, false, env);
         if (!flagOn(flags, "store.invoice_email")) {
           return jsonResponse({ ok: false, code: "FEATURE_DISABLED", message: "إرسال الفواتير موقوف من الإدارة." }, 403, corsHeaders);
         }
@@ -2150,11 +2214,50 @@ function aiChatRateLimit(key) {
   return 0;
 }
 
-async function getFeatureFlags(projectId, idToken, fresh = false) {
+/* وثيقة المفاتيح: R2 الخاص بالجسر مصدر الحقيقة منذ v3.7، وFirestore
+   settings/features نسخة مُزامنة عند الإمكان ومصدر ترحيل لما قبلها.
+   الكتابة في R2 لا يصلها إلا الجسر بعد تحقق المطور خادمياً؛ الوثيقة ليست
+   تحت public/ فلا تُخدم من مسارات الملفات العامة، وحذفها محظور أعلاه. */
+async function readFeatureDocFromR2(env) {
+  const bucket = resolveR2Bucket(env);
+  if (!bucket) return null;
+  try {
+    const obj = await bucket.get(FEATURES_R2_KEY);
+    if (!obj) return null;
+    const text = typeof obj.text === "function" ? await obj.text() : await new Response(obj.body).text();
+    const doc = JSON.parse(text);
+    return doc && typeof doc === "object" && !Array.isArray(doc) ? { ...doc, __source: "r2" } : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+async function readFeatureDoc(env, projectId, idToken) {
+  const fromR2 = await readFeatureDocFromR2(env);
+  if (fromR2) return fromR2;
+  const fromFs = await fetchFirestoreDoc("settings/features", idToken || null, projectId).catch(() => null);
+  return fromFs ? { ...fromFs, __source: "firestore" } : null;
+}
+
+async function writeFeatureDocToR2(env, doc) {
+  const bucket = resolveR2Bucket(env);
+  if (!bucket) return false;
+  try {
+    await bucket.put(FEATURES_R2_KEY, JSON.stringify(doc), {
+      httpMetadata: { contentType: "application/json" },
+      customMetadata: { updatedBy: String(doc.updatedBy || "") }
+    });
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+async function getFeatureFlags(projectId, idToken, fresh = false, env = null) {
   if (!fresh && featureFlagsCache.flags && featureFlagsCache.expiresAt > Date.now()) {
     return featureFlagsCache.flags;
   }
-  const doc = await fetchFirestoreDoc("settings/features", idToken || null, projectId).catch(() => null);
+  const doc = await readFeatureDoc(env, projectId, idToken || null);
   const flags = doc && typeof doc.flags === "object" && doc.flags ? doc.flags : {};
   featureFlagsCache = { flags, expiresAt: Date.now() + 60 * 1000 };
   return flags;
@@ -2684,7 +2787,7 @@ async function resolvePaymentMode(env, projectId, user, rawMode) {
   const online = ["paypal", "paypal_online", "online", "card"].includes(raw);
   const cod = !raw || ["cod", "whatsapp_cod", "cash_on_delivery", "whatsapp"].includes(raw);
   if (!online && !cod) return { ok: true, online: false, mode: raw.slice(0, 40) }; // طرق قديمة أخرى كما هي
-  const flags = await getFeatureFlags(projectId, user?.token || null);
+  const flags = await getFeatureFlags(projectId, user?.token || null, false, env);
   if (online && !flagOn(flags, "payments.online")) {
     return { ok: false, status: 403, code: "FEATURE_DISABLED", message: "الدفع الإلكتروني غير مفعّل حالياً؛ اختر الدفع عند الاستلام." };
   }
@@ -3840,7 +3943,7 @@ async function handleNotificationsRoute(request, env, projectId, bucket, url, pa
   const user = await requireFirebaseUser(request, projectId);
   if (!user) return jsonResponse({ ok: false, message: "غير مصرح." }, 401, corsHeaders);
   const roleInfo = await resolveUserRole(user, projectId);
-  const flags = await getFeatureFlags(projectId, user.token);
+  const flags = await getFeatureFlags(projectId, user.token, false, env);
   const centerOn = flagOn(flags, "kontrol.customer_updates");
   const writeToken = (await getServiceAccountToken(env)) || user.token;
   const forbid = (perm) => jsonResponse(

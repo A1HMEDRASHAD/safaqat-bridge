@@ -1,4 +1,4 @@
-# جسر صفقات كتابية (safaqat-bridge) — v3.6
+# جسر صفقات كتابية (safaqat-bridge) — v3.7
 
 Cloudflare Worker + R2 + Firebase Auth (RS256). لا أسرار في الكود؛ الأسرار
 تُضبط في بيئة Worker فقط (انظر «التهيئة المطلوبة»).
@@ -112,6 +112,12 @@ Cloudflare Worker + R2 + Firebase Auth (RS256). لا أسرار في الكود�
 - `DELETE /delete` — حذف مقيد بنطاق صلاحية الوحدة + `files.delete` للموظف.
 - `GET /admin/stats` `/admin/files` — إدارة أو `storage.view`.
 - `POST /admin/features` — تبديل مفتاح ميزة، **للمطور فقط** خادمياً.
+  يُحفظ في R2 الخاص بالجسر (`private/settings/features.json`، لا يُخدم
+  علناً ولا يُحذف من مستعرض الملفات) بعد التحقق التشفيري من توكن Firebase
+  ودور المطور، فلا يحتاج سر حساب خدمة ولا قاعدة Firestore منشورة؛
+  وتُزامَن نسخة `settings/features` في Firestore عند الإمكان فقط.
+- `GET /admin/features` — كل المفاتيح لفريق الكنترول (مطور/إدارة/موظف).
+- `GET /features` — المفاتيح العامة فقط، من وثيقة R2 نفسها.
 - `GET /admin/permissions` — سجل الصلاحيات الدقيقة وصلاحيات المستدعي.
 - `GET /read?bookId=&preview=1` — معاينة مقتطعة فعلياً (مرحلة 1، كما هي).
 
@@ -126,7 +132,8 @@ Cloudflare Worker + R2 + Firebase Auth (RS256). لا أسرار في الكود�
 2. **حساب خدمة Firebase** (للكتابة المميزة ومنع تجاوز العميل المباشر):
    `FIREBASE_SA_CLIENT_EMAIL` + `FIREBASE_SA_PRIVATE_KEY` (Secret).
    بدونه يكتب الجسر بتوكن العميل، فيبقى منع الكتابة المباشرة رهن قواعد
-   Firestore وحدها (انظر `firestore.rules.draft`).
+   Firestore وحدها (انظر `firestore.rules.draft`). استثناء: مفاتيح
+   الميزات لا تحتاجه منذ v3.7 (تُحفظ في R2 الخاص بالجسر، انظر أعلاه).
 3. **PayPal** (لا تُفعَّل قبل اكتمالها + حساب الخدمة أعلاه):
    - `PAYPAL_CLIENT_ID` + `PAYPAL_CLIENT_SECRET` (Secret) من تطبيق
      developer.paypal.com (Sandbox أولاً للتجربة، ثم Live).

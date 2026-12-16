@@ -222,7 +222,8 @@ const json = (t, body) => ({ method: "POST", headers: { ...auth(t), "Content-Typ
 
 test("health + robots + sitemap ديناميكي بكل المنشور فقط", async () => {
   const h = await (await call("/health")).json();
-  assert.equal(h.version, "3.6");
+  assert.equal(h.version, "3.7");
+  assert.equal(h.featuresStorage, "r2");
   assert.equal(h.notificationsConfigured, false);
   assert.equal(h.whatsappConfigured, false);
   assert.equal(h.invoiceLinkConfigured, false);
@@ -474,6 +475,21 @@ test("مفاتيح الميزات: تبديل للمطور فقط", async () => 
   assert.equal(db.settings.features.flags["store.section.reviews"].on, true);
   assert.equal(db.settings.features.flags["store.guest_checkout"].on, false);
   assert.equal(db.settings.features.flags["unknown.key"], undefined);
+  // الحفظ في R2 الخاص بالجسر (بلا سر حساب خدمة في env الاختبار) والقراءة منه
+  assert.equal(ok.status, 200);
+  const okBody = await (await call("/admin/features", json(dev, { key: "design.glass_v2", on: true }))).json();
+  assert.equal(okBody.via, "r2");
+  const mine = await (await call("/admin/features", { headers: auth(dev) })).json();
+  assert.equal(mine.source, "r2");
+  assert.equal(mine.flags["design.glass_v2"].on, true);
+  // قراءة كل المفاتيح لفريق الكنترول فقط، لا للعميل
+  assert.equal((await call("/admin/features", { headers: auth(staff) })).status, 200);
+  assert.equal((await call("/admin/features", { headers: auth(cust) })).status, 403);
+  assert.equal((await call("/admin/features")).status, 401);
+  // العامة تعكس R2 فوراً، ووثيقة المفاتيح لا تُحذف من مستعرض الملفات
+  const pub = await (await call("/features")).json();
+  assert.equal(pub.flags["design.glass_v2"], true);
+  assert.equal((await call("/delete", json(dev, { key: "private/settings/features.json" }))).status, 403);
   // إعادة الحالة كما كانت لبقية الاختبارات
   await call("/admin/features", json(dev, { key: "kontrol.inventory", on: false }));
   await call("/admin/features", json(dev, { key: "design.glass_v2", on: false }));
