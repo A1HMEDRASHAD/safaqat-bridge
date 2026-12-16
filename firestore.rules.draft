@@ -1,0 +1,156 @@
+// مسودة قواعد Firestore لمرحلة 2 — لا تُنشر كما هي قبل مراجعة أحمد ونسخ
+// القواعد الحية الحالية ومقارنتها. الجسر بحساب خدمة يتجاوز القواعد، لذا
+// منع كتابة العميل المباشرة هنا هو ما يجعل التسعير الخادمي ملزماً فعلاً.
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+    function email() { return request.auth.token.email; }
+    function isDev() {
+      return signedIn() && (email() == 'rawialshamal@gmail.com'
+        || (exists(/databases/$(database)/documents/dev_accounts/$(email()))
+            && get(/databases/$(database)/documents/dev_accounts/$(email())).data.active == true));
+    }
+    function isAdmin() {
+      return isDev() || (signedIn() && (email() == 'safaqatkitabiya@gmail.com'
+        || (exists(/databases/$(database)/documents/admin_accounts/$(email()))
+            && get(/databases/$(database)/documents/admin_accounts/$(email())).data.active == true)));
+    }
+    function staffDoc() {
+      return get(/databases/$(database)/documents/staff_accounts/$(email())).data;
+    }
+    function hasPerm(perm) {
+      return isDev() || (signedIn()
+        && exists(/databases/$(database)/documents/staff_accounts/$(email()))
+        && staffDoc().active == true
+        && staffDoc().permissions.get(perm, false) == true);
+    }
+    function flagOn(key) {
+      return exists(/databases/$(database)/documents/settings/features)
+        && get(/databases/$(database)/documents/settings/features).data.flags.get(key, {}).get('on', false) == true;
+    }
+
+    // مفاتيح الميزات: قراءة عامة، كتابة المطور فقط
+    match /settings/features {
+      allow read: if true;
+      allow write: if isDev();
+    }
+    match /settings/{doc} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // كتب/مؤلفون: المنشور عام؛ الكتابة بصلاحية الوحدة
+    // ملاحظة: ebookKey/authorEmail يجب أن ينتقلا إلى books_private (ح2)
+    match /books/{id} {
+      allow read: if resource.data.published != false || isAdmin() || hasPerm('books.view');
+      allow create: if hasPerm('books.create') || isAdmin();
+      allow update: if hasPerm('books.edit') || isAdmin();
+      allow delete: if hasPerm('books.delete') || isDev();
+    }
+    match /books_private/{id} {
+      allow read, write: if isDev(); // الجسر بحساب خدمة يقرأها
+    }
+    match /authors/{id} {
+      allow read: if true;
+      allow create: if hasPerm('authors.create') || isAdmin();
+      allow update: if hasPerm('authors.edit') || isAdmin();
+      allow delete: if hasPerm('authors.delete') || isDev();
+    }
+
+    // تعاقدات: المنشور فقط عاماً، والمسودة لا تُقرأ ولا تُسرد
+    match /contracts/{id} {
+      allow read: if resource.data.status == 'published'
+        || hasPerm('contracts.view') || isAdmin();
+      allow create: if hasPerm('contracts.create') || isAdmin();
+      allow update: if hasPerm('contracts.edit') || hasPerm('contracts.publish') || isAdmin();
+      allow delete: if hasPerm('contracts.delete') || isDev();
+    }
+
+    // طلبات/اشتراكات: إنشاء عبر الجسر فقط (حساب خدمة)؛ العميل يقرأ طلبه
+    match /orders/{id} {
+      allow read: if signedIn() && (resource.data.userId == request.auth.uid
+        || hasPerm('orders.view') || isAdmin());
+      allow create: if false;
+      allow update: if hasPerm('orders.edit_status') || isAdmin();
+      allow delete: if isDev();
+    }
+    match /subscription_orders/{id} {
+      allow read: if signedIn() && (resource.data.userId == request.auth.uid
+        || hasPerm('subscriptions.view') || isAdmin());
+      allow create: if false;
+      allow update: if hasPerm('subscriptions.approve') || isAdmin();
+      allow delete: if isDev();
+    }
+    match /subscriptions/{id} {
+      allow read: if signedIn() && (id == email() || hasPerm('subscriptions.view') || isAdmin());
+      allow write: if hasPerm('subscriptions.approve') || isAdmin();
+    }
+
+    // مدفوعات إلكترونية: كتابة الجسر بحساب خدمة فقط؛ العميل يقرأ دفعته
+    match /payments/{id} {
+      allow read: if signedIn() && (resource.data.userId == request.auth.uid
+        || hasPerm('payments.view') || isAdmin());
+      allow write: if false; // الجسر فقط، حتى لا يُزوَّر «مدفوع»
+    }
+
+    // كوبونات: لا سرد ولا كتابة للعميل؛ الاستهلاك بمعاملة الجسر فقط
+    match /coupons/{code} {
+      allow get: if signedIn();
+      allow list: if hasPerm('coupons.view') || isAdmin();
+      allow write: if hasPerm('coupons.edit') || isAdmin();
+    }
+    match /coupon_redemptions/{id} {
+      allow read: if isAdmin() || hasPerm('coupons.view');
+      allow write: if false; // الجسر فقط
+    }
+
+    // حسابات وصول: منح/سحب للمطور فقط
+    match /staff_accounts/{id} {
+      allow read: if isAdmin() || (signedIn() && id == email());
+      allow write: if isDev();
+    }
+    match /admin_accounts/{id} { allow read: if isAdmin(); allow write: if isDev(); }
+    match /dev_accounts/{id} { allow read: if isDev(); allow write: if isDev(); }
+    match /audit_logs/{id} {
+      allow read: if hasPerm('audit.view') || isAdmin();
+      allow create: if signedIn();
+      allow update, delete: if false;
+    }
+
+    // وحدات داخلية خلف مفاتيحها وصلاحياتها، بلا قراءة عامة
+    match /inventory_items/{id} {
+      allow read: if hasPerm('inventory.view') || isAdmin();
+      allow write: if flagOn('kontrol.inventory') && (hasPerm('inventory.adjust') || isAdmin());
+    }
+    match /stock_movements/{id} {
+      allow read: if hasPerm('inventory.view') || isAdmin();
+      allow create: if flagOn('kontrol.inventory') && (hasPerm('inventory.adjust') || isAdmin());
+      allow update, delete: if false;
+    }
+    match /accounting_entries/{id} {
+      allow read: if hasPerm('accounting.view');
+      allow create: if flagOn('kontrol.accounting') && hasPerm('accounting.create_entry');
+      allow update: if flagOn('kontrol.accounting') && hasPerm('accounting.edit_entry')
+        && resource.data.locked != true;
+      allow delete: if isDev();
+    }
+    match /accounting_accounts/{id} {
+      allow read: if hasPerm('accounting.view');
+      allow write: if hasPerm('accounting.edit_entry') || isDev();
+    }
+    match /employees/{id} {
+      allow read: if hasPerm('employees.view') || isAdmin();
+      allow write: if flagOn('kontrol.employees') && (hasPerm('employees.edit') || isAdmin());
+    }
+
+    match /users/{uid} {
+      allow read, write: if signedIn() && request.auth.uid == uid;
+      match /{sub=**} {
+        allow read, write: if signedIn() && request.auth.uid == uid;
+      }
+    }
+  }
+}

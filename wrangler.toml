@@ -8,3 +8,7 @@ FIREBASE_PROJECT_ID = "safaqat-kitabiya"
 [[r2_buckets]]
 binding = "SAFAQAT_BUCKET"
 bucket_name = "safaqat-files"
+STORE_ORIGIN = "https://safaqatkitabiya.com"
+# أسرار تُضبط في بيئة Cloudflare فقط، لا هنا: RESEND_API_KEY / MAIL_WEBHOOK_TOKEN /
+# FIREBASE_SA_CLIENT_EMAIL / FIREBASE_SA_PRIVATE_KEY / PAYPAL_CLIENT_SECRET
+# ومتغيرات PayPal: PAYPAL_CLIENT_ID / PAYPAL_MODE / PAYPAL_EGP_PER_USD (انظر README)
