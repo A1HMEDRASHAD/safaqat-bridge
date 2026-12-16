@@ -16,16 +16,23 @@ service cloud.firestore {
     function isAdmin() {
       return isDev() || (signedIn() && (email() == 'safaqatkitabiya@gmail.com'
         || (exists(/databases/$(database)/documents/admin_accounts/$(email()))
-            && get(/databases/$(database)/documents/admin_accounts/$(email())).data.active == true)));
+            && get(/databases/$(database)/documents/admin_accounts/$(email())).data.active != false)
+        || (exists(/databases/$(database)/documents/staff_accounts/$(email()))
+            && staffDoc().active != false && staffDoc().role == 'admin')));
     }
     function staffDoc() {
       return get(/databases/$(database)/documents/staff_accounts/$(email())).data;
     }
     function hasPerm(perm) {
+      // إدارة الدار: افتراضيات وحدات العمل عدا المحاسبة، والسحب الصريح
+      // false في الوثيقة يلغي الافتراضي (مطابق للكنترول والجسر).
       return isDev() || (signedIn()
         && exists(/databases/$(database)/documents/staff_accounts/$(email()))
-        && staffDoc().active == true
-        && staffDoc().permissions.get(perm, false) == true);
+        && staffDoc().active != false
+        && (staffDoc().permissions.get(perm, false) == true
+            || (staffDoc().role == 'admin'
+                && !perm.matches('accounting\\..*')
+                && staffDoc().permissions.get(perm, true) != false)));
     }
     function flagOn(key) {
       return exists(/databases/$(database)/documents/settings/features)
@@ -47,9 +54,15 @@ service cloud.firestore {
       allow read: if hasPerm('notifications.view') || isAdmin();
       allow write: if hasPerm('notifications.settings') || isDev();
     }
+    // إعدادات الدفع: لا قراءة عامة أبداً (قد تحمل معرفات حسابات)
+    match /settings/payments {
+      allow read, write: if isDev() || isAdmin();
+    }
     match /settings/{doc} {
-      allow read: if true && doc != 'notification_templates' && doc != 'notification_settings';
-      allow write: if isAdmin() && doc != 'notification_templates' && doc != 'notification_settings';
+      allow read: if true && doc != 'notification_templates' && doc != 'notification_settings'
+        && doc != 'payments' && doc != 'features';
+      allow write: if isAdmin() && doc != 'notification_templates' && doc != 'notification_settings'
+        && doc != 'payments' && doc != 'features';
     }
 
     // سجل إرسال التحديثات وتنبيهات الإدارة: إدارة فقط، لا حذف للموظفين
@@ -183,6 +196,96 @@ service cloud.firestore {
     match /employees/{id} {
       allow read: if hasPerm('employees.view') || isAdmin();
       allow write: if flagOn('kontrol.employees') && (hasPerm('employees.edit') || isAdmin());
+    }
+
+
+    // بقية مجموعات الكنترول (كانت غائبة من المسودة فتُرفض كلها عند النشر)
+    match /categories/{id} {
+      allow read: if true;
+      allow write: if hasPerm('categories.edit') || isAdmin();
+    }
+    match /accessories/{id} {
+      allow read: if resource.data.published != false || isAdmin() || hasPerm('books.view');
+      allow write: if hasPerm('books.edit') || isAdmin();
+    }
+    match /bundles/{id} {
+      allow read: if true;
+      allow write: if hasPerm('coupons.edit') || isAdmin();
+    }
+    match /events/{id} {
+      allow read: if true;
+      allow write: if hasPerm('events.edit') || isAdmin();
+    }
+    match /distribution_points/{id} {
+      allow read: if true;
+      allow write: if hasPerm('events.edit') || isAdmin();
+    }
+    match /pages/{id} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+    match /reviews/{id} {
+      allow read: if true;
+      allow create: if signedIn();
+      allow update, delete: if hasPerm('reviews.moderate') || isAdmin();
+    }
+    match /comments/{id} {
+      allow read: if true;
+      allow create: if signedIn();
+      allow update, delete: if hasPerm('reviews.moderate') || isAdmin();
+    }
+    match /support_tickets/{id} {
+      allow read: if hasPerm('support.view') || isAdmin()
+        || (signedIn() && resource.data.userId == request.auth.uid);
+      allow create: if signedIn();
+      allow update: if hasPerm('support.reply') || isAdmin();
+      allow delete: if isDev();
+    }
+    match /author_snippets/{id} {
+      allow read: if true;
+      allow write: if hasPerm('authors.edit') || isAdmin();
+    }
+    match /author_quotes/{id} {
+      allow read: if true;
+      allow write: if hasPerm('authors.edit') || isAdmin();
+    }
+    match /packages/{id} {
+      allow read: if true;
+      allow write: if hasPerm('subscriptions.edit_packages') || isAdmin();
+    }
+    match /payment_methods/{id} {
+      allow read: if true;
+      allow write: if hasPerm('subscriptions.edit_packages') || isAdmin();
+    }
+    match /app_releases/{id} {
+      allow read: if true;
+      allow write: if isDev();
+    }
+    match /accounting_periods/{id} {
+      allow read: if hasPerm('accounting.view');
+      allow write: if flagOn('kontrol.accounting') && hasPerm('accounting.close_period');
+    }
+    match /salary_payments/{id} {
+      allow read: if hasPerm('employees.view') || isAdmin();
+      allow create: if flagOn('kontrol.employees') && hasPerm('employees.pay_salary');
+      allow update, delete: if isDev();
+    }
+    match /attendance_records/{id} {
+      allow read: if hasPerm('attendance.view') || isAdmin();
+      allow create: if flagOn('kontrol.attendance') && hasPerm('attendance.record');
+      allow update, delete: if isDev();
+    }
+    match /leave_requests/{id} {
+      allow read: if hasPerm('attendance.view') || isAdmin();
+      allow create: if flagOn('kontrol.attendance') && hasPerm('attendance.request_leave');
+      allow update: if flagOn('kontrol.attendance') && hasPerm('attendance.approve_leave');
+      allow delete: if isDev();
+    }
+    match /tasks/{id} {
+      allow read: if hasPerm('tasks.view') || isAdmin();
+      allow create: if flagOn('kontrol.tasks') && hasPerm('tasks.create');
+      allow update: if flagOn('kontrol.tasks') && hasPerm('tasks.edit');
+      allow delete: if flagOn('kontrol.tasks') && hasPerm('tasks.delete');
     }
 
     // ملف العميل يشمل notificationPrefs {email,whatsapp,marketing,whatsappOptIn}
