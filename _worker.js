@@ -1,6 +1,6 @@
 /**
  * ============================================================================
- * Safaqat Bridge v3.2 — الجسر السحابي الموحّد لدار صفقات كتابية ومنصة «ص»
+ * Safaqat Bridge v3.3 — الجسر السحابي الموحّد لدار صفقات كتابية ومنصة «ص»
  * Cloudflare Workers + R2 Storage + Firebase Auth RS256 + Podcast Gateway
  * مسار بث وتحميل صوتي فائق السرعة (/podcast/audio) بدعم Range وCORS وتتبع التحويلات
  * ============================================================================
@@ -18,6 +18,7 @@ const PUBLIC_SUBFOLDERS = [
   "accessories",
   "bundles",
   "events",
+  "contracts",
   "brand",
   "apk",
   "receipts",
@@ -28,6 +29,30 @@ const ALLOWED_PUBLIC_FOLDERS = new Set(PUBLIC_SUBFOLDERS.map((f) => `public/${f}
 
 // مجلدات يُسمح للمستخدمين المسجّلين (قرّاء ومؤلفين) برفع الصور إليها
 const USER_UPLOAD_FOLDERS = new Set(["public/receipts", "public/avatars"]);
+
+// أصول المشروع المسموح لها بقراءة ردود الجسر عبر CORS (لا انعكاس لأي Origin)
+const ALLOWED_ORIGINS = new Set([
+  "https://safaqatkitabiya.com",
+  "https://www.safaqatkitabiya.com",
+  "https://kontrol.safaqatkitabiya.com",
+  "https://app.safaqatkitabiya.com",
+  // تطبيق «صاد» (Capacitor/WebView)
+  "https://localhost",
+  "http://localhost",
+  "capacitor://localhost"
+]);
+
+function isAllowedOrigin(origin) {
+  if (!origin) return false;
+  if (ALLOWED_ORIGINS.has(origin)) return true;
+  // لوحة التحكم على GitHub Pages (يُضيَّق لاحقاً لأصل الكنترول الفعلي عند تأكيده)
+  return /^https:\/\/[a-z0-9-]+\.github\.io$/i.test(origin);
+}
+
+// أنواع صور صارمة لرفع المستخدمين (بدون SVG) مع فحص توقيع الملف
+const STRICT_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif", "image/avif"]);
+// الإدارة قد ترفع SVG للهوية؛ يُخدم لاحقاً مع CSP sandbox وnosniff
+const ADMIN_IMAGE_TYPES = new Set([...STRICT_IMAGE_TYPES, "image/svg+xml"]);
 
 // ذاكرة مؤقتة لمفاتيح جوجل العامة (RS256)
 let cachedJwks = { keys: null, expiresAt: 0 };
@@ -69,7 +94,7 @@ export default {
           {
             ok: true,
             service: "safaqat-bridge",
-            version: "3.2",
+            version: "3.3",
             r2Connected,
             bucketBound: Boolean(bucket),
             bucketConnected: connected,
@@ -143,14 +168,25 @@ export default {
           if (!isAdminLevel && !USER_UPLOAD_FOLDERS.has(rawFolder)) {
             return jsonResponse({ ok: false, message: "ليس لديك صلاحية الرفع لهذا المجلد." }, 403, corsHeaders);
           }
+          const uploadMime = (file.type || "").toLowerCase().split(";")[0].trim();
           if (!isAdminLevel) {
-            const mime = (file.type || "").toLowerCase();
-            if (!mime.startsWith("image/")) {
-              return jsonResponse({ ok: false, message: "يُسمح برفع الصور فقط." }, 400, corsHeaders);
+            if (!STRICT_IMAGE_TYPES.has(uploadMime)) {
+              return jsonResponse(
+                { ok: false, message: "يُسمح برفع صور PNG أو JPEG أو WebP أو GIF أو AVIF فقط." },
+                400,
+                corsHeaders
+              );
             }
             if (file.size > 12 * 1024 * 1024) {
               return jsonResponse({ ok: false, message: "حجم الصورة يتجاوز الحد المسموح (12MB)." }, 400, corsHeaders);
             }
+            // فحص توقيع الملف فعلياً حتى لا يُمرَّر SVG/HTML متنكراً بصيغة صورة
+            const headBytes = new Uint8Array(await file.slice(0, 16).arrayBuffer());
+            if (!imageSignatureMatches(uploadMime, headBytes)) {
+              return jsonResponse({ ok: false, message: "محتوى الملف لا يطابق نوع الصورة المعلن." }, 400, corsHeaders);
+            }
+          } else if (uploadMime.startsWith("image/") && !ADMIN_IMAGE_TYPES.has(uploadMime)) {
+            return jsonResponse({ ok: false, message: "نوع الصورة غير مدعوم." }, 400, corsHeaders);
           }
         } else {
           return jsonResponse({ ok: false, message: `المجلد (${rawFolder}) غير مدعوم.` }, 400, corsHeaders);
@@ -163,7 +199,13 @@ export default {
             ? `books/${sanitizeSegment(bookId) || Date.now()}_${rand}_${cleanName}`
             : `${rawFolder}/${Date.now()}_${rand}_${cleanName}`;
 
-        const contentType = file.type || guessContentType(cleanName);
+        // نوع المحتوى المخزَّن من القائمة المعتمدة للصور، لا كما يدّعيه العميل بحرية
+        const declaredMime = (file.type || "").toLowerCase().split(";")[0].trim();
+        const contentType = ADMIN_IMAGE_TYPES.has(declaredMime)
+          ? declaredMime
+          : declaredMime && !declaredMime.startsWith("image/")
+            ? declaredMime
+            : guessContentType(cleanName);
 
         await bucket.put(key, file.stream(), {
           httpMetadata: { contentType },
@@ -174,11 +216,14 @@ export default {
         });
 
         const publicBase = (env?.PUBLIC_R2_URL || "").replace(/\/+$/, "");
+        // ملفات الكتب تُقرأ بـbookId فقط؛ لا يُبنى رابط يحمل مفتاح الملف
         const fileUrl = key.startsWith("public/")
           ? publicBase
             ? `${publicBase}/${key}`
             : `${url.origin}/${key}`
-          : `${url.origin}/read?key=${encodeURIComponent(key)}`;
+          : bookId
+            ? `${url.origin}/read?bookId=${encodeURIComponent(bookId)}`
+            : `${url.origin}/read`;
 
         return jsonResponse(
           {
@@ -326,28 +371,32 @@ export default {
 
         const user = await requireFirebaseUser(request, projectId);
         const bookId = (url.searchParams.get("bookId") || "").trim();
-        const queryKey = safeDecodePath(url.searchParams.get("key") || "").trim().replace(/^\/+/, "");
         const isPreviewReq = url.searchParams.get("preview") === "1";
 
-        let bookDoc = null;
-        if (bookId) {
-          bookDoc =
-            (await fetchFirestoreDoc(`books/${encodeURIComponent(bookId)}`, user?.token, projectId)) ||
-            (user?.token
-              ? await fetchFirestoreDoc(`books/${encodeURIComponent(bookId)}`, null, projectId)
-              : null);
-
-          if (!bookDoc) {
-            return jsonResponse(
-              { ok: false, code: "BOOK_NOT_FOUND", message: "الكتاب غير موجود في قاعدة البيانات." },
-              404,
-              corsHeaders
-            );
-          }
+        // المفتاح يُشتق من وثيقة الكتاب حصراً؛ أي key من العميل يُتجاهل نهائياً
+        if (!bookId) {
+          return jsonResponse(
+            { ok: false, code: "BOOK_ID_REQUIRED", message: "يلزم تحديد الكتاب لقراءة نسخته الرقمية." },
+            400,
+            corsHeaders
+          );
         }
 
-        const docKey = extractKeyFromBookDoc(bookDoc);
-        const targetKey = (docKey || queryKey).replace(/^\/+/, "");
+        const bookDoc =
+          (await fetchFirestoreDoc(`books/${encodeURIComponent(bookId)}`, user?.token, projectId)) ||
+          (user?.token
+            ? await fetchFirestoreDoc(`books/${encodeURIComponent(bookId)}`, null, projectId)
+            : null);
+
+        if (!bookDoc) {
+          return jsonResponse(
+            { ok: false, code: "BOOK_NOT_FOUND", message: "الكتاب غير موجود في قاعدة البيانات." },
+            404,
+            corsHeaders
+          );
+        }
+
+        const targetKey = extractKeyFromBookDoc(bookDoc).replace(/^\/+/, "");
 
         if (!targetKey || targetKey.includes("..") || !isProtectedBookKey(targetKey)) {
           return jsonResponse(
@@ -362,27 +411,38 @@ export default {
         }
 
         let allowedFull = false;
+        let isPrivileged = false;
         const previewPercent = Math.min(100, Math.max(0, Number(bookDoc?.previewPercent ?? 10)));
 
-        if (bookDoc?.isFree === true) {
-          allowedFull = true;
-        } else if (user) {
+        if (user) {
           const roleInfo = await resolveUserRole(user, projectId);
           const isBookAuthor =
             bookDoc?.authorEmail &&
             String(bookDoc.authorEmail).toLowerCase().trim() === user.email;
+          isPrivileged = Boolean(
+            roleInfo.isDeveloper || roleInfo.isAdmin || roleInfo.isStaff || isBookAuthor
+          );
+        }
 
-          if (roleInfo.isDeveloper || roleInfo.isAdmin || roleInfo.isStaff || isBookAuthor) {
+        // كتاب غير منشور لا يُقرأ ولا يُعاين من العامة/المشتركين؛ الإدارة والمؤلف فقط
+        if (bookDoc?.published === false && !isPrivileged) {
+          return jsonResponse(
+            { ok: false, code: "BOOK_NOT_FOUND", message: "الكتاب غير موجود في قاعدة البيانات." },
+            404,
+            corsHeaders
+          );
+        }
+
+        if (isPrivileged || bookDoc?.isFree === true) {
+          allowedFull = true;
+        } else if (user) {
+          const sub = await fetchFirestoreDoc(
+            `subscriptions/${encodeURIComponent(user.email)}`,
+            user.token,
+            projectId
+          );
+          if (isSubscriptionDocActive(sub)) {
             allowedFull = true;
-          } else {
-            const sub = await fetchFirestoreDoc(
-              `subscriptions/${encodeURIComponent(user.email)}`,
-              user.token,
-              projectId
-            );
-            if (isSubscriptionDocActive(sub)) {
-              allowedFull = true;
-            }
           }
         }
 
@@ -401,10 +461,11 @@ export default {
 
         return await serveR2Object(bucket, targetKey, request, corsHeaders, {
           isPublic: false,
+          // المعاينة تُقتطع فعلياً عند floor(size × percent / 100) بايت
+          previewPercent: allowedFull ? null : previewPercent,
           extraHeaders: {
             "X-Access-Mode": allowedFull ? "full" : "preview",
-            "X-Preview-Percent": String(allowedFull ? 100 : previewPercent),
-            "X-Book-Key": targetKey
+            "X-Preview-Percent": String(allowedFull ? 100 : previewPercent)
           }
         });
       }
@@ -425,7 +486,7 @@ export default {
             method: "GET",
             redirect: "follow",
             headers: {
-              "User-Agent": "SafaqatPodcastClient/3.2 (+https://safaqatkitabiya.com)",
+              "User-Agent": "SafaqatPodcastClient/3.3 (+https://safaqatkitabiya.com)",
               Accept: "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.5"
             },
             signal: controller.signal
@@ -472,7 +533,7 @@ export default {
 
         const upstream = await fetch(appleUrl.toString(), {
           headers: {
-            "User-Agent": "SafaqatPodcastClient/3.2",
+            "User-Agent": "SafaqatPodcastClient/3.3",
             Accept: "application/json"
           }
         });
@@ -501,7 +562,7 @@ export default {
 
         const upstreamHeaders = new Headers({
           "User-Agent":
-            "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) SafaqatPodcast/3.2 Safari/537.36",
+            "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) SafaqatPodcast/3.3 Safari/537.36",
           Accept: "audio/*, application/octet-stream;q=0.9, */*;q=0.5"
         });
 
@@ -571,12 +632,10 @@ export default {
       }
 
       return jsonResponse({ ok: false, message: "المسار غير موجود." }, 404, corsHeaders);
-    } catch (err) {
+    } catch (_) {
+      // لا تُسرَّب رسائل الأخطاء الداخلية للعميل
       return jsonResponse(
-        {
-          ok: false,
-          message: err?.message || "حدث خطأ غير متوقع في الجسر السحابي."
-        },
+        { ok: false, code: "INTERNAL_ERROR", message: "حدث خطأ غير متوقع في الجسر السحابي." },
         500,
         corsHeaders
       );
@@ -751,12 +810,39 @@ async function serveR2Object(
   key,
   request,
   corsHeaders,
-  { isPublic = true, extraHeaders = {}, returnNullIfMissing = false } = {}
+  { isPublic = true, extraHeaders = {}, returnNullIfMissing = false, previewPercent = null } = {}
 ) {
   const isHead = request.method === "HEAD";
   const rangeHeader = request.headers.get("Range");
+  const isPreview = previewPercent !== null && previewPercent !== undefined;
 
-  if (isHead) {
+  // في المعاينة يلزم حجم الملف أولاً لحساب حد الاقتطاع قبل أي خدمة
+  let previewLimit = null;
+  if (isPreview) {
+    const headObj = await bucket.head(key);
+    if (!headObj) {
+      if (returnNullIfMissing) return null;
+      return jsonResponse(
+        { ok: false, code: "FILE_NOT_FOUND", message: "ملف الكتاب غير موجود في الخزنة السحابية، يرجى إعادة رفعه من لوحة التحكم." },
+        404,
+        corsHeaders
+      );
+    }
+    previewLimit = Math.floor((Number(headObj.size) || 0) * previewPercent / 100);
+    if (previewLimit <= 0) {
+      return jsonResponse(
+        { ok: false, code: "SUBSCRIPTION_REQUIRED", message: "يلزم وجود اشتراك نشط لقراءة هذا الكتاب بالكامل.", previewPercent },
+        403,
+        corsHeaders
+      );
+    }
+    if (isHead) {
+      const headers = buildFileHeaders(headObj, key, corsHeaders, { isPublic, extraHeaders });
+      headers.set("Content-Length", String(previewLimit));
+      headers.set("X-Preview-Bytes", String(previewLimit));
+      return new Response(null, { status: 200, headers });
+    }
+  } else if (isHead) {
     const headObj = await bucket.head(key);
     if (!headObj) {
       if (returnNullIfMissing) return null;
@@ -767,19 +853,34 @@ async function serveR2Object(
     return new Response(null, { status: 200, headers });
   }
 
-  let parsedRange = null;
-  if (rangeHeader) {
-    const match = /^bytes=(\d+)-(\d*)$/i.exec(rangeHeader.trim());
-    if (match) {
-      const start = Number(match[1]);
-      const end = match[2] !== "" ? Number(match[2]) : undefined;
-      if (Number.isFinite(start) && (end === undefined || end >= start)) {
-        parsedRange = end !== undefined ? { offset: start, length: end - start + 1 } : { offset: start };
-      }
-    }
+  // حدّ الخدمة: حجم الملف كاملاً، أو حد المعاينة المقتطع
+  // (في غير المعاينة يُعرف الحجم من كائن R2 بعد الجلب)
+  const parsed = parseRangeHeader(rangeHeader, previewLimit);
+
+  if (isPreview && parsed && parsed.unsatisfiable) {
+    const headers = new Headers(corsHeaders);
+    headers.set("Content-Range", `bytes */${previewLimit}`);
+    headers.set("Accept-Ranges", "bytes");
+    headers.set("X-Preview-Bytes", String(previewLimit));
+    for (const [k, v] of Object.entries(extraHeaders || {})) headers.set(k, v);
+    return new Response(null, { status: 416, headers });
   }
 
-  const object = parsedRange ? await bucket.get(key, { range: parsedRange }) : await bucket.get(key);
+  // بلا Range في المعاينة: تُخدم البايتات حتى الحد فقط، لا الملف كاملاً
+  const effectiveRange = parsed && !parsed.unsatisfiable
+    ? parsed
+    : isPreview
+      ? { offset: 0, length: previewLimit, explicit: false }
+      : null;
+
+  const object = effectiveRange
+    ? await bucket.get(key, {
+        range:
+          effectiveRange.length === Number.MAX_SAFE_INTEGER
+            ? { offset: effectiveRange.offset }
+            : { offset: effectiveRange.offset, length: effectiveRange.length }
+      })
+    : await bucket.get(key);
   if (!object) {
     if (returnNullIfMissing) return null;
     return jsonResponse(
@@ -794,25 +895,62 @@ async function serveR2Object(
   }
 
   const headers = buildFileHeaders(object, key, corsHeaders, { isPublic, extraHeaders });
+  const totalSize = isPreview ? previewLimit : Number(object.size) || 0;
+  if (isPreview) headers.set("X-Preview-Bytes", String(previewLimit));
 
-  if (parsedRange && object.size > 0) {
-    const offset = parsedRange.offset;
-    if (offset >= object.size) {
-      headers.set("Content-Range", `bytes */${object.size}`);
+  if (effectiveRange && totalSize > 0) {
+    const offset = effectiveRange.offset;
+    if (offset >= totalSize) {
+      headers.set("Content-Range", `bytes */${totalSize}`);
       return new Response(null, { status: 416, headers });
     }
-    const maxRemaining = object.size - offset;
-    const actualLength =
-      parsedRange.length !== undefined ? Math.min(parsedRange.length, maxRemaining) : maxRemaining;
+    const actualLength = Math.min(effectiveRange.length, totalSize - offset);
     const end = offset + actualLength - 1;
 
-    headers.set("Content-Range", `bytes ${offset}-${end}/${object.size}`);
+    if (effectiveRange.explicit) {
+      headers.set("Content-Range", `bytes ${offset}-${end}/${totalSize}`);
+      headers.set("Content-Length", String(actualLength));
+      return new Response(object.body, { status: 206, headers });
+    }
+    // معاينة بلا Range: جسم مقتطع بـ200 وطوله هو حد المعاينة
     headers.set("Content-Length", String(actualLength));
-    return new Response(object.body, { status: 206, headers });
+    return new Response(object.body, { status: 200, headers });
   }
 
-  headers.set("Content-Length", String(object.size));
+  headers.set("Content-Length", String(totalSize));
   return new Response(object.body, { status: 200, headers });
+}
+
+// تحليل Range واحد (bytes=a-b أو a- أو -n) مقيداً بحدّ الخدمة إن وُجد.
+// يعيد { offset, length, explicit } أو { unsatisfiable: true } أو null إن غاب/فسد الترويسة.
+function parseRangeHeader(rangeHeader, limit) {
+  if (!rangeHeader) return null;
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(String(rangeHeader).trim());
+  if (!match || (match[1] === "" && match[2] === "")) return null;
+
+  if (match[1] === "") {
+    // نطاق لاحقي: آخر N بايت ضمن الحد
+    const suffix = Number(match[2]);
+    if (!Number.isFinite(suffix) || suffix <= 0) return { unsatisfiable: true };
+    if (limit === null || limit === undefined) {
+      // بلا حدّ معروف مسبقاً لا يمكن حساب البداية؛ يُعامل كطلب كامل
+      return null;
+    }
+    const length = Math.min(suffix, limit);
+    return { offset: limit - length, length, explicit: true };
+  }
+
+  const start = Number(match[1]);
+  if (!Number.isFinite(start)) return null;
+  if (limit !== null && limit !== undefined && start >= limit) return { unsatisfiable: true };
+
+  let end = match[2] !== "" ? Number(match[2]) : undefined;
+  if (end !== undefined && (!Number.isFinite(end) || end < start)) return { unsatisfiable: true };
+  if (limit !== null && limit !== undefined) {
+    end = end === undefined ? limit - 1 : Math.min(end, limit - 1);
+  }
+  const length = end === undefined ? Number.MAX_SAFE_INTEGER : end - start + 1;
+  return { offset: start, length, explicit: true };
 }
 
 function buildFileHeaders(object, key, corsHeaders, { isPublic, extraHeaders }) {
@@ -822,10 +960,21 @@ function buildFileHeaders(object, key, corsHeaders, { isPublic, extraHeaders }) 
     headers.set("Content-Type", guessContentType(key));
   }
   headers.set("Accept-Ranges", "bytes");
+  headers.set("X-Content-Type-Options", "nosniff");
+  // SVG مرفوع يُعزل حتى لا ينفّذ سكربت عند فتحه مباشرة على نطاق الجسر
+  if ((headers.get("Content-Type") || "").toLowerCase().includes("image/svg+xml")) {
+    headers.set("Content-Security-Policy", "sandbox");
+  }
   if (object.httpEtag) headers.set("ETag", object.httpEtag);
+  // إيصالات التحويل بيانات حساسة: كاش خاص لا يُخزَّن أبداً، رغم بقائها في مجلد عام حالياً
+  const isReceipt = String(key || "").replace(/^\/+/, "").startsWith("public/receipts/");
   headers.set(
     "Cache-Control",
-    isPublic ? "public, max-age=31536000, immutable" : "private, no-store, no-cache"
+    isReceipt
+      ? "private, no-store"
+      : isPublic
+        ? "public, max-age=31536000, immutable"
+        : "private, no-store, no-cache"
   );
   if (!isPublic) {
     headers.set("Content-Disposition", "inline");
@@ -838,15 +987,20 @@ function buildFileHeaders(object, key, corsHeaders, { isPublic, extraHeaders }) 
 
 function buildCorsHeaders(request) {
   const origin = request.headers.get("Origin");
-  return {
-    "Access-Control-Allow-Origin": origin || "*",
+  const headers = {
     "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS, HEAD",
     "Access-Control-Allow-Headers": "Authorization, Content-Type, Range, If-Range, X-Requested-With, Cache-Control",
     "Access-Control-Expose-Headers":
-      "Content-Length, Content-Range, Accept-Ranges, Content-Type, ETag, Last-Modified, X-Access-Mode, X-Preview-Percent, X-Book-Key, X-Final-Audio-Url",
+      "Content-Length, Content-Range, Accept-Ranges, Content-Type, ETag, Last-Modified, X-Access-Mode, X-Preview-Percent, X-Preview-Bytes, X-Final-Audio-Url",
     Vary: "Origin"
   };
+  // لا انعكاس لأصول غريبة: المسموح فقط يأخذ Access-Control-Allow-Origin
+  if (isAllowedOrigin(origin)) {
+    headers["Access-Control-Allow-Origin"] = origin;
+  }
+  return headers;
 }
+
 
 function jsonResponse(payload, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(payload), {
@@ -889,15 +1043,9 @@ function isSafeExternalFeedUrl(raw) {
  * ========================================================================== */
 
 async function requireFirebaseUser(request, projectId) {
+  // التوكن في ترويسة Authorization حصراً؛ ?token= أُلغي حتى لا يتسرب للسجلات
   const authHeader = request.headers.get("Authorization") || "";
-  const url = new URL(request.url);
-  let token = "";
-
-  if (authHeader.startsWith("Bearer ")) {
-    token = authHeader.slice(7).trim();
-  } else if (url.searchParams.get("token")) {
-    token = url.searchParams.get("token").trim();
-  }
+  const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
   if (!token) return null;
 
   const parts = token.split(".");
@@ -915,6 +1063,7 @@ async function requireFirebaseUser(request, projectId) {
       payload.iss !== `https://securetoken.google.com/${projectId}` ||
       !payload.sub ||
       !payload.email ||
+      payload.email_verified !== true ||
       Number(payload.exp || 0) <= nowSec
     ) {
       return null;
@@ -1047,6 +1196,26 @@ function sanitizeFileName(name) {
 
 function sanitizeSegment(seg) {
   return String(seg || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 48);
+}
+
+// مطابقة توقيع (magic bytes) الصورة لنوعها المعلن
+function imageSignatureMatches(mime, b) {
+  if (!b || b.length < 4) return false;
+  const ascii = (start, len) => String.fromCharCode(...b.slice(start, start + len));
+  switch (mime) {
+    case "image/png":
+      return b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47;
+    case "image/jpeg":
+      return b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff;
+    case "image/gif":
+      return ascii(0, 4) === "GIF8";
+    case "image/webp":
+      return b.length >= 12 && ascii(0, 4) === "RIFF" && ascii(8, 4) === "WEBP";
+    case "image/avif":
+      return b.length >= 12 && ascii(4, 4) === "ftyp" && /^(avif|avis)$/.test(ascii(8, 4));
+    default:
+      return false;
+  }
 }
 
 function guessAudioContentType(urlOrName) {
