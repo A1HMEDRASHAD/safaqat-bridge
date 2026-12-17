@@ -1938,7 +1938,8 @@ export default {
               "User-Agent": "SafaqatPodcastClient/3.3 (+https://safaqatkitabiya.com)",
               Accept: "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.5"
             },
-            signal: controller.signal
+            signal: controller.signal,
+            cf: { cacheEverything: true, cacheTtl: 900 }
           });
           clearTimeout(timer);
 
@@ -1960,7 +1961,7 @@ export default {
             headers: {
               ...corsHeaders,
               "Content-Type": "application/xml; charset=utf-8",
-              "Cache-Control": "public, max-age=600"
+              "Cache-Control": "public, max-age=900, stale-while-revalidate=86400"
             }
           });
         } catch (_) {
@@ -2033,7 +2034,8 @@ export default {
             method: request.method,
             headers: upstreamHeaders,
             redirect: "follow",
-            signal: controller.signal
+            signal: controller.signal,
+            cf: { cacheEverything: true, cacheTtl: 86400 }
           });
           clearTimeout(timer);
 
@@ -2068,7 +2070,7 @@ export default {
             outHeaders.set("X-Final-Audio-Url", upstream.url);
           }
 
-          outHeaders.set("Cache-Control", "public, max-age=3600");
+          outHeaders.set("Cache-Control", "public, max-age=86400, stale-while-revalidate=604800");
 
           return new Response(request.method === "HEAD" ? null : upstream.body, {
             status: upstream.status,
