@@ -43,6 +43,7 @@ const CURRENCY_R2_KEY = "private/settings/currency.json";
 const CURRENCY_BACKUP_PREFIX = "private/settings/currency-backups/";
 const CATALOG_CACHE_R2_KEY = "private/catalog/books.json";
 const QUOTES_CACHE_R2_KEY = "private/catalog/quotes.json";
+const READER_INDEX_R2_KEY = "private/catalog/reader-index.json";
 // إشعارات تطبيق «صاد» (FCM): سجل ومنع تكرار في R2 الخاص، لا يُخدم علناً
 const APP_NOTIFY_TOPIC = "saad_all";
 const APP_NOTIFY_LOG_PREFIX = "private/app-notifications/log/";
@@ -707,11 +708,27 @@ export default {
         // قراءة وثيقة الكتاب بحساب خدمة إن وُجد (لا تعتمد على قواعد قراءة
         // العميل)، وإلا بتوكن المستخدم ثم علناً للمعاينة/المجاني كما قبل.
         const saToken = await getServiceAccountToken(env);
-        const bookDoc =
+        let bookDoc =
           (await fetchFirestoreDoc(`books/${encodeURIComponent(bookId)}`, saToken || user?.token, projectId)) ||
           (user?.token || saToken
             ? await fetchFirestoreDoc(`books/${encodeURIComponent(bookId)}`, null, projectId)
             : null);
+        let readerIndexEntry = null;
+        if (!bookDoc) {
+          // حصة Firestore (429) لا تعني غياب الكتاب: الكتالوج من كاش R2
+          // وفهرس القارئ الخاص يخدمان القراءة حتى تعود الحصة.
+          const idx = await readReaderIndex(env);
+          readerIndexEntry = idx[bookId] || null;
+          const cached = await readCatalogCache(env);
+          const catBook = (cached?.items || []).find((b) => b.id === bookId) || null;
+          if (catBook || readerIndexEntry) {
+            bookDoc = { id: bookId, published: readerIndexEntry?.published !== false,
+              isFree: readerIndexEntry?.isFree ?? catBook?.isFree ?? false,
+              previewPercent: readerIndexEntry?.previewPercent ?? 10,
+              availability: readerIndexEntry?.availability || catBook?.availability || "",
+              ebookKey: readerIndexEntry?.key || "" };
+          }
+        }
 
         if (!bookDoc) {
           return jsonResponse(
@@ -731,6 +748,7 @@ export default {
           if (privateDoc) targetKey = extractKeyFromBookDoc(privateDoc).replace(/^\/+/, "");
         }
         if (!targetKey) targetKey = extractKeyFromBookDoc(bookDoc).replace(/^\/+/, "");
+        if (!targetKey) targetKey = await conventionalBookKey(bucket, bookId);
 
         if (!targetKey || targetKey.includes("..") || !isProtectedBookKey(targetKey)) {
           return jsonResponse(
@@ -4519,6 +4537,10 @@ async function readCatalogCache(env) {
   } catch (_) { return null; }
 }
 
+
+async function readReaderIndex(env){const b=resolveR2Bucket(env);if(!b)return{};try{const o=await b.get(READER_INDEX_R2_KEY);if(!o)return{};const d=JSON.parse(typeof o.text==="function"?await o.text():await new Response(o.body).text());return d&&typeof d==="object"?(d.books||d):{};}catch(_){return{};}}
+async function writeReaderIndex(env,books){const b=resolveR2Bucket(env);if(!b||!Array.isArray(books))return;const idx={};for(const bk of books){const key=extractKeyFromBookDoc(bk).replace(/^\/+/, "");if(bk.id&&key&&isProtectedBookKey(key))idx[bk.id]={key,previewPercent:Number(bk.previewPercent??10),isFree:bk.isFree===true,published:bk.published!==false,availability:bk.availability||""};}if(Object.keys(idx).length)await b.put(READER_INDEX_R2_KEY,JSON.stringify({books:idx,cachedAt:new Date().toISOString()}),{httpMetadata:{contentType:"application/json"}}).catch(()=>{});}
+async function conventionalBookKey(bucket,bookId){for(const k of [`books/${bookId}`,`books/${bookId}.pdf`,`books/${bookId}.epub`,`private/books/${bookId}`,`private/books/${bookId}.pdf`]){try{if(await bucket.head(k))return k;}catch(_){}}return "";}
 async function loadPublicCatalog(env, projectId, storeOrigin) {
   try {
     const [books, authors] = await Promise.all([
@@ -4558,6 +4580,7 @@ async function loadPublicCatalog(env, projectId, storeOrigin) {
     if (items.length) {
       const authorList = [...authorMeta.entries()].map(([id, a]) => ({ id, name: a.name, verified: a.verified, url: a.url, updatedAt: a.updatedAt }));
       const out = { items, authors: authorList, authorsCount: authorMeta.size, verifiedAuthorsCount: [...authorMeta.values()].filter((a) => a.verified).length, source: "firestore" };
+      await writeReaderIndex(env, books);
       const bucket = resolveR2Bucket(env);
       if (bucket) await bucket.put(CATALOG_CACHE_R2_KEY, JSON.stringify({ ok: true, count: out.items.length, authorsCount: out.authorsCount, verifiedAuthorsCount: out.verifiedAuthorsCount, books: out.items, authors: authorList, cachedAt: new Date().toISOString() }), { httpMetadata: { contentType: "application/json" } }).catch(() => {});
       return out;
