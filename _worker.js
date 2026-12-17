@@ -4740,7 +4740,8 @@ async function loadPublicCatalog(env, projectId, storeOrigin, opts = {}) {
     if (cached) {
       const age = Date.now() - Date.parse(cached.cachedAt || 0);
       const recentlyTried = Date.now() - catalogMemo.lastRefreshAttempt < 30 * 60 * 1000;
-      if (age < CATALOG_R2_TTL_MS || recentlyTried || firestoreQuotaOpen()) {
+      const schemaCurrent = cached.items.every((b) => typeof b.hasEbook === "boolean");
+      if ((age < CATALOG_R2_TTL_MS && schemaCurrent) || recentlyTried || firestoreQuotaOpen()) {
         const authors = Array.isArray(cached.authors) && cached.authors.length
           ? cached.authors.filter((a) => a && a.id)
           : deriveAuthorsFromBooks(cached.items, storeOrigin);
