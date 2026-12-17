@@ -8,7 +8,7 @@ const now = new Date().toISOString();
 store.set("private/catalog/books.json", JSON.stringify({
   ok: true, count: 1, authorsCount: 1, verifiedAuthorsCount: 0, cachedAt: now,
   books: [{ id: "b1", title: "كتاب", authorId: "a1", authorName: "مؤلف", category: "الروايات",
-    branch: "رواية", availability: "both", isFree: true, paperPrice: 0, cover: "", tags: [] }],
+    branch: "رواية", availability: "both", hasEbook: true, isFree: true, paperPrice: 0, cover: "", tags: [] }],
   authors: [{ id: "a1", name: "مؤلف", verified: false, url: "" }]
 }));
 store.set("private/catalog/reader-index.json", JSON.stringify({
