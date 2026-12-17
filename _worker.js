@@ -124,7 +124,7 @@ function isAllowedOrigin(origin) {
   if (!origin) return false;
   if (ALLOWED_ORIGINS.has(origin)) return true;
   // لوحة التحكم على GitHub Pages (يُضيَّق لاحقاً لأصل الكنترول الفعلي عند تأكيده)
-  return /^https:\/\/[a-z0-9-]+\.github\.io$/i.test(origin);
+  return origin === "https://a1hmedrashad.github.io";
 }
 
 // أنواع صور صارمة لرفع المستخدمين (بدون SVG) مع فحص توقيع الملف
@@ -2195,7 +2195,8 @@ export default {
 
 function isProtectedBookKey(key) {
   const clean = String(key || "").replace(/^\/+/, "");
-  return clean.startsWith("books/") || clean.startsWith("protected/books/");
+  const bare = clean.replace(/^public\//, "");
+  return bare.startsWith("books/") || bare.startsWith("protected/") || bare.startsWith("private/");
 }
 
 function resolvePublicCandidateKeys(pathname, searchParams) {
@@ -4839,7 +4840,7 @@ async function refreshPublicCatalog(env, projectId, storeOrigin) {
         availability: ["both", "paper_only", "ebook_only"].includes(b.availability) ? b.availability : "",
         hasEbook: Boolean(extractKeyFromBookDoc(b)),
         previewPercent: Number(b.previewPercent ?? 10),
-        isFree: b.isFree === true || Number(b.paperPrice || 0) === 0,
+        isFree: b.isFree === true,
         isFeatured: b.isFeatured === true || b.featured === true,
         pages: Number(b.pages || b.pageCount || 0) || 0,
         publishYear: Number(b.publishYear || b.year || 0) || 0,
