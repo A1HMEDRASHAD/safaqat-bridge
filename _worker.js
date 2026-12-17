@@ -1,6 +1,6 @@
 /**
  * ============================================================================
- * Safaqat Bridge v3.13 — الجسر السحابي الموحّد لدار صفقات كتابية ومنصة «ص»
+ * Safaqat Bridge v3.14 — الجسر السحابي الموحّد لدار صفقات كتابية ومنصة «ص»
  * v3.13: مناطق شحن خادمية (مصر والعرب مزروعة غير مضبوطة) + تسعيرة
  * وطلب/فاتورة/PayPal وخلاصات بشحن افتراضي مضبوط فقط.
  * v3.12: دمج حد أجهزة الاشتراك وبوابة القراءة المحصّنة (أصلها v3.8 المحلية)
@@ -44,6 +44,27 @@ const CURRENCY_BACKUP_PREFIX = "private/settings/currency-backups/";
 const CATALOG_CACHE_R2_KEY = "private/catalog/books.json";
 const QUOTES_CACHE_R2_KEY = "private/catalog/quotes.json";
 const READER_INDEX_R2_KEY = "private/catalog/reader-index.json";
+const APP_RELEASES_CACHE_R2_KEY = "private/app-releases/releases.json";
+const SUBSCRIPTION_CACHE_PREFIX = "private/subscription-cache/";
+/* حل دائم لاستنفاد حصة Firestore (v3.14): R2 أولاً دائماً للكتالوج وفهرس
+ * القارئ والاقتباسات والإصدارات، وFirestore مصدر تحديث دوري فقط لا مسار
+ * قراءة لكل طلب. قاطع حصة: أول 429 يوقف قراءات Firestore 15 دقيقة فيخدم
+ * الجسر من R2/المذكرة بدل ضرب الحصة المحظورة بكل طلب وقطعة PDF. */
+const CATALOG_R2_TTL_MS = 6 * 60 * 60 * 1000;
+const CATALOG_MEMO_MS = 60 * 1000;
+const READER_INDEX_MEMO_MS = 60 * 1000;
+const ACCESS_MEMO_MS = 5 * 60 * 1000;
+const FIRESTORE_QUOTA_COOLDOWN_MS = 15 * 60 * 1000;
+let firestoreQuotaUntil = 0;
+let catalogMemo = { at: 0, value: null, promise: null, lastRefreshAttempt: 0 };
+let readerIndexMemo = { at: 0, value: null };
+let catalogCacheMemo = { at: 0, value: null };
+const accessMemo = new Map();
+const roleMemo = new Map();
+function firestoreQuotaOpen() { return Date.now() < firestoreQuotaUntil; }
+function noteFirestoreStatus(status) {
+  if (status === 429) firestoreQuotaUntil = Date.now() + FIRESTORE_QUOTA_COOLDOWN_MS;
+}
 // إشعارات تطبيق «صاد» (FCM): سجل ومنع تكرار في R2 الخاص، لا يُخدم علناً
 const APP_NOTIFY_TOPIC = "saad_all";
 const APP_NOTIFY_LOG_PREFIX = "private/app-notifications/log/";
@@ -164,7 +185,7 @@ export default {
           {
             ok: true,
             service: "safaqat-bridge",
-            version: "3.13",
+            version: "3.14", firestoreQuotaCooldown: firestoreQuotaOpen(),
             deviceLimitEnforced: true,
             // هل أسرار PayPal وسعر التحويل مهيأة في البيئة (بلا قيم)
             // هل سر حساب خدمة Firebase مهيأ (قيمة منطقية فقط، بلا أي سر).
@@ -695,6 +716,7 @@ export default {
         const user = await requireFirebaseUser(request, projectId);
         const bookId = (url.searchParams.get("bookId") || "").trim();
         const isPreviewReq = url.searchParams.get("preview") === "1";
+        const isRangeReq = Boolean(request.headers.get("Range"));
         const isDownloadReq = url.searchParams.get("download") === "1";
 
         if (!bookId) {
@@ -707,26 +729,42 @@ export default {
 
         // قراءة وثيقة الكتاب بحساب خدمة إن وُجد (لا تعتمد على قواعد قراءة
         // العميل)، وإلا بتوكن المستخدم ثم علناً للمعاينة/المجاني كما قبل.
-        const saToken = await getServiceAccountToken(env);
-        let bookDoc =
-          (await fetchFirestoreDoc(`books/${encodeURIComponent(bookId)}`, saToken || user?.token, projectId)) ||
-          (user?.token || saToken
-            ? await fetchFirestoreDoc(`books/${encodeURIComponent(bookId)}`, null, projectId)
-            : null);
-        let readerIndexEntry = null;
-        if (!bookDoc) {
-          // حصة Firestore (429) لا تعني غياب الكتاب: الكتالوج من كاش R2
-          // وفهرس القارئ الخاص يخدمان القراءة حتى تعود الحصة.
-          const idx = await readReaderIndex(env);
-          readerIndexEntry = idx[bookId] || null;
-          const cached = await readCatalogCache(env);
-          const catBook = (cached?.items || []).find((b) => b.id === bookId) || null;
-          if (catBook || readerIndexEntry) {
-            bookDoc = { id: bookId, published: readerIndexEntry?.published !== false,
-              isFree: readerIndexEntry?.isFree ?? catBook?.isFree ?? false,
-              previewPercent: readerIndexEntry?.previewPercent ?? 10,
-              availability: readerIndexEntry?.availability || catBook?.availability || "",
-              ebookKey: readerIndexEntry?.key || "" };
+        // R2 أولاً (v3.14): فهرس القارئ + كاش الكتالوج يخدمان القراءة بلا
+        // أي قراءة Firestore في الحالة الطبيعية، فلا تستهلك قطع PDF الحصة.
+        // Firestore يُلمس فقط لكتاب غير مفهرس بعد، ومرة واحدة ثم يُفهرس.
+        const idx = await readReaderIndex(env);
+        let readerIndexEntry = idx[bookId] || null;
+        const cached = await readCatalogCache(env);
+        const catBook = (cached?.items || []).find((b) => b.id === bookId) || null;
+        let bookDoc = null;
+        let saToken = null;
+        if (readerIndexEntry?.key || catBook) {
+          bookDoc = { id: bookId, published: readerIndexEntry?.published !== false,
+            isFree: readerIndexEntry?.isFree ?? catBook?.isFree ?? false,
+            previewPercent: readerIndexEntry?.previewPercent ?? 10,
+            availability: readerIndexEntry?.availability || catBook?.availability || "",
+            authorEmail: readerIndexEntry?.authorEmail || "",
+            ebookKey: readerIndexEntry?.key || "" };
+        }
+        if ((!bookDoc?.ebookKey || !isRangeReq) && !firestoreQuotaOpen()) {
+          saToken = await getServiceAccountToken(env);
+          const fsDoc =
+            (await fetchFirestoreDoc(`books/${encodeURIComponent(bookId)}`, saToken || user?.token, projectId)) ||
+            (user?.token || saToken
+              ? await fetchFirestoreDoc(`books/${encodeURIComponent(bookId)}`, null, projectId)
+              : null);
+          if (fsDoc) {
+            bookDoc = { ...fsDoc, id: bookId };
+            // فهرسة فورية: القراءة التالية من R2 وحده
+            const k = extractKeyFromBookDoc(fsDoc).replace(/^\/+/, "");
+            if (k && isProtectedBookKey(k)) {
+              await upsertReaderIndexEntry(env, bookId, {
+                key: k, previewPercent: Number(fsDoc.previewPercent ?? 10),
+                isFree: fsDoc.isFree === true, published: fsDoc.published !== false,
+                availability: fsDoc.availability || "",
+                authorEmail: String(fsDoc.authorEmail || "").toLowerCase()
+              }).catch(() => {});
+            }
           }
         }
 
@@ -740,8 +778,8 @@ export default {
 
         // مفتاح الملف من books_private أولاً إن نُقل إليها (بحساب خدمة فقط،
         // فلا يقرأه عميل من Firestore مباشرة)، وإلا من وثيقة الكتاب الحالية.
-        let targetKey = "";
-        if (saToken) {
+        let targetKey = extractKeyFromBookDoc(bookDoc).replace(/^\/+/, "");
+        if ((!targetKey || !isRangeReq) && saToken && !firestoreQuotaOpen()) {
           const privateDoc = await fetchFirestoreDoc(
             `books_private/${encodeURIComponent(bookId)}`, saToken, projectId
           ).catch(() => null);
@@ -768,7 +806,7 @@ export default {
         const previewPercent = Math.min(100, Math.max(0, Number(bookDoc?.previewPercent ?? 10)));
 
         if (user) {
-          const roleInfo = await resolveUserRole(user, projectId);
+          const roleInfo = await resolveUserRole(user, projectId, { memo: isRangeReq });
           const isBookAuthor =
             bookDoc?.authorEmail &&
             String(bookDoc.authorEmail).toLowerCase().trim() === user.email;
@@ -791,7 +829,7 @@ export default {
         } else if (user && !isPreviewReq) {
           // اشتراك نشط + جهاز ضمن الحد، وكلاهما خادمياً قبل أي بايت كامل.
           // طلب معاينة صريح يبقى معاينة حتى للمشترك، فلا يستهلك مقعد جهاز.
-          const access = await resolveSubscriptionAccess(env, projectId, user);
+          const access = await resolveSubscriptionAccess(env, projectId, user, { memo: isRangeReq });
           if (access.active) {
             const deviceId = deviceIdFromRequest(request, url, null);
             if (!deviceId) {
@@ -1016,6 +1054,23 @@ export default {
         });
       }
 
+      // تحديث قسري للكتالوج وفهرس القارئ من Firestore: مطور فقط، يُستدعى
+      // من الكنترول بعد نشر/تعديل كتاب فلا ننتظر TTL ولا نقرأ Firestore دورياً.
+      if (pathname === "/admin/catalog/refresh" && request.method === "POST") {
+        const refreshUser = await requireFirebaseUser(request, projectId);
+        const refreshRole = refreshUser ? await resolveUserRole(refreshUser, projectId) : null;
+        if (!refreshUser || !(refreshRole.isDeveloper || refreshRole.isAdmin || refreshRole.isStaff)) {
+          return jsonResponse({ ok: false, message: "تحديث الكتالوج لفريق الدار فقط." }, 403, corsHeaders);
+        }
+        // تهدئة: تحديث واحد كل دقيقة يكفي مهما تعددت عمليات الحفظ
+        if (!refreshRole.isDeveloper && Date.now() - catalogMemo.lastRefreshAttempt < 60 * 1000 && catalogMemo.value) {
+          return jsonResponse({ ok: true, count: catalogMemo.value.items.length, source: "memo", throttled: true }, 200, corsHeaders);
+        }
+        catalogMemo = { at: 0, value: null, promise: null, lastRefreshAttempt: 0 };
+        const cat = await loadPublicCatalog(env, projectId, storeOrigin, { force: true });
+        return jsonResponse({ ok: true, count: cat.items.length, authorsCount: cat.authorsCount, source: cat.source }, 200, corsHeaders);
+      }
+
       // كتالوج خفيف كامل (بحث/فهرسة): حقول بيضاء فقط، بلا مفاتيح ملفات أو بريد مؤلفين
       if (pathname === "/catalog/books.json" && request.method === "GET") {
         const [cat, currencyCfg] = await Promise.all([
@@ -1023,7 +1078,7 @@ export default {
           readCurrencyConfig(env, projectId)
         ]);
         return jsonResponse(
-          { ok: true, count: cat.items.length, authorsCount: cat.authorsCount, verifiedAuthorsCount: cat.verifiedAuthorsCount, source: cat.source, currency: publicCurrencyConfig(currencyCfg), books: cat.items },
+          { ok: true, count: cat.items.length, authorsCount: cat.authorsCount, verifiedAuthorsCount: cat.verifiedAuthorsCount, source: cat.source, currency: publicCurrencyConfig(currencyCfg), books: cat.items, authors: cat.authors || [] },
           200,
           { ...corsHeaders, "Cache-Control": "public, max-age=300, s-maxage=300" }
         );
@@ -2273,7 +2328,21 @@ function validDeviceLimit(v) {
   return Number.isInteger(n) && n >= 1 && n <= DEVICE_LIMIT_MAX ? n : null;
 }
 
-async function resolveSubscriptionAccess(env, projectId, user) {
+async function resolveSubscriptionAccess(env, projectId, user, opts = {}) {
+  const memoKey = user.email;
+  const hit = opts.memo ? accessMemo.get(memoKey) : null;
+  if (hit && Date.now() - hit.at < ACCESS_MEMO_MS) return hit.value;
+  const value = await resolveSubscriptionAccessUncached(env, projectId, user);
+  if (opts.memo) accessMemo.set(memoKey, { at: Date.now(), value });
+  return value;
+}
+
+async function subscriptionCacheKey(email) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(String(email).toLowerCase()));
+  return SUBSCRIPTION_CACHE_PREFIX + [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("") + ".json";
+}
+
+async function resolveSubscriptionAccessUncached(env, projectId, user) {
   const readToken = (await getServiceAccountToken(env)) || user.token;
   const sub = await fetchFirestoreDoc(
     `subscriptions/${encodeURIComponent(user.email)}`, readToken, projectId
@@ -2296,6 +2365,26 @@ async function resolveSubscriptionAccess(env, projectId, user) {
   if (!maxDevices) {
     maxDevices = DEVICE_LIMIT_DEFAULT;
     limitSource = "default";
+  }
+  // مرآة R2 خاصة: عند حصة Firestore يخدم آخر اشتراك معروف ما دام سارياً،
+  // فلا تتوقف قراءة المشترك لأن الحصة نفدت. لا بيانات حساسة: حالة وانتهاء وحد.
+  const bucket = resolveR2Bucket(env);
+  if (bucket && sub) {
+    const cacheDoc = { email: user.email, uid: user.uid, status: sub.status || "",
+      expiresAt: sub.expiresAt ?? null, packageId: sub.packageId || "",
+      maxDevices, cachedAt: new Date().toISOString() };
+    await bucket.put(await subscriptionCacheKey(user.email), JSON.stringify(cacheDoc),
+      { httpMetadata: { contentType: "application/json" } }).catch(() => {});
+  } else if (bucket && !sub) {
+    try {
+      const obj = await bucket.get(await subscriptionCacheKey(user.email));
+      const cachedSub = obj ? JSON.parse(typeof obj.text === "function" ? await obj.text() : await new Response(obj.body).text()) : null;
+      if (cachedSub && isSubscriptionDocActive(cachedSub, user)) {
+        return { sub: cachedSub, active: true,
+          maxDevices: validDeviceLimit(cachedSub.maxDevices) || maxDevices,
+          limitSource: "r2-cache" };
+      }
+    } catch (_) { /* بلا مرآة: الحكم الأصلي */ }
   }
   return { sub, active, maxDevices, limitSource };
 }
@@ -2968,7 +3057,18 @@ async function getGooglePublicJwk(kid) {
   return cachedJwks.keys.find((k) => k.kid === kid) || null;
 }
 
-async function resolveUserRole(user, projectId) {
+async function resolveUserRole(user, projectId, opts = {}) {
+  const none = { isDeveloper: false, isAdmin: false, isStaff: false, permissions: {} };
+  if (!user) return none;
+  const roleKey = user.email;
+  const roleHit = opts.memo ? roleMemo.get(roleKey) : null;
+  if (roleHit && Date.now() - roleHit.at < ACCESS_MEMO_MS) return roleHit.value;
+  const roleValue = await resolveUserRoleUncached(user, projectId);
+  if (opts.memo) roleMemo.set(roleKey, { at: Date.now(), value: roleValue });
+  return roleValue;
+}
+
+async function resolveUserRoleUncached(user, projectId) {
   const none = { isDeveloper: false, isAdmin: false, isStaff: false, permissions: {} };
   if (!user) return none;
 
@@ -3027,12 +3127,13 @@ async function resolveUserRole(user, projectId) {
 }
 
 async function fetchFirestoreDoc(docPath, idToken, projectId) {
+  if (firestoreQuotaOpen()) return null;
   const endpoint = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents/${docPath}`;
   const headers = {};
   if (idToken) headers.Authorization = `Bearer ${idToken}`;
 
   const res = await fetch(endpoint, { headers }).catch(() => null);
-  if (!res || !res.ok) return null;
+  if (!res || !res.ok) { if (res) noteFirestoreStatus(res.status); return null; }
 
   const json = await res.json().catch(() => null);
   if (!json || !json.fields) return null;
@@ -3522,7 +3623,16 @@ function sanitizeCurrencyConfig(input, env, { requireProvenance = false } = {}) 
   };
   return { config, errors };
 }
+let currencyMemo = { at: 0, value: null };
 async function readCurrencyConfig(env, projectId = null, idToken = null) {
+  const currencyMemoKey = `${env?.PAYPAL_EGP_PER_USD || ""}|${env?.SHIPPING_FLAT_EGP || ""}`;
+  if (currencyMemo.bucket !== resolveR2Bucket(env) || currencyMemo.key !== currencyMemoKey) currencyMemo = { at: 0, value: null, bucket: resolveR2Bucket(env), key: currencyMemoKey };
+  if (currencyMemo.value && Date.now() - currencyMemo.at < ACCESS_MEMO_MS) return currencyMemo.value;
+  const value = await readCurrencyConfigUncached(env, projectId, idToken);
+  currencyMemo = { at: Date.now(), value, bucket: resolveR2Bucket(env), key: currencyMemoKey };
+  return value;
+}
+async function readCurrencyConfigUncached(env, projectId = null, idToken = null) {
   const bucket = resolveR2Bucket(env);
   if (bucket) {
     try {
@@ -3727,6 +3837,7 @@ async function writeCurrencyConfig(env, projectId, user, config) {
   const bucket = resolveR2Bucket(env);
   if (!bucket) return { ok: false, message: "خزنة R2 غير مربوطة بالجسر؛ لا يُحفظ إعداد عملة بلا مصدر الحقيقة الخادمي." };
   try {
+    currencyMemo = { at: 0, value: null };
     await bucket.put(CURRENCY_R2_KEY, JSON.stringify(config), {
       httpMetadata: { contentType: "application/json" },
       customMetadata: { updatedBy: String(config.updatedBy || "") }
@@ -3857,6 +3968,7 @@ function firestoreBase(projectId) {
 }
 
 async function listFirestoreCollection(collection, projectId, idToken, maxDocs = 5000) {
+  if (firestoreQuotaOpen()) return [];
   const out = [];
   let pageToken = "";
   for (let page = 0; page < 20 && out.length < maxDocs; page++) {
@@ -3865,7 +3977,7 @@ async function listFirestoreCollection(collection, projectId, idToken, maxDocs =
     const headers = {};
     if (idToken) headers.Authorization = `Bearer ${idToken}`;
     const res = await fetch(`${firestoreBase(projectId)}/${collection}?${qs}`, { headers }).catch(() => null);
-    if (!res || !res.ok) break;
+    if (!res || !res.ok) { if (res) noteFirestoreStatus(res.status); break; }
     const json = await res.json().catch(() => null);
     if (!json) break;
     for (const d of json.documents || []) {
@@ -4177,13 +4289,39 @@ async function claimAppNotifyDedupe(bucket, key, doc) {
   return { claimed: true, existing: null };
 }
 
+let appReleasesMemo = { at: 0, value: null };
+async function loadAppReleases(env, projectId) {
+  if (appReleasesMemo.bucket !== resolveR2Bucket(env)) appReleasesMemo = { at: 0, value: null, bucket: resolveR2Bucket(env) };
+  if (appReleasesMemo.value && Date.now() - appReleasesMemo.at < 60 * 60 * 1000) return [...appReleasesMemo.value];
+  const bucket = resolveR2Bucket(env);
+  if (bucket) {
+    try {
+      const obj = await bucket.get(APP_RELEASES_CACHE_R2_KEY);
+      const data = obj ? JSON.parse(typeof obj.text === "function" ? await obj.text() : await new Response(obj.body).text()) : null;
+      if (Array.isArray(data?.releases) && Date.now() - Date.parse(data.cachedAt || 0) < 6 * 60 * 60 * 1000) {
+        appReleasesMemo = { at: Date.now(), value: data.releases, bucket };
+        return [...data.releases];
+      }
+    } catch (_) { /* نكمل */ }
+  }
+  const releases = firestoreQuotaOpen() ? [] :
+    await listFirestoreCollection("app_releases", projectId, null, 200).catch(() => []);
+  if (releases.length) {
+    appReleasesMemo = { at: Date.now(), value: releases, bucket };
+    if (bucket) await bucket.put(APP_RELEASES_CACHE_R2_KEY,
+      JSON.stringify({ releases, cachedAt: new Date().toISOString() }),
+      { httpMetadata: { contentType: "application/json" } }).catch(() => {});
+  }
+  return [...releases];
+}
+
 async function handleAppRoute(request, env, projectId, bucket, url, pathname, corsHeaders) {
   const method = request.method;
   const noStore = { ...corsHeaders, "Cache-Control": "no-store" };
 
   /* فحص تحديث التطبيق: عام، من app_releases (الأحدث النشط برقم البناء) */
   if (pathname === "/app/update" && (method === "GET" || method === "HEAD")) {
-    const releases = await listFirestoreCollection("app_releases", projectId, null, 200).catch(() => []);
+    const releases = await loadAppReleases(env, projectId);
     // بذرة إصدار منشورة بالكود (SAAD 1.1.1): تعمل حتى لو فرغت
     // app_releases أو تعذّرت قراءتها؛ أي إصدار أحدث في القاعدة يغلبها.
     releases.push({
@@ -4527,21 +4665,102 @@ function seedCatalogItems(storeOrigin) {
 }
 
 async function readCatalogCache(env) {
+  if (catalogCacheMemo.bucket !== resolveR2Bucket(env)) catalogCacheMemo = { at: 0, value: null, bucket: resolveR2Bucket(env) };
+  if (catalogCacheMemo.value && Date.now() - catalogCacheMemo.at < READER_INDEX_MEMO_MS) return catalogCacheMemo.value;
   const bucket = resolveR2Bucket(env);
   if (!bucket) return null;
   try {
     const obj = await bucket.get(CATALOG_CACHE_R2_KEY);
     if (!obj) return null;
     const data = JSON.parse(typeof obj.text === "function" ? await obj.text() : await new Response(obj.body).text());
-    const items = data?.items || data?.books; return Array.isArray(items) && items.length ? { ...data, items } : null;
+    const items = data?.items || data?.books;
+    const value = Array.isArray(items) && items.length ? { ...data, items } : null;
+    if (value) catalogCacheMemo = { at: Date.now(), value, bucket };
+    return value;
   } catch (_) { return null; }
 }
 
+async function readReaderIndex(env) {
+  if (readerIndexMemo.bucket !== resolveR2Bucket(env)) readerIndexMemo = { at: 0, value: null, bucket: resolveR2Bucket(env) };
+  if (readerIndexMemo.value && Date.now() - readerIndexMemo.at < READER_INDEX_MEMO_MS) return readerIndexMemo.value;
+  const b = resolveR2Bucket(env);
+  if (!b) return {};
+  try {
+    const o = await b.get(READER_INDEX_R2_KEY);
+    if (!o) return {};
+    const d = JSON.parse(typeof o.text === "function" ? await o.text() : await new Response(o.body).text());
+    const value = d && typeof d === "object" ? (d.books || d) : {};
+    readerIndexMemo = { at: Date.now(), value, bucket: b };
+    return value;
+  } catch (_) { return {}; }
+}
 
-async function readReaderIndex(env){const b=resolveR2Bucket(env);if(!b)return{};try{const o=await b.get(READER_INDEX_R2_KEY);if(!o)return{};const d=JSON.parse(typeof o.text==="function"?await o.text():await new Response(o.body).text());return d&&typeof d==="object"?(d.books||d):{};}catch(_){return{};}}
-async function writeReaderIndex(env,books){const b=resolveR2Bucket(env);if(!b||!Array.isArray(books))return;const idx={};for(const bk of books){const key=extractKeyFromBookDoc(bk).replace(/^\/+/, "");if(bk.id&&key&&isProtectedBookKey(key))idx[bk.id]={key,previewPercent:Number(bk.previewPercent??10),isFree:bk.isFree===true,published:bk.published!==false,availability:bk.availability||""};}if(Object.keys(idx).length)await b.put(READER_INDEX_R2_KEY,JSON.stringify({books:idx,cachedAt:new Date().toISOString()}),{httpMetadata:{contentType:"application/json"}}).catch(()=>{});}
-async function conventionalBookKey(bucket,bookId){for(const k of [`books/${bookId}`,`books/${bookId}.pdf`,`books/${bookId}.epub`,`private/books/${bookId}`,`private/books/${bookId}.pdf`]){try{if(await bucket.head(k))return k;}catch(_){}}return "";}
-async function loadPublicCatalog(env, projectId, storeOrigin) {
+async function writeReaderIndex(env, books) {
+  const b = resolveR2Bucket(env);
+  if (!b || !Array.isArray(books)) return;
+  const idx = {};
+  for (const bk of books) {
+    const key = extractKeyFromBookDoc(bk).replace(/^\/+/, "");
+    if (bk.id && key && isProtectedBookKey(key)) {
+      idx[bk.id] = { key, previewPercent: Number(bk.previewPercent ?? 10),
+        isFree: bk.isFree === true, published: bk.published !== false,
+        availability: bk.availability || "",
+        authorEmail: String(bk.authorEmail || "").toLowerCase() };
+    }
+  }
+  if (Object.keys(idx).length) {
+    await b.put(READER_INDEX_R2_KEY, JSON.stringify({ books: idx, cachedAt: new Date().toISOString() }),
+      { httpMetadata: { contentType: "application/json" } }).catch(() => {});
+    readerIndexMemo = { at: Date.now(), value: idx, bucket: b };
+  }
+}
+
+async function upsertReaderIndexEntry(env, bookId, entry) {
+  const b = resolveR2Bucket(env);
+  if (!b || !bookId || !entry?.key) return;
+  const idx = { ...(await readReaderIndex(env)), [bookId]: entry };
+  await b.put(READER_INDEX_R2_KEY, JSON.stringify({ books: idx, cachedAt: new Date().toISOString() }),
+    { httpMetadata: { contentType: "application/json" } });
+  readerIndexMemo = { at: Date.now(), value: idx, bucket: b };
+}
+
+async function conventionalBookKey(bucket, bookId) {
+  for (const k of [`books/${bookId}`, `books/${bookId}.pdf`, `books/${bookId}.epub`, `private/books/${bookId}`, `private/books/${bookId}.pdf`]) {
+    try { if (await bucket.head(k)) return k; } catch (_) {}
+  }
+  return "";
+}
+
+async function loadPublicCatalog(env, projectId, storeOrigin, opts = {}) {
+  const force = opts.force === true;
+  if (catalogMemo.bucket !== resolveR2Bucket(env)) catalogMemo = { at: 0, value: null, promise: null, lastRefreshAttempt: 0, bucket: resolveR2Bucket(env) };
+  if (!force && catalogMemo.value && Date.now() - catalogMemo.at < CATALOG_MEMO_MS) return catalogMemo.value;
+  if (!force) {
+    const cached = await readCatalogCache(env);
+    if (cached) {
+      const age = Date.now() - Date.parse(cached.cachedAt || 0);
+      const recentlyTried = Date.now() - catalogMemo.lastRefreshAttempt < 30 * 60 * 1000;
+      if (age < CATALOG_R2_TTL_MS || recentlyTried || firestoreQuotaOpen()) {
+        const authors = Array.isArray(cached.authors) && cached.authors.length
+          ? cached.authors.filter((a) => a && a.id)
+          : deriveAuthorsFromBooks(cached.items, storeOrigin);
+        const value = { items: cached.items, authors,
+          authorsCount: cached.authorsCount || authors.length,
+          verifiedAuthorsCount: cached.verifiedAuthorsCount || 0, source: "r2-cache" };
+        catalogMemo = { ...catalogMemo, at: Date.now(), value };
+        return value;
+      }
+    }
+  }
+  if (catalogMemo.promise) return catalogMemo.promise;
+  catalogMemo.lastRefreshAttempt = Date.now();
+  catalogMemo.promise = refreshPublicCatalog(env, projectId, storeOrigin)
+    .then((value) => { catalogMemo = { at: Date.now(), value, promise: null, lastRefreshAttempt: catalogMemo.lastRefreshAttempt }; return value; })
+    .catch(() => { catalogMemo.promise = null; throw new Error("catalog refresh failed"); });
+  return catalogMemo.promise;
+}
+
+async function refreshPublicCatalog(env, projectId, storeOrigin) {
   try {
     const [books, authors] = await Promise.all([
       listFirestoreCollection("books", projectId, null),
@@ -4550,6 +4769,10 @@ async function loadPublicCatalog(env, projectId, storeOrigin) {
     const authorMeta = new Map(authors.filter((a) => a.published !== false && a.hidden !== true).map((a) => [a.id, {
       name: cleanText(a.name || ""), verified: a.isVerified === true || Boolean(a.linkedEmail),
       url: `${storeOrigin}/?p=author&id=${encodeURIComponent(a.id)}`,
+      bio: cleanText(a.bio || "").slice(0, 600),
+      avatarUrl: safeHttpUrl(a.avatarUrl || a.avatar || ""),
+      followersCount: Number(a.followersCount || 0) || 0,
+      gender: a.gender === "female" ? "female" : a.gender === "male" ? "male" : "",
       updatedAt: isoDate(a.updatedAt || a.createdAt)
     }]));
     const items = books.filter((b) => b.published !== false && String(b.title || "").trim()).map((b) => {
@@ -4563,6 +4786,8 @@ async function loadPublicCatalog(env, projectId, storeOrigin) {
         description: String(b.description || b.synopsis || b.summary || "").replace(/\s+/g, " ").slice(0, 600),
         tags: Array.isArray(b.tags) ? b.tags.map(String).slice(0, 20) : [],
         availability: ["both", "paper_only", "ebook_only"].includes(b.availability) ? b.availability : "",
+        hasEbook: Boolean(extractKeyFromBookDoc(b)),
+        previewPercent: Number(b.previewPercent ?? 10),
         isFree: b.isFree === true || Number(b.paperPrice || 0) === 0,
         isFeatured: b.isFeatured === true || b.featured === true,
         pages: Number(b.pages || b.pageCount || 0) || 0,
@@ -4578,7 +4803,7 @@ async function loadPublicCatalog(env, projectId, storeOrigin) {
       };
     });
     if (items.length) {
-      const authorList = [...authorMeta.entries()].map(([id, a]) => ({ id, name: a.name, verified: a.verified, url: a.url, updatedAt: a.updatedAt }));
+      const authorList = [...authorMeta.entries()].map(([id, a]) => ({ id, name: a.name, verified: a.verified, isVerified: a.verified, url: a.url, bio: a.bio, avatarUrl: a.avatarUrl, followersCount: a.followersCount, gender: a.gender, updatedAt: a.updatedAt }));
       const out = { items, authors: authorList, authorsCount: authorMeta.size, verifiedAuthorsCount: [...authorMeta.values()].filter((a) => a.verified).length, source: "firestore" };
       await writeReaderIndex(env, books);
       const bucket = resolveR2Bucket(env);
@@ -4622,6 +4847,19 @@ function deriveAuthorsFromBooks(items, storeOrigin) {
 let quotesMemo = { at: 0, items: null, source: "" };
 async function loadQuotes(env, projectId) {
   if (quotesMemo.items && Date.now() - quotesMemo.at < 5 * 60 * 1000) return quotesMemo;
+  // R2 أولاً: كاش اقتباسات أصغر من 6 ساعات يخدم بلا أي قراءة Firestore
+  const quotesBucket = resolveR2Bucket(env);
+  if (quotesBucket && !firestoreQuotaOpen()) {
+    try {
+      const obj = await quotesBucket.get(QUOTES_CACHE_R2_KEY);
+      const data = obj ? JSON.parse(typeof obj.text === "function" ? await obj.text() : await new Response(obj.body).text()) : null;
+      const cached = Array.isArray(data?.quotes) ? data.quotes.filter((q) => q && q.text) : [];
+      if (cached.length && Date.now() - Date.parse(data.cachedAt || 0) < CATALOG_R2_TTL_MS) {
+        quotesMemo = { at: Date.now(), items: cached, source: "r2-cache" };
+        return quotesMemo;
+      }
+    } catch (_) { /* نكمل للتحديث */ }
+  }
   let items = [];
   try {
     const [snips, manual, authors] = await Promise.all([
@@ -9708,7 +9946,7 @@ export const __test = {
   singleCouponCode, couponEligibleAmount, couponDiscountAmount, couponPerCustomerLimit, shippingConfig,
   seoHtmlPage, parseBundleIds, bundleBookIds, isActiveBundle, bundlePricing, bundleAvailability,
   buildBundlePage, buildBundleSvg, buildSeoSectionPage, slugifySeo, catalogFallbackDoc,
-  cleanText, escapeXml, deriveAuthorsFromBooks, loadQuotes, FALLBACK_QUOTES,
+  cleanText, escapeXml, deriveAuthorsFromBooks, loadQuotes, FALLBACK_QUOTES, loadPublicCatalog, readReaderIndex, firestoreQuotaOpen,
   STORE_CURRENCIES, PAYPAL_CURRENCIES, defaultCurrencyConfig, sanitizeCurrencyConfig,
   publicCurrencyConfig, canManageCurrency, convertPrice, roundConverted,
   normalizeCurrencyRequest, computeCurrencyPreview, currencyPreviewHash,
