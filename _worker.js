@@ -98,6 +98,7 @@ const PUBLIC_SUBFOLDERS = [
   "brand",
   "apk",
   "app-releases",
+  "app-notifications",
   "receipts",
   "misc"
 ];
@@ -418,8 +419,29 @@ export default {
           if (rawFolder === "public/brand" && !roleInfo.isDeveloper && !roleInfo.isAdmin && !hasPermission(roleInfo, "settings.branding")) {
             return jsonResponse({ ok: false, message: "رفع الهوية يحتاج صلاحية settings.branding." }, 403, corsHeaders);
           }
+          // صورة إشعار التطبيق: نفس بوابة الإرسال — app.notify صراحةً أو المطور،
+          // لا تكفي إدارة الدار وحدها (app.notify ليست من افتراضياتها)
+          if (rawFolder === "public/app-notifications" && !roleInfo.isDeveloper && !hasPermission(roleInfo, "app.notify")) {
+            return jsonResponse({ ok: false, message: "رفع صورة إشعار التطبيق يحتاج صلاحية app.notify." }, 403, corsHeaders);
+          }
           const uploadMime = (file.type || "").toLowerCase().split(";")[0].trim();
-          if (!isAdminLevel) {
+          if (rawFolder === "public/app-notifications") {
+            // FCM يعرض صورة نقطية فقط: لا SVG ولا ملف متنكر، مع فحص التوقيع
+            if (!STRICT_IMAGE_TYPES.has(uploadMime)) {
+              return jsonResponse(
+                { ok: false, message: "صورة الإشعار يجب أن تكون PNG أو JPEG أو WebP أو GIF أو AVIF." },
+                400,
+                corsHeaders
+              );
+            }
+            if (file.size > 12 * 1024 * 1024) {
+              return jsonResponse({ ok: false, message: "حجم الصورة يتجاوز الحد المسموح (12MB)." }, 400, corsHeaders);
+            }
+            const headBytes = new Uint8Array(await file.slice(0, 16).arrayBuffer());
+            if (!imageSignatureMatches(uploadMime, headBytes)) {
+              return jsonResponse({ ok: false, message: "محتوى الملف لا يطابق نوع الصورة المعلن." }, 400, corsHeaders);
+            }
+          } else if (!isAdminLevel) {
             if (!STRICT_IMAGE_TYPES.has(uploadMime)) {
               return jsonResponse(
                 { ok: false, message: "يُسمح برفع صور PNG أو JPEG أو WebP أو GIF أو AVIF فقط." },
@@ -3347,6 +3369,7 @@ function folderUploadPermission(folder) {
     case "public/receipts": case "private/receipts": return "orders.edit_status";
     case "public/brand": return "settings.branding";
     case "public/apk": case "public/app-releases": return "app.publish";
+    case "public/app-notifications": return "app.notify";
     case "public/misc": return "files.upload_public";
     default: return null;
   }
@@ -3362,6 +3385,7 @@ function keyDeletePermission(key) {
   if (k.startsWith("public/receipts/") || k.startsWith("private/receipts/")) return "orders.view_receipts";
   if (k.startsWith("public/brand/")) return "settings.branding";
   if (k.startsWith("public/apk/") || k.startsWith("public/app-releases/") || k.startsWith("app-releases/")) return "app.publish";
+  if (k.startsWith("public/app-notifications/")) return "app.notify";
   if (k.startsWith("private/invoices/")) return "orders.view";
   return "files.delete";
 }
