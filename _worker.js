@@ -1,6 +1,9 @@
 /**
  * ============================================================================
  * Safaqat Bridge v3.14 — الجسر السحابي الموحّد لدار صفقات كتابية ومنصة «ص»
+ * ترحيل ebookKey/authorEmail إلى books_private (حساب خدمة فقط): تحديث
+ * الكتالوج يرحّل تلقائياً ويحذف الحقول من books، ونقاط /admin/books-private
+ * للكنترول بصلاحيات books.* — الكتالوج العام بلا مفاتيح ولا بريد مؤلفين.
  * v3.13: مناطق شحن خادمية (مصر والعرب مزروعة غير مضبوطة) + تسعيرة
  * وطلب/فاتورة/PayPal وخلاصات بشحن افتراضي مضبوط فقط.
  * v3.12: دمج حد أجهزة الاشتراك وبوابة القراءة المحصّنة (أصلها v3.8 المحلية)
@@ -776,7 +779,11 @@ export default {
               ? await fetchFirestoreDoc(`books/${encodeURIComponent(bookId)}`, null, projectId)
               : null);
           if (fsDoc) {
-            bookDoc = { ...fsDoc, id: bookId };
+            // بعد الترحيل لا تحمل وثيقة الكتاب مفتاحاً ولا بريد مؤلف:
+            // يبقيان من فهرس القارئ حتى يحسمهما books_private أدناه.
+            bookDoc = { ...fsDoc, id: bookId,
+              authorEmail: String(fsDoc.authorEmail || readerIndexEntry?.authorEmail || "").toLowerCase(),
+              ebookKey: String(fsDoc.ebookKey || readerIndexEntry?.key || "") };
             // فهرسة فورية: القراءة التالية من R2 وحده
             const k = extractKeyFromBookDoc(fsDoc).replace(/^\/+/, "");
             if (k && isProtectedBookKey(k)) {
@@ -784,7 +791,7 @@ export default {
                 key: k, previewPercent: Number(fsDoc.previewPercent ?? 10),
                 isFree: fsDoc.isFree === true, published: fsDoc.published !== false,
                 availability: fsDoc.availability || "",
-                authorEmail: String(fsDoc.authorEmail || "").toLowerCase()
+                authorEmail: String(fsDoc.authorEmail || readerIndexEntry?.authorEmail || "").toLowerCase()
               }).catch(() => {});
             }
           }
@@ -805,7 +812,23 @@ export default {
           const privateDoc = await fetchFirestoreDoc(
             `books_private/${encodeURIComponent(bookId)}`, saToken, projectId
           ).catch(() => null);
-          if (privateDoc) targetKey = extractKeyFromBookDoc(privateDoc).replace(/^\/+/, "");
+          if (privateDoc) {
+            const pk = extractKeyFromBookDoc(privateDoc).replace(/^\/+/, "");
+            if (pk) targetKey = pk;
+            // بريد المؤلف من الخاص يحسم صلاحية المؤلف بعد حذف الحقل من books
+            if (String(privateDoc.authorEmail || "").trim()) {
+              bookDoc = { ...bookDoc,
+                authorEmail: String(privateDoc.authorEmail).toLowerCase().trim() };
+            }
+            if (pk && isProtectedBookKey(pk)) {
+              await upsertReaderIndexEntry(env, bookId, {
+                key: pk, previewPercent: Number(bookDoc?.previewPercent ?? 10),
+                isFree: bookDoc?.isFree === true, published: bookDoc?.published !== false,
+                availability: bookDoc?.availability || "",
+                authorEmail: String(bookDoc?.authorEmail || "").toLowerCase()
+              }).catch(() => {});
+            }
+          }
         }
         if (!targetKey) targetKey = extractKeyFromBookDoc(bookDoc).replace(/^\/+/, "");
         if (!targetKey) targetKey = await conventionalBookKey(bucket, bookId);
@@ -1074,6 +1097,14 @@ export default {
             "X-Sitemap-Source": cat.source
           }
         });
+      }
+
+      /* بيانات الكتاب الخاصة (ebookKey/authorEmail) في books_private:
+       * POST/GET/DELETE /admin/books-private[/:id] + POST .../migrate —
+       * صلاحيات books.* أو إدارة/مطور، والكتابة بحساب الخدمة حصراً. */
+      if (pathname === "/admin/books-private" || pathname.startsWith("/admin/books-private/")) {
+        const bpRes = await handleBooksPrivateRoute(request, env, projectId, pathname, corsHeaders);
+        if (bpRes) return bpRes;
       }
 
       // تحديث قسري للكتالوج وفهرس القارئ من Firestore: مطور فقط، يُستدعى
@@ -4058,6 +4089,329 @@ async function patchFirestoreDoc(docPath, data, idToken, projectId) {
   return Boolean(res && res.ok);
 }
 
+// حذف حقول فعلياً من وثيقة: PATCH بـ updateMask للحقول وبلا قيم في الجسم
+// يحذفها في Firestore REST. currentDocument.exists يمنع إنشاء وثيقة فارغة
+// إن لم توجد أصلاً (عندها يفشل الطلب ولا يُختلق مستند).
+async function deleteFirestoreFields(docPath, fieldNames, idToken, projectId) {
+  const fields = [...new Set(fieldNames || [])].filter(Boolean);
+  if (!fields.length) return true;
+  const qs = fields.map((f) => `updateMask.fieldPaths=${encodeURIComponent(f)}`).join("&") +
+    "&currentDocument.exists=true";
+  const res = await fetch(`${firestoreBase(projectId)}/${docPath}?${qs}`, {
+    method: "PATCH",
+    headers: { Authorization: `Bearer ${idToken}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ fields: {} })
+  }).catch(() => null);
+  if (res) noteFirestoreStatus(res.status);
+  return Boolean(res && res.ok);
+}
+
+async function deleteFirestoreDoc(docPath, idToken, projectId) {
+  const res = await fetch(`${firestoreBase(projectId)}/${docPath}`, {
+    method: "DELETE",
+    headers: { Authorization: `Bearer ${idToken}` }
+  }).catch(() => null);
+  if (res) noteFirestoreStatus(res.status);
+  // 404 = محذوفة أصلاً: الحذف idempotent
+  return Boolean(res && (res.ok || res.status === 404));
+}
+
+/* ============================================================================
+ * books_private: ebookKey/authorEmail خارج وثيقة الكتاب العامة
+ * وثيقة books قد تُقرأ علناً بقواعد Firestore، فلا يجوز أن تحمل مفتاح ملف
+ * الكتاب ولا بريد المؤلف. المصدر الوحيد بعد الترحيل books_private/{id}
+ * ويُقرأ/يُكتب بحساب الخدمة (أو بصلاحيات books.* في القواعد)، والكتالوج
+ * العام وفهرس القارئ يُبنيان منه دون تسريب أي قيمة للعميل العام.
+ * ========================================================================== */
+
+const BOOK_PRIVATE_LEGACY_FIELDS = ["ebookKey", "ebookUrl", "authorEmail"];
+// حد لكل تحديث كتالوج حتى لا يتحول التحديث إلى مئات الكتابات؛ الباقي
+// يُكمل في التحديثات التالية (أو فوراً من POST /admin/books-private/migrate).
+const BOOKS_PRIVATE_MIGRATE_PER_REFRESH = 50;
+
+function isSafeBookId(id) {
+  const v = String(id || "").trim();
+  return v.length >= 1 && v.length <= 256 &&
+    !/[\/\\\u0000-\u001F\u007F]/.test(v) &&
+    v !== "." && v !== ".." && !/^__.*__$/.test(v);
+}
+
+function bookHasLegacyPrivateFields(book) {
+  return Boolean(book) && BOOK_PRIVATE_LEGACY_FIELDS.some(
+    (f) => Object.prototype.hasOwnProperty.call(book, f));
+}
+
+// قيم خاصة مستخرجة من وثيقة كتاب قديمة: ebookUrl الذي يحمل مفتاحاً محمياً
+// يتحول إلى ebookKey، وما لا يُستخرج منه مفتاح يُحفظ كما هو في ebookUrl
+// الخاص حتى لا تضيع بيانات عند حذف الحقول من books.
+function legacyPrivateValues(book) {
+  const rawKey = String(book?.ebookKey || "").trim().replace(/^\/+/, "");
+  const extracted = extractKeyFromBookDoc(book || {}).replace(/^\/+/, "");
+  const ebookKey = isProtectedBookKey(rawKey) ? rawKey : extracted;
+  const authorEmail = String(book?.authorEmail || "").trim().toLowerCase();
+  const ebookUrl = String(book?.ebookUrl || "").trim() ||
+    (!ebookKey && rawKey ? rawKey : "");
+  return { ebookKey, authorEmail, ebookUrl: ebookKey ? "" : ebookUrl };
+}
+
+function privateEbookKey(priv) {
+  return extractKeyFromBookDoc(priv || {}).replace(/^\/+/, "");
+}
+
+// المفتاح الفعّال لبناء hasEbook وفهرس القارئ: الخاص أولاً ثم القديم في
+// وثيقة الكتاب (قبل اكتمال الترحيل) ثم فهرس القارئ القائم (عند غياب حساب
+// الخدمة أو فشل سرد الخاص). وثيقة خاصة موجودة بمفتاح فارغ تعني مسحاً
+// مقصوداً فلا يُبعث مفتاح قديم من الفهرس.
+function effectiveBookKey(book, privateById, existingIdx) {
+  const priv = privateById?.get(book?.id) || null;
+  const pk = privateEbookKey(priv);
+  if (pk) return pk;
+  const bk = extractKeyFromBookDoc(book || {}).replace(/^\/+/, "");
+  if (bk) return bk;
+  if (priv) return "";
+  return String(existingIdx?.[book?.id]?.key || "").replace(/^\/+/, "");
+}
+
+function effectiveAuthorEmail(book, privateById, existingIdx) {
+  const priv = privateById?.get(book?.id) || null;
+  const pe = String(priv?.authorEmail || "").trim().toLowerCase();
+  if (pe) return pe;
+  const be = String(book?.authorEmail || "").trim().toLowerCase();
+  if (be) return be;
+  if (priv) return "";
+  return String(existingIdx?.[book?.id]?.authorEmail || "").trim().toLowerCase();
+}
+
+// ترحيل idempotent: لكل كتاب ما زال يحمل حقولاً قديمة تُملأ القيم الفارغة
+// في books_private/{id} من وثيقة الكتاب (قيمة خاصة قائمة لا تُمسح ولا
+// تُستبدل بقيمة قديمة)، وبعد نجاح الكتابة فقط تُحذف الحقول الثلاثة من
+// books فعلياً. فشل أي كتاب لا يوقف الباقين ولا الكتالوج؛ يُعاد في
+// التحديث التالي. يُحدّث privateById ووثائق books في الذاكرة عند النجاح.
+async function migrateBookPrivateFields(env, projectId, opts = {}) {
+  const books = Array.isArray(opts.books) ? opts.books : [];
+  const privateById = opts.privateById instanceof Map ? opts.privateById : new Map();
+  const saToken = opts.saToken || null;
+  const limit = Math.max(0, Number(opts.limit ?? BOOKS_PRIVATE_MIGRATE_PER_REFRESH) || 0);
+  const counts = { configured: Boolean(saToken), scanned: books.length,
+    candidates: 0, migrated: 0, privateWritten: 0, fieldsDeleted: 0,
+    failed: 0, remaining: 0 };
+  if (!saToken) return counts;
+  const candidates = books.filter((b) => bookHasLegacyPrivateFields(b));
+  counts.candidates = candidates.length;
+  const batch = candidates.slice(0, limit);
+  let next = 0;
+  async function worker() {
+    while (next < batch.length) {
+      const book = batch[next++];
+      try {
+        if (!isSafeBookId(book.id)) { counts.failed++; continue; }
+        const priv = privateById.get(book.id) || null;
+        const vals = legacyPrivateValues(book);
+        const patch = {};
+        if (vals.ebookKey && !privateEbookKey(priv)) patch.ebookKey = vals.ebookKey;
+        if (vals.authorEmail && !String(priv?.authorEmail || "").trim()) {
+          patch.authorEmail = vals.authorEmail;
+        }
+        if (vals.ebookUrl && !String(priv?.ebookUrl || "").trim() && !privateEbookKey(priv)) {
+          patch.ebookUrl = vals.ebookUrl;
+        }
+        patch.updatedAt = new Date().toISOString();
+        const okPrivate = await patchFirestoreDoc(
+          `books_private/${encodeURIComponent(book.id)}`, patch, saToken, projectId);
+        if (!okPrivate) { counts.failed++; continue; }
+        counts.privateWritten++;
+        privateById.set(book.id, { ...(priv || {}), ...patch, id: book.id });
+        const okDelete = await deleteFirestoreFields(
+          `books/${encodeURIComponent(book.id)}`,
+          BOOK_PRIVATE_LEGACY_FIELDS, saToken, projectId);
+        if (!okDelete) { counts.failed++; continue; }
+        counts.fieldsDeleted++;
+        counts.migrated++;
+        for (const f of BOOK_PRIVATE_LEGACY_FIELDS) delete book[f];
+      } catch (_) { counts.failed++; }
+    }
+  }
+  await Promise.all(Array.from(
+    { length: Math.min(5, batch.length) }, () => worker()));
+  counts.remaining = counts.candidates - counts.migrated;
+  return counts;
+}
+
+// مزامنة مدخل فهرس القارئ لكتاب واحد بعد كتابة/حذف خاص من الكنترول، حتى
+// لا ينتظر /read تحديث الكتالوج التالي. أفضل جهد: فشلها لا يفشل الطلب.
+async function syncReaderIndexForBook(env, projectId, saToken, bookId, priv) {
+  try {
+    const key = privateEbookKey(priv);
+    const idx = { ...(await readReaderIndex(env)) };
+    if (key && isProtectedBookKey(key)) {
+      const bookDoc = await fetchFirestoreDoc(
+        `books/${encodeURIComponent(bookId)}`, saToken, projectId).catch(() => null);
+      idx[bookId] = { key,
+        previewPercent: Number(bookDoc?.previewPercent ?? idx[bookId]?.previewPercent ?? 10),
+        isFree: bookDoc ? bookDoc.isFree === true : idx[bookId]?.isFree === true,
+        published: bookDoc ? bookDoc.published !== false : idx[bookId]?.published !== false,
+        availability: bookDoc?.availability || idx[bookId]?.availability || "",
+        authorEmail: String(priv?.authorEmail || "").trim().toLowerCase() };
+    } else {
+      delete idx[bookId];
+    }
+    const bucket = resolveR2Bucket(env);
+    if (bucket) {
+      await bucket.put(READER_INDEX_R2_KEY,
+        JSON.stringify({ books: idx, cachedAt: new Date().toISOString() }),
+        { httpMetadata: { contentType: "application/json" } });
+      readerIndexMemo = { at: Date.now(), value: idx, bucket };
+    }
+  } catch (_) { /* التحديث التالي للكتالوج يعيد بناء الفهرس */ }
+}
+
+/* نقاط الكنترول لبيانات الكتاب الخاصة. الصلاحيات:
+ *   POST   /admin/books-private          books.create|books.edit|admin|dev
+ *   GET    /admin/books-private/{id}     books.view|books.edit|admin|dev
+ *   DELETE /admin/books-private/{id}     books.delete|admin|dev
+ *   POST   /admin/books-private/migrate  admin|dev (أعداد فقط، بلا قيم)
+ * القراءة والكتابة بحساب الخدمة حصراً؛ بلا حساب خدمة 503 صريح. */
+async function handleBooksPrivateRoute(request, env, projectId, pathname, corsHeaders) {
+  const noStore = { ...corsHeaders, "Cache-Control": "no-store" };
+  const isMigrate = pathname === "/admin/books-private/migrate" && request.method === "POST";
+  const isCreate = pathname === "/admin/books-private" && request.method === "POST";
+  const idMatch = /^\/admin\/books-private\/(.+)$/.exec(pathname);
+  const isGet = Boolean(idMatch) && request.method === "GET";
+  const isDelete = Boolean(idMatch) && request.method === "DELETE";
+  if (!isMigrate && !isCreate && !isGet && !isDelete) {
+    return jsonResponse({ ok: false, code: "METHOD_NOT_ALLOWED",
+      message: "طريقة غير مدعومة لهذا المسار." }, 405, noStore);
+  }
+  const user = await requireFirebaseUser(request, projectId);
+  if (!user) {
+    return jsonResponse({ ok: false, code: "UNAUTHORIZED",
+      message: "يرجى تسجيل الدخول أولاً." }, 401, noStore);
+  }
+  const roleInfo = await resolveUserRole(user, projectId);
+  const isAdminDev = Boolean(roleInfo.isDeveloper || roleInfo.isAdmin);
+  const allowed = isMigrate ? isAdminDev
+    : isCreate ? isAdminDev || hasPermission(roleInfo, "books.create") ||
+        hasPermission(roleInfo, "books.edit")
+    : isGet ? isAdminDev || hasPermission(roleInfo, "books.view") ||
+        hasPermission(roleInfo, "books.edit")
+    : isAdminDev || hasPermission(roleInfo, "books.delete");
+  if (!allowed) {
+    return jsonResponse({ ok: false, code: "FORBIDDEN",
+      message: "ليست لديك صلاحية بيانات الكتب الخاصة لهذا الإجراء." }, 403, noStore);
+  }
+  if (firestoreQuotaOpen()) {
+    return jsonResponse({ ok: false, code: "FIRESTORE_QUOTA",
+      message: "حصة Firestore مستنفدة مؤقتاً؛ أعد المحاولة بعد قليل." }, 503, noStore);
+  }
+  const saToken = await getServiceAccountToken(env).catch(() => null);
+  if (!saToken) {
+    return jsonResponse({ ok: false, code: "SERVICE_ACCOUNT_REQUIRED",
+      message: "بيانات الكتب الخاصة تحتاج حساب خدمة Firebase مهيأً في الجسر." },
+      503, noStore);
+  }
+
+  if (isMigrate) {
+    const [books, privateDocs] = await Promise.all([
+      listFirestoreCollection("books", projectId, saToken),
+      listFirestoreCollection("books_private", projectId, saToken).catch(() => [])
+    ]);
+    const privateById = new Map(
+      privateDocs.filter((d) => d.id).map((d) => [d.id, d]));
+    const counts = await migrateBookPrivateFields(env, projectId,
+      { books, privateById, saToken, limit: 2000 });
+    // إعادة بناء فهرس القارئ من البيانات نفسها بلا سرد Firestore إضافي
+    await writeReaderIndex(env, books, privateById,
+      await readReaderIndex(env).catch(() => ({}))).catch(() => {});
+    await writeAuditLog(env, projectId, user, "books_private.migrate",
+      { candidates: counts.candidates, migrated: counts.migrated,
+        failed: counts.failed, remaining: counts.remaining }).catch(() => {});
+    return jsonResponse({ ok: true, scanned: counts.scanned,
+      candidates: counts.candidates, migrated: counts.migrated,
+      privateWritten: counts.privateWritten,
+      fieldsDeleted: counts.fieldsDeleted,
+      failed: counts.failed, remaining: counts.remaining }, 200, noStore);
+  }
+
+  if (isCreate) {
+    const body = await request.json().catch(() => ({}));
+    const bookId = String(body.bookId || body.id || "").trim();
+    if (!isSafeBookId(bookId)) {
+      return jsonResponse({ ok: false, code: "BOOK_ID_INVALID",
+        message: "معرّف الكتاب غير صالح." }, 400, noStore);
+    }
+    const patch = {};
+    const rawKeyInput = body.ebookKey !== undefined ? body.ebookKey : body.ebookUrl;
+    if (rawKeyInput !== undefined) {
+      let key = String(rawKeyInput || "").trim().replace(/^\/+/, "");
+      if (/^https?:\/\//i.test(key)) {
+        key = extractKeyFromBookDoc({ ebookUrl: key }).replace(/^\/+/, "");
+      }
+      if (key && (key.includes("..") || key.length > 512 || !isProtectedBookKey(key))) {
+        return jsonResponse({ ok: false, code: "EBOOK_KEY_INVALID",
+          message: "مفتاح ملف الكتاب غير صالح." }, 400, noStore);
+      }
+      patch.ebookKey = key; // فارغ صريح = مسح المفتاح
+    }
+    if (body.authorEmail !== undefined) {
+      const authorEmail = String(body.authorEmail || "").trim().toLowerCase();
+      if (authorEmail && (authorEmail.length > 254 ||
+          !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(authorEmail))) {
+        return jsonResponse({ ok: false, code: "AUTHOR_EMAIL_INVALID",
+          message: "بريد المؤلف غير صالح." }, 400, noStore);
+      }
+      patch.authorEmail = authorEmail; // فارغ صريح = مسح البريد
+    }
+    patch.updatedAt = new Date().toISOString();
+    const existingPriv = await fetchFirestoreDoc(
+      `books_private/${encodeURIComponent(bookId)}`, saToken, projectId).catch(() => null);
+    const okWrite = await patchFirestoreDoc(
+      `books_private/${encodeURIComponent(bookId)}`, patch, saToken, projectId);
+    if (!okWrite) {
+      return jsonResponse({ ok: false, code: "BOOKS_PRIVATE_WRITE_FAILED",
+        message: "تعذر حفظ بيانات الكتاب الخاصة." }, 502, noStore);
+    }
+    // مصدر وحيد: أي حقول قديمة متبقية في وثيقة الكتاب تُحذف الآن حتى لا
+    // يعيدها الترحيل التلقائي فوق قيمة الكنترول الأحدث.
+    await deleteFirestoreFields(`books/${encodeURIComponent(bookId)}`,
+      BOOK_PRIVATE_LEGACY_FIELDS, saToken, projectId).catch(() => false);
+    const priv = { ...(existingPriv || {}), ...patch };
+    await syncReaderIndexForBook(env, projectId, saToken, bookId, priv);
+    await writeAuditLog(env, projectId, user, "books_private.update",
+      { bookId, hasEbook: Boolean(privateEbookKey(priv)),
+        hasAuthorEmail: Boolean(String(priv.authorEmail || "").trim()) })
+      .catch(() => {});
+    return jsonResponse({ ok: true, bookId,
+      hasEbook: Boolean(privateEbookKey(priv)),
+      updatedAt: patch.updatedAt }, 200, noStore);
+  }
+
+  const bookId = safeDecodePath(idMatch[1]).trim();
+  if (!isSafeBookId(bookId)) {
+    return jsonResponse({ ok: false, code: "BOOK_ID_INVALID",
+      message: "معرّف الكتاب غير صالح." }, 400, noStore);
+  }
+  if (isGet) {
+    const priv = await fetchFirestoreDoc(
+      `books_private/${encodeURIComponent(bookId)}`, saToken, projectId).catch(() => null);
+    return jsonResponse({ ok: true, bookId, exists: Boolean(priv),
+      ebookKey: String(priv?.ebookKey || ""),
+      authorEmail: String(priv?.authorEmail || "") }, 200, noStore);
+  }
+  // DELETE: حذف الخاص وحقول الكتاب القديمة معاً حتى لا يبعثها الترحيل
+  const okDelete = await deleteFirestoreDoc(
+    `books_private/${encodeURIComponent(bookId)}`, saToken, projectId);
+  if (!okDelete) {
+    return jsonResponse({ ok: false, code: "BOOKS_PRIVATE_DELETE_FAILED",
+      message: "تعذر حذف بيانات الكتاب الخاصة." }, 502, noStore);
+  }
+  await deleteFirestoreFields(`books/${encodeURIComponent(bookId)}`,
+    BOOK_PRIVATE_LEGACY_FIELDS, saToken, projectId).catch(() => false);
+  await syncReaderIndexForBook(env, projectId, saToken, bookId, null);
+  await writeAuditLog(env, projectId, user, "books_private.delete", { bookId })
+    .catch(() => {});
+  return jsonResponse({ ok: true, bookId, deleted: true }, 200, noStore);
+}
+
 // معاملة Firestore: إنشاء طلب + استهلاك كوبون + منع إعادة الاستخدام ذرّياً
 async function firestoreCommit(writes, idToken, projectId) {
   const base = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents`;
@@ -4746,24 +5100,25 @@ async function readReaderIndex(env) {
   } catch (_) { return {}; }
 }
 
-async function writeReaderIndex(env, books) {
+async function writeReaderIndex(env, books, privateById = null, existingIdx = null) {
   const b = resolveR2Bucket(env);
-  if (!b || !Array.isArray(books)) return;
+  // قائمة كتب فارغة = فشل سرد غالباً، لا نمسح فهرساً قائماً بسببها
+  if (!b || !Array.isArray(books) || !books.length) return;
   const idx = {};
   for (const bk of books) {
-    const key = extractKeyFromBookDoc(bk).replace(/^\/+/, "");
+    // المفتاح وبريد المؤلف من books_private أولاً؛ الكتالوج العام لا يراهما
+    const key = effectiveBookKey(bk, privateById, existingIdx);
     if (bk.id && key && isProtectedBookKey(key)) {
       idx[bk.id] = { key, previewPercent: Number(bk.previewPercent ?? 10),
         isFree: bk.isFree === true, published: bk.published !== false,
         availability: bk.availability || "",
-        authorEmail: String(bk.authorEmail || "").toLowerCase() };
+        authorEmail: effectiveAuthorEmail(bk, privateById, existingIdx) };
     }
   }
-  if (Object.keys(idx).length) {
-    await b.put(READER_INDEX_R2_KEY, JSON.stringify({ books: idx, cachedAt: new Date().toISOString() }),
-      { httpMetadata: { contentType: "application/json" } }).catch(() => {});
-    readerIndexMemo = { at: Date.now(), value: idx, bucket: b };
-  }
+  // تُكتب حتى فارغة: مسح مفتاح من الخاص يجب أن يختفي من الفهرس لا يبقى
+  await b.put(READER_INDEX_R2_KEY, JSON.stringify({ books: idx, cachedAt: new Date().toISOString() }),
+    { httpMetadata: { contentType: "application/json" } }).catch(() => {});
+  readerIndexMemo = { at: Date.now(), value: idx, bucket: b };
 }
 
 async function upsertReaderIndexEntry(env, bookId, entry) {
@@ -4814,10 +5169,35 @@ async function loadPublicCatalog(env, projectId, storeOrigin, opts = {}) {
 
 async function refreshPublicCatalog(env, projectId, storeOrigin) {
   try {
-    const [books, authors] = await Promise.all([
-      listFirestoreCollection("books", projectId, null),
+    // بحساب الخدمة تُقرأ كل الكتب (منشورة ومسودات) وbooks_private معاً،
+    // فيرحّل التحديث الحقول القديمة ويدمج الخاص في hasEbook وفهرس القارئ.
+    // بلا حساب خدمة يبقى السلوك القديم: سرد عام + فهرس قارئ قائم احتياطاً.
+    const saToken = await getServiceAccountToken(env).catch(() => null);
+    let [books, authors] = await Promise.all([
+      listFirestoreCollection("books", projectId, saToken),
       listFirestoreCollection("authors", projectId, null).catch(() => [])
     ]);
+    if (saToken && !books.length) {
+      books = await listFirestoreCollection("books", projectId, null);
+    }
+    let privateById = new Map();
+    let existingIdx = {};
+    if (books.length) {
+      const [privateDocs, idx] = await Promise.all([
+        saToken
+          ? listFirestoreCollection("books_private", projectId, saToken).catch(() => [])
+          : Promise.resolve([]),
+        readReaderIndex(env).catch(() => ({}))
+      ]);
+      existingIdx = idx && typeof idx === "object" ? idx : {};
+      privateById = new Map(
+        privateDocs.filter((d) => d.id).map((d) => [d.id, d]));
+      if (saToken) {
+        // ترحيل تلقائي محدود العدد لكل تحديث؛ فشله لا يفشل الكتالوج
+        await migrateBookPrivateFields(env, projectId,
+          { books, privateById, saToken }).catch(() => null);
+      }
+    }
     const authorMeta = new Map(authors.filter((a) => a.published !== false && a.hidden !== true).map((a) => [a.id, {
       name: cleanText(a.name || ""), verified: a.isVerified === true || Boolean(a.linkedEmail),
       url: `${storeOrigin}/?p=author&id=${encodeURIComponent(a.id)}`,
@@ -4838,7 +5218,7 @@ async function refreshPublicCatalog(env, projectId, storeOrigin) {
         description: String(b.description || b.synopsis || b.summary || "").replace(/\s+/g, " ").slice(0, 600),
         tags: Array.isArray(b.tags) ? b.tags.map(String).slice(0, 20) : [],
         availability: ["both", "paper_only", "ebook_only"].includes(b.availability) ? b.availability : "",
-        hasEbook: Boolean(extractKeyFromBookDoc(b)),
+        hasEbook: Boolean(effectiveBookKey(b, privateById, existingIdx)),
         previewPercent: Number(b.previewPercent ?? 10),
         isFree: b.isFree === true,
         isFeatured: b.isFeatured === true || b.featured === true,
@@ -4857,7 +5237,7 @@ async function refreshPublicCatalog(env, projectId, storeOrigin) {
     if (items.length) {
       const authorList = [...authorMeta.entries()].map(([id, a]) => ({ id, name: a.name, verified: a.verified, isVerified: a.verified, url: a.url, bio: a.bio, avatarUrl: a.avatarUrl, followersCount: a.followersCount, gender: a.gender, updatedAt: a.updatedAt }));
       const out = { items, authors: authorList, authorsCount: authorMeta.size, verifiedAuthorsCount: [...authorMeta.values()].filter((a) => a.verified).length, source: "firestore" };
-      await writeReaderIndex(env, books);
+      await writeReaderIndex(env, books, privateById, existingIdx);
       const bucket = resolveR2Bucket(env);
       if (bucket) await bucket.put(CATALOG_CACHE_R2_KEY, JSON.stringify({ ok: true, count: out.items.length, authorsCount: out.authorsCount, verifiedAuthorsCount: out.verifiedAuthorsCount, books: out.items, authors: authorList, cachedAt: new Date().toISOString() }), { httpMetadata: { contentType: "application/json" } }).catch(() => {});
       return out;
@@ -10010,5 +10390,9 @@ export const __test = {
   normalizePlace, normalizeCountryCode, matchShippingZone, computeShippingQuote,
   publicShippingZone, shippingSummary, defaultFeedShippingZone, canManageShipping,
   filterShippingZones, catalogWeightKg, readShippingDoc, getServiceAccountToken,
-  validSaEmail, validSaPrivateKey, ARAB_COUNTRIES, EGYPT_GOVERNORATES
+  validSaEmail, validSaPrivateKey, ARAB_COUNTRIES, EGYPT_GOVERNORATES,
+  isSafeBookId, bookHasLegacyPrivateFields, legacyPrivateValues,
+  effectiveBookKey, effectiveAuthorEmail, migrateBookPrivateFields,
+  deleteFirestoreFields, deleteFirestoreDoc, refreshPublicCatalog,
+  writeReaderIndex, BOOK_PRIVATE_LEGACY_FIELDS
 };

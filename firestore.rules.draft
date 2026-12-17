@@ -88,16 +88,31 @@ service cloud.firestore {
       allow delete: if isDev();
     }
 
-    // كتب/مؤلفون: المنشور عام؛ الكتابة بصلاحية الوحدة
-    // ملاحظة: ebookKey/authorEmail يجب أن ينتقلا إلى books_private (ح2)
+    // كتب/مؤلفون: المنشور عام؛ الكتابة بصلاحية الوحدة.
+    // ebookKey/authorEmail/ebookUrl ممنوعة في books نهائياً (وثيقة قد تُقرأ
+    // علناً): مكانها books_private أدناه، والجسر يرحّل أي بقايا ويحذفها.
+    function noLegacyBookPrivateFields(data) {
+      return !data.keys().hasAny(['ebookKey', 'authorEmail', 'ebookUrl']);
+    }
     match /books/{id} {
       allow read: if resource.data.published != false || isAdmin() || hasPerm('books.view');
-      allow create: if hasPerm('books.create') || isAdmin();
-      allow update: if hasPerm('books.edit') || isAdmin();
+      allow create: if (hasPerm('books.create') || isAdmin())
+        && noLegacyBookPrivateFields(request.resource.data);
+      allow update: if (hasPerm('books.edit') || isAdmin())
+        && noLegacyBookPrivateFields(request.resource.data);
       allow delete: if hasPerm('books.delete') || isDev();
     }
+    // بيانات الكتاب الخاصة (مفتاح الملف الرقمي وبريد المؤلف): لا عام أبداً.
+    // الجسر بحساب خدمة يتجاوز القواعد؛ هذه لتوكنات الكنترول المباشرة فقط،
+    // بصلاحيات books.* نفسها التي تفرضها نقاط /admin/books-private.
     match /books_private/{id} {
-      allow read, write: if isDev(); // الجسر بحساب خدمة يقرأها
+      allow read: if isDev() || isAdmin()
+        || hasPerm('books.view') || hasPerm('books.edit');
+      allow create: if isDev() || isAdmin()
+        || hasPerm('books.create') || hasPerm('books.edit');
+      allow update: if isDev() || isAdmin()
+        || hasPerm('books.edit') || hasPerm('books.create');
+      allow delete: if isDev() || isAdmin() || hasPerm('books.delete');
     }
     match /authors/{id} {
       allow read: if true;

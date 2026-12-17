@@ -200,9 +200,16 @@ unconfigured_zero` حتى لا ينقطع البيع أثناء إدخال ال�
 - `ebookKey` لا يخرج في أي رد عام: كتالوج/SEO/تعاقدات حقول بيضاء وروابط
   صور تحمل مفتاحاً محمياً تُحذف، ومستعرض الخزنة يخفي مفاتيح `books/`
   عمن لا يملك `books.ebook_file` (المطور/الأدمن يريانها)، و`/read` يشتق
-  المفتاح من `books_private/{id}` بحساب خدمة إن وُجدت وإلا من وثيقة
-  الكتاب. يبقى نقل `ebookKey` فعلياً إلى `books_private` وحذفه من
-  `books` (قواعدها قد تسمح بقراءة عامة) خطوة بيانات/قواعد قبل الإنتاج.
+  المفتاح وبريد المؤلف من `books_private/{id}` بحساب خدمة أولاً.
+- ترحيل `books_private`: `ebookKey`/`authorEmail`/`ebookUrl` لا تعيش في
+  وثيقة `books` (قد تُقرأ علناً). كل تحديث كتالوج بحساب خدمة يرحّل
+  تلقائياً (حتى 50 كتاباً لكل تحديث، والباقي في التحديثات التالية):
+  يملأ `books_private/{id}` دون مسح قيمة خاصة قائمة، ثم يحذف الحقول
+  الثلاثة من `books` فعلياً. `hasEbook` وفهرس القارئ يُبنيان من الخاص،
+  والكتالوج العام يبقى بلا مفتاح ولا بريد مؤلف. بلا حساب خدمة لا ترحيل
+  ويخدم الفهرس القائم. قواعد `firestore.rules.draft` تمنع الحقول الثلاثة
+  في `books` create/update وتقصر `books_private` على صلاحيات `books.*`
+  أو الإدارة/المطور — لا عام أبداً (نشر القواعد خطوة منفصلة بعد المراجعة).
 - تكامل الواجهات مطلوب قبل النشر: التطبيق/المتجر يرسلان `X-Device-Id`
   ثابتاً لكل جهاز مع `/read` الكامل ويناديان `/devices/register` عند
   الدخول ويعرضان القائمة/الإلغاء عند `DEVICE_LIMIT_REACHED`؛ بلا ذلك
@@ -389,6 +396,19 @@ FCM HTTP v1 من سر بيئة Worker واحد `FIREBASE_SERVICE_ACCOUNT_JSON` (
 - `GET /admin/features` — كل المفاتيح لفريق الكنترول (مطور/إدارة/موظف).
 - `GET /features` — المفاتيح العامة فقط، من وثيقة R2 نفسها.
 - `GET /admin/permissions` — سجل الصلاحيات الدقيقة وصلاحيات المستدعي.
+- بيانات الكتاب الخاصة للكنترول (القراءة والكتابة بحساب الخدمة حصراً،
+  وبلاه 503 `SERVICE_ACCOUNT_REQUIRED`؛ الردود `no-store`):
+  `POST /admin/books-private` `{bookId, ebookKey, authorEmail}` بصلاحية
+  `books.create` أو `books.edit` أو إدارة/مطور (حقل غائب = بلا تغيير،
+  وفارغ صريح = مسح؛ يحذف أيضاً أي حقول قديمة من `books` ويزامن فهرس
+  القارئ، ولا يعيد المفتاح في الرد)؛
+  `GET /admin/books-private/:id` بصلاحية `books.view` أو `books.edit`
+  أو إدارة/مطور يعيد `{ok, bookId, exists, ebookKey, authorEmail}`؛
+  `DELETE /admin/books-private/:id` بصلاحية `books.delete` أو إدارة/مطور
+  (يحذف الخاص وحقول `books` القديمة ومدخل الفهرس)؛
+  `POST /admin/books-private/migrate` للإدارة/المطور فقط: ترحيل فوري
+  كامل يعيد أعداداً فقط (`scanned/candidates/migrated/privateWritten/
+  fieldsDeleted/failed/remaining`) بلا أي قيم.
 - `GET /read?bookId=&preview=1` — معاينة مقتطعة فعلياً (مرحلة 1، كما هي).
 
 ## التهيئة المطلوبة قبل الإنتاج (أسرار بأسمائها فقط)
@@ -452,7 +472,7 @@ FCM HTTP v1 من سر بيئة Worker واحد `FIREBASE_SERVICE_ACCOUNT_JSON` (
 
 ## اختبارات
 `node --test tests/*.mjs` — تشمل bridge وshipping (بذرة/مطابقة/جماعي/طلب/SA) وapp-notifications (FCM/صلاحية app.notify/تحديث) وprovider-config وinternal-alerts
-وseo-bundle وcurrency (معاينة/تطبيق/تراجع/صلاحيات/PayPal بسعر الكنترول)؛ محاكاة Firestore/R2/بريد/PayPal وJWT
+وseo-bundle وcurrency (معاينة/تطبيق/تراجع/صلاحيات/PayPal بسعر الكنترول) وbooks-private (ترحيل/حذف حقول/كتالوج بلا تسريب/صلاحيات نقاط الكنترول)؛ محاكاة Firestore/R2/بريد/PayPal وJWT
 حقيقي: sitemap، كتالوج/تعاقدات، تسعير وكوبون ذرّي، اشتراك، دفع PayPal
 (رفض والمفتاح مطفأ، تحويل خادمي، منع تكرار، عدم تطابق مبلغ)، فاتورة PDF
 وبريد، صلاحيات دقيقة، إيصالات خاصة، مفاتيح ميزات، مركز تحديثات العملاء
