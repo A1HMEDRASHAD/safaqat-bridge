@@ -4195,7 +4195,7 @@ function buildFcmMessage({ title, body, imageUrl, data }) {
     topic: APP_NOTIFY_TOPIC,
     notification,
     data: sanitizeFcmData(data),
-    android: { priority: "HIGH", notification: imageUrl ? { image: imageUrl } : {} },
+    android: { priority: "HIGH", notification: { channel_id: "saad_general_updates", ...(imageUrl ? { image: imageUrl } : {}) } },
     apns: {
       payload: { aps: { "mutable-content": 1, sound: "default" } },
       ...(imageUrl ? { fcm_options: { image: imageUrl } } : {})
@@ -4393,7 +4393,33 @@ async function handleAppRoute(request, env, projectId, bucket, url, pathname, co
       written = { ok: await patchFirestoreDoc(`app_releases/${docId}`, data, saToken, projectId) };
     }
     if (!written.ok) return jsonResponse({ ok: false, message: "تعذر كتابة الإصدار في قاعدة البيانات." }, 502, corsHeaders);
-    return jsonResponse({ ok: true, id: docId, ...data }, 200, noStore);
+    // إشعار تحديث فوري لكل مستخدمي التطبيق عند رفع نسخة جديدة (مرة لكل رقم بناء)
+    let notify = { sent: false, duplicate: false };
+    const dedupeKey = `${APP_NOTIFY_DEDUPE_PREFIX}app-update-b${versionCode}.json`;
+    let claim = bucket ? await claimAppNotifyDedupe(bucket, dedupeKey,
+      { type: "app_update", versionName, versionCode, actorEmail: user.email }).catch(() => null) : null;
+    if (!bucket || claim?.claimed) {
+      const result = await sendFcmToTopic(env, projectId, {
+        title: `تحديث جديد لصَاد ${versionName}`,
+        body: data.changelog || "وصل تحديث جديد للتطبيق، حدّث الآن من داخل التطبيق.",
+        data: { type: "app_update", versionName, versionCode: String(versionCode), route: "settings", apkUrl }
+      }).catch(() => ({ ok: false, code: "FCM_SEND_FAILED" }));
+      notify = { sent: result.ok === true, duplicate: false, messageId: result.messageId || null,
+        error: result.ok ? null : (result.fcmCode || result.code || "FCM_SEND_FAILED") };
+      await writeAppNotifyLog(env, { type: "app_update", topic: APP_NOTIFY_TOPIC,
+        title: `تحديث جديد لصَاد ${versionName}`, body: data.changelog || "",
+        actorEmail: user.email, actorUid: user.uid,
+        status: result.ok ? "sent" : "failed", messageId: result.messageId || null,
+        error: notify.error }).catch(() => {});
+      if (bucket && dedupeKey) {
+        if (result.ok) await bucket.put(dedupeKey, JSON.stringify({ type: "app_update", versionCode,
+          status: "sent", messageId: result.messageId, sentAt: new Date().toISOString() }),
+          { httpMetadata: { contentType: "application/json" } }).catch(() => {});
+        else await bucket.delete(dedupeKey).catch(() => {});
+      }
+    } else if (claim && !claim.claimed) notify = { sent: false, duplicate: true };
+    appReleasesMemo = null;
+    return jsonResponse({ ok: true, id: docId, ...data, notify }, 200, noStore);
   }
 
   const isBroadcast = pathname === "/app/notifications/broadcast" && method === "POST";
