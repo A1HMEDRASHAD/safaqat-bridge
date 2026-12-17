@@ -4184,13 +4184,13 @@ async function handleAppRoute(request, env, projectId, bucket, url, pathname, co
   /* فحص تحديث التطبيق: عام، من app_releases (الأحدث النشط برقم البناء) */
   if (pathname === "/app/update" && (method === "GET" || method === "HEAD")) {
     const releases = await listFirestoreCollection("app_releases", projectId, null, 200).catch(() => []);
-    // بذرة إصدار منشورة بالكود (SAAD 1.1.0): تعمل حتى لو فرغت
+    // بذرة إصدار منشورة بالكود (SAAD 1.1.1): تعمل حتى لو فرغت
     // app_releases أو تعذّرت قراءتها؛ أي إصدار أحدث في القاعدة يغلبها.
     releases.push({
-      id: "seed-saad-1.1.0-b2", versionName: "1.1.0", versionCode: 2, active: true,
-      apkUrl: "https://github.com/A1HMEDRASHAD/safaqat-app/releases/download/v1.1.0-b2/SAAD-v1.1.0.apk",
+      id: "seed-saad-1.1.1-b3", versionName: "1.1.1", versionCode: 3, active: true,
+      apkUrl: "https://github.com/A1HMEDRASHAD/safaqat-app/releases/download/v1.1.1-b3/SAAD-v1.1.1.apk",
       changelog: "حماية القراءة من التصوير والنسخ، إشعارات الكتب الجديدة، حد الأجهزة، مزامنة التقدم والمفضلة، وتحسين البحث والبودكاست.",
-      mandatory: false, createdAt: "2026-12-17T02:11:00+03:00"
+      mandatory: false, createdAt: "2026-12-17T03:43:00+03:00"
     });
     const valid = releases
       .filter((r) => r.active !== false && Number.isInteger(Number(r.versionCode)) && Number(r.versionCode) > 0 &&
