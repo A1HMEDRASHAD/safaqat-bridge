@@ -2021,7 +2021,9 @@ export default {
         if (!aUser) aUser = await assistantSessionUser(request, env);
         const access = await assistantAccess(flags, aUser, projectId,
           new URL(request.url).searchParams.get("surface") || "store", env);
-        return jsonResponse({ ok: true, allowed: access.allowed },
+        let maintenance = null;
+        try { const obj = await env.FILES.get("assistant-maintenance.json"); if (obj) { const m = await obj.json(); if (!m.resetAt || Date.parse(m.resetAt) > Date.now()) maintenance = m; } } catch (_) {}
+        return jsonResponse({ ok: true, allowed: access.allowed, maintenance },
           200, { ...corsHeaders, "Cache-Control": "no-store" });
       }
 
