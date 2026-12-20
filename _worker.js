@@ -1615,6 +1615,7 @@ export default {
             ? [configuredModel]
             : ["gemini-flash-lite-latest", "gemini-flash-latest"];
           let upstreamStatus = 0;
+          let quotaRetryAfterSeconds = null;
           let lastModel = models[models.length - 1];
           const attempts = [];
           for (const model of models) {
@@ -1638,13 +1639,25 @@ export default {
             const data = await res.json().catch(() => ({}));
             if (res.ok) {
               const reply = (data?.candidates?.[0]?.content?.parts || []).map((part) => String(part?.text || "")).join("").trim();
-              if (reply) return jsonResponse({ ok: true, reply, model }, 200, corsHeaders);
+              if (reply) { try { await env.FILES.delete("assistant-maintenance.json"); } catch (_) {} return jsonResponse({ ok: true, reply, model }, 200, corsHeaders); }
               continue;
             }
             const upstreamMessage = String(data?.error?.message || "");
+            if (res.status === 429) {
+              const retryInfo = (data?.error?.details || []).find((d) => String(d?.["@type"] || "").includes("RetryInfo"));
+              const delayText = String(retryInfo?.retryDelay || res.headers.get("retry-after") || "");
+              const seconds = delayText.endsWith("s") ? Number(delayText.slice(0, -1)) : Number(delayText);
+              if (Number.isFinite(seconds) && seconds > 0) quotaRetryAfterSeconds = Math.ceil(seconds);
+            }
             const modelOrQuotaError = res.status === 404 || res.status === 429 || res.status === 503 || res.status === 524
               || (res.status === 400 && /model|not found|not supported/i.test(upstreamMessage) && !/api key/i.test(upstreamMessage));
             if (!modelOrQuotaError) break;
+          }
+          if (attempts.length && attempts.every((a) => a.status === 429)) {
+            const resetAt = quotaRetryAfterSeconds ? new Date(Date.now() + quotaRetryAfterSeconds * 1000).toISOString() : null;
+            // تتبع موعد العودة المعروف فقط؛ لا وقت وهمي عند غيابه.
+            try { await env.FILES.put("assistant-maintenance.json", JSON.stringify({ reason: "quota", since: new Date().toISOString(), resetAt, retryAfterSeconds: quotaRetryAfterSeconds })); } catch (_) {}
+            return jsonResponse({ ok: false, code: "AI_QUOTA", maintenance: true, upstreamStatus, retryAfterSeconds: quotaRetryAfterSeconds, resetAt, estimated: false, message: "المساعد تحت الصيانة مؤقتاً ولا يستطيع المساعدة الآن." }, 429, corsHeaders);
           }
           return jsonResponse({ ok: false, code: "AI_UPSTREAM", upstreamStatus, model: lastModel, attempts }, 502, corsHeaders);
         }
