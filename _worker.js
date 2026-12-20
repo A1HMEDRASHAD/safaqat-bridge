@@ -1562,17 +1562,21 @@ export default {
           if (!kUser || (!kRole.isDeveloper && !kRole.isAdmin && !kRole.isStaff)) {
             return jsonResponse({ ok: false, code: "PERMISSION_DENIED", message: "مساعد الكنترول لفريق الدار فقط." }, 403, corsHeaders);
           }
-          if (!kRole.isDeveloper && !flagOn(flags, "kontrol.assistant")) {
+          const kAccess = await assistantAccess(flags, kUser, projectId, "kontrol", env);
+          if (!kAccess.allowed) {
             return jsonResponse({ ok: false, code: "FEATURE_DISABLED", message: "مساعد الكنترول موقوف من الإدارة." }, 403, corsHeaders);
           }
           authUser = kUser;
           context = typeof body.context === "string" ? body.context.slice(0, 4000) : "";
         } else {
-          if (!flagOn(flags, "assistant.mai")) {
-            return jsonResponse({ ok: false, code: "FEATURE_DISABLED", message: "المساعدة مي موقوفة مؤقتاً للصيانة." }, 403, { ...corsHeaders, "Cache-Control": "no-store" });
-          }
           if ((request.headers.get("Authorization") || "").startsWith("Bearer ")) {
             authUser = await requireFirebaseUser(request, projectId).catch(() => null);
+          }
+          if (!authUser) authUser = await assistantSessionUser(request, env);
+          const surface = ["app", "landing"].includes(body.surface) ? body.surface : "store";
+          const access = await assistantAccess(flags, authUser, projectId, surface, env);
+          if (!access.allowed) {
+            return jsonResponse({ ok: false, code: "FEATURE_DISABLED", message: "المساعد غير متاح." }, 403, { ...corsHeaders, "Cache-Control": "no-store" });
           }
         }
         if (!env?.AI_API_KEY) return jsonResponse({ ok: false, code: "AI_NOT_CONFIGURED" }, 501, corsHeaders);
@@ -1986,6 +1990,21 @@ export default {
       }
 
       // مفاتيح الميزات العامة (قراءة) — الشراء كضيف ملغي بقرار أحمد مهما كانت الوثيقة
+      if (pathname === "/assistant/access" && request.method === "GET") {
+        const aRl = publicRateLimit("assistant-access", request, 60, 60000);
+        if (aRl > 0) return rateLimitResponse(corsHeaders, aRl);
+        const flags = await getFeatureFlags(projectId, null, false, env);
+        let aUser = null;
+        if ((request.headers.get("Authorization") || "").startsWith("Bearer ")) {
+          aUser = await requireFirebaseUser(request, projectId).catch(() => null);
+        }
+        if (!aUser) aUser = await assistantSessionUser(request, env);
+        const access = await assistantAccess(flags, aUser, projectId,
+          new URL(request.url).searchParams.get("surface") || "store", env);
+        return jsonResponse({ ok: true, allowed: access.allowed },
+          200, { ...corsHeaders, "Cache-Control": "no-store" });
+      }
+
       if (pathname === "/features" && (request.method === "GET" || request.method === "HEAD")) {
         const fRl = publicRateLimit("features", request, 120, 60000);
         if (fRl > 0) return rateLimitResponse(corsHeaders, fRl);
@@ -4166,6 +4185,16 @@ const FEATURE_CATALOG = {
   // حيان أصلاً في الموقع والتطبيق: مفتاحا إيقاف صيانة فوري فقط، مفعّلان افتراضياً
   "assistant.mai": { scope: "public", label: "المساعدة مي (إيقاف صيانة فوري)", def: true },
   "assistant.quotes": { scope: "public", label: "الاقتباسات المتداولة (إيقاف صيانة فوري)", def: true },
+  // جمهور المساعد وسطحه (أحمد 2026-12-20): إطفاء فئة يخفي المساعد عنها
+  // كلياً، والسماح إن انتمى المستخدم لأي فئة مفعّلة. الافتراضي الكل مفعّل.
+  "assistant.audience.public": { scope: "public", label: "المساعد للعامة (بلا حساب)", def: true },
+  "assistant.audience.accounts": { scope: "public", label: "المساعد لأصحاب الحسابات", def: true },
+  "assistant.audience.authors": { scope: "public", label: "المساعد للمؤلفين المرتبطين", def: true },
+  "assistant.audience.employees": { scope: "public", label: "المساعد للموظفين والإدارة", def: true },
+  "assistant.surface.store": { scope: "public", label: "المساعد في المتجر/الموقع", def: true },
+  "assistant.surface.app": { scope: "public", label: "المساعد في تطبيق SAAD", def: true },
+  "assistant.surface.landing": { scope: "public", label: "المساعد في صفحة الهبوط", def: true },
+  "assistant.surface.kontrol": { scope: "kontrol", label: "المساعد في الكنترول", def: true },
   "kontrol.contracts": { scope: "kontrol", label: "إدارة التعاقدات", def: false },
   // مركز تحديثات العملاء: طلبه أحمد صراحة فيعمل افتراضياً؛ الأحداث/القنوات
   // التفصيلية في settings/notification_settings لا في هذا الكتالوج
@@ -4270,6 +4299,44 @@ function flagOn(flags, key) {
   if (entry && typeof entry === "object" && typeof entry.on === "boolean") return entry.on;
   if (typeof entry === "boolean") return entry;
   return FEATURE_CATALOG[key] ? FEATURE_CATALOG[key].def : false;
+}
+
+/* وصول المساعد حسب الجمهور والسطح: يُحسم خادمياً فلا يعرف المحجوب عنه
+   بوجوده أصلاً. الفئات: public بلا حساب، accounts حساب، authors مؤلف
+   مرتبط ببريده، employees فريق الدار. السماح بأي فئة ينتمي لها مفعّلة. */
+async function assistantSessionUser(request, env) {
+  const m = (request.headers.get("Cookie") || "").match(/(?:^|;\s*)safaqat_session=([^;]+)/);
+  const bucket = resolveR2Bucket(env);
+  if (!m || !bucket) return null;
+  const rec = await bucket.get(`private/sessions/${m[1].trim()}.json`)
+    .then((o) => o ? o.json() : null).catch(() => null);
+  return rec && rec.exp > Date.now() && rec.uid ? { uid: rec.uid, email: rec.email || "", token: null } : null;
+}
+async function assistantAccess(flags, user, projectId, surface, env) {
+  const surf = ["store", "app", "landing", "kontrol"].includes(surface) ? surface : "store";
+  if (!flagOn(flags, "assistant.surface." + surf)) return { allowed: false, surface: surf };
+  if (surf === "kontrol") {
+    if (!flagOn(flags, "kontrol.assistant")) return { allowed: false, surface: surf };
+  } else if (!flagOn(flags, "assistant.mai")) return { allowed: false, surface: surf };
+  if (!user) return { allowed: surf !== "kontrol" && flagOn(flags, "assistant.audience.public"), surface: surf, category: "public" };
+  const role = await resolveUserRole(user, projectId).catch(() => null);
+  if (role?.isDeveloper) return { allowed: true, surface: surf, category: "employees" };
+  const cats = ["accounts"];
+  if (role?.isStaff || role?.isAdmin) cats.push("employees");
+  if (surf === "kontrol" && !cats.includes("employees")) return { allowed: false, surface: surf };
+  if (!cats.some((c) => flagOn(flags, "assistant.audience." + c))) {
+    // قد يكون مؤلفاً: فحص الارتباط قبل الحجب النهائي
+    const saToken = await getServiceAccountToken(env).catch(() => null);
+    if (saToken && flagOn(flags, "assistant.audience.authors")) {
+      const priv = await listFirestoreCollection("authors_private", projectId, saToken).catch(() => []);
+      const email = String(user.email || "").trim().toLowerCase();
+      if (email && priv.some((d) => String(d.linkedEmail || "").trim().toLowerCase() === email)) {
+        return { allowed: true, surface: surf, category: "authors" };
+      }
+    }
+    return { allowed: false, surface: surf, category: cats[cats.length - 1] };
+  }
+  return { allowed: true, surface: surf, category: cats[cats.length - 1] };
 }
 
 
