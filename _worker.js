@@ -5085,16 +5085,21 @@ async function migrateAuthorPrivateFields(env, projectId, opts = {}) {
         privateById.set(author.id, { ...(priv || {}), ...patch, id: author.id });
         const explicitVerified = author.isVerified === true;
         const hasLinkedEmail = linkedEmail !== "";
-        const okPublic = await patchFirestoreDoc(
-          `authors/${encodeURIComponent(author.id)}`,
-          { isVerified: explicitVerified, hasLinkedEmail,
-            updatedAt: new Date().toISOString() }, saToken, projectId);
-        if (!okPublic) { counts.failed++; continue; }
+        // PATCH واحد: أعلام صريحة + حذف linkedEmail (قناع بلا قيمة)
+        const pubData = { isVerified: explicitVerified, hasLinkedEmail,
+          updatedAt: new Date().toISOString() };
+        const mask = [...Object.keys(pubData), "linkedEmail"]
+          .map((k) => `updateMask.fieldPaths=${encodeURIComponent(k)}`).join("&");
+        const pubRes = await fetch(
+          `${firestoreBase(projectId)}/authors/${encodeURIComponent(author.id)}?${mask}`,
+          { method: "PATCH",
+            headers: { Authorization: `Bearer ${saToken}`,
+              "Content-Type": "application/json" },
+            body: JSON.stringify({ fields: toFirestoreFields(pubData) }) }
+        ).catch(() => null);
+        if (pubRes) noteFirestoreStatus(pubRes.status);
+        if (!pubRes?.ok) { counts.failed++; continue; }
         if (Object.prototype.hasOwnProperty.call(author, "linkedEmail")) {
-          const okDelete = await deleteFirestoreFields(
-            `authors/${encodeURIComponent(author.id)}`, ["linkedEmail"],
-            saToken, projectId);
-          if (!okDelete) { counts.failed++; continue; }
           counts.fieldsDeleted++;
           delete author.linkedEmail;
         }
@@ -5105,7 +5110,7 @@ async function migrateAuthorPrivateFields(env, projectId, opts = {}) {
     }
   }
   await Promise.all(Array.from(
-    { length: Math.min(5, batch.length) }, () => worker()));
+    { length: Math.min(10, batch.length) }, () => worker()));
   counts.remaining = counts.candidates - counts.migrated;
   return counts;
 }
@@ -6271,7 +6276,7 @@ async function loadPublicCatalog(env, projectId, storeOrigin, opts = {}) {
       const age = Date.now() - Date.parse(cached.cachedAt || 0);
       const recentlyTried = Date.now() - catalogMemo.lastRefreshAttempt < 30 * 60 * 1000;
       const schemaCurrent = cached.items.every((b) => typeof b.hasEbook === "boolean") &&
-        cached.authorsPrivateMigratedV1 === true;
+        cached.authorsPrivateMigratedV2 === true;
       if ((age < CATALOG_R2_TTL_MS && schemaCurrent) || recentlyTried || firestoreQuotaOpen()) {
         const value = strictifyCachedCatalog(cached, storeOrigin);
         catalogMemo = { ...catalogMemo, at: Date.now(), value };
@@ -6302,6 +6307,7 @@ async function refreshPublicCatalog(env, projectId, storeOrigin) {
     }
     let privateById = new Map();
     let authorPrivateById = new Map();
+    let authorsPrivateMigrationComplete = false;
     let existingIdx = {};
     if (books.length) {
       const [privateDocs, idx] = await Promise.all([
@@ -6321,8 +6327,9 @@ async function refreshPublicCatalog(env, projectId, storeOrigin) {
           "authors_private", projectId, saToken).catch(() => []);
         authorPrivateById = new Map(
           authorPrivateDocs.filter((d) => d.id).map((d) => [d.id, d]));
-        await migrateAuthorPrivateFields(env, projectId,
+        const mig = await migrateAuthorPrivateFields(env, projectId,
           { authors, privateById: authorPrivateById, saToken }).catch(() => null);
+        authorsPrivateMigrationComplete = Boolean(mig && mig.remaining === 0);
       }
     }
     if (saToken && authors.length && !authorPrivateById.size) {
@@ -6330,8 +6337,9 @@ async function refreshPublicCatalog(env, projectId, storeOrigin) {
         "authors_private", projectId, saToken).catch(() => []);
       authorPrivateById = new Map(
         authorPrivateDocs.filter((d) => d.id).map((d) => [d.id, d]));
-      await migrateAuthorPrivateFields(env, projectId,
+      const mig = await migrateAuthorPrivateFields(env, projectId,
         { authors, privateById: authorPrivateById, saToken }).catch(() => null);
+      authorsPrivateMigrationComplete = Boolean(mig && mig.remaining === 0);
     }
     const authorMeta = new Map(authors.filter((a) => a.published !== false && a.hidden !== true).map((a) => [a.id, {
       name: cleanText(a.name || ""),
@@ -6376,7 +6384,7 @@ async function refreshPublicCatalog(env, projectId, storeOrigin) {
       const out = { items, authors: authorList, authorsCount: authorMeta.size, verifiedAuthorsCount: [...authorMeta.values()].filter((a) => a.verified).length, source: "firestore" };
       await writeReaderIndex(env, books, privateById, existingIdx);
       const bucket = resolveR2Bucket(env);
-      if (bucket) await bucket.put(CATALOG_CACHE_R2_KEY, JSON.stringify({ ok: true, count: out.items.length, authorsCount: out.authorsCount, verifiedAuthorsCount: out.verifiedAuthorsCount, books: out.items, authors: authorList, authorsPrivateMigratedV1: true, cachedAt: new Date().toISOString() }), { httpMetadata: { contentType: "application/json" } }).catch(() => {});
+      if (bucket) await bucket.put(CATALOG_CACHE_R2_KEY, JSON.stringify({ ok: true, count: out.items.length, authorsCount: out.authorsCount, verifiedAuthorsCount: out.verifiedAuthorsCount, books: out.items, authors: authorList, authorsPrivateMigratedV2: authorsPrivateMigrationComplete, cachedAt: new Date().toISOString() }), { httpMetadata: { contentType: "application/json" } }).catch(() => {});
       return out;
     }
   } catch (_) { /* حصة/عطل Firestore: نكمل للكاش/البذرة */ }
