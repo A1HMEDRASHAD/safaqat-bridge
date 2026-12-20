@@ -2195,20 +2195,6 @@ export default {
         return jsonResponse({ ...result, invoice }, 201, corsHeaders);
       }
 
-      if (pathname === "/orders/cancel" && request.method === "POST") {
-        const user = await requireFirebaseUser(request, projectId);
-        if (!user) return jsonResponse({ ok: false, code: "ACCOUNT_REQUIRED", message: "سجّل دخولك أولاً لإلغاء طلبك." }, 401, corsHeaders);
-        const body = await request.json().catch(() => ({}));
-        const result = await cancelOwnOrder(env, projectId, user, body.orderId);
-        return jsonResponse(result, result.ok ? 200 : result.status || 400, corsHeaders);
-      }
-      if (pathname === "/orders/whatsapp-sent" && request.method === "POST") {
-        const user = await requireFirebaseUser(request, projectId);
-        if (!user) return jsonResponse({ ok: false, message: "غير مصرح." }, 401, corsHeaders);
-        const body = await request.json().catch(() => ({}));
-        const result = await markOwnOrderWhatsappSent(env, projectId, user, body.orderId);
-        return jsonResponse(result, result.ok ? 200 : result.status || 400, corsHeaders);
-      }
       if (pathname === "/subscriptions/order" && request.method === "POST") {
         const user = await requireFirebaseUser(request, projectId);
         if (!user) {
@@ -5058,7 +5044,7 @@ async function syncReaderIndexForBook(env, projectId, saToken, bookId, priv) {
  * تستطيع إعادة كتابتها للعام عند الحاجة عبر restore في الكنترول/الجسر).
  * لا يُمنح توثيق جديد: isVerified الصريح = القيمة الحالية === true فقط.
  * ========================================================================== */
-const AUTHORS_PRIVATE_MIGRATE_PER_REFRESH = 50;
+const AUTHORS_PRIVATE_MIGRATE_PER_REFRESH = 500;
 function authorNeedsPrivateMigration(author, privateDoc = null) {
   if (!author?.id) return false;
   const legacy = String(author.linkedEmail || "").trim();
@@ -6284,7 +6270,8 @@ async function loadPublicCatalog(env, projectId, storeOrigin, opts = {}) {
     if (cached) {
       const age = Date.now() - Date.parse(cached.cachedAt || 0);
       const recentlyTried = Date.now() - catalogMemo.lastRefreshAttempt < 30 * 60 * 1000;
-      const schemaCurrent = cached.items.every((b) => typeof b.hasEbook === "boolean");
+      const schemaCurrent = cached.items.every((b) => typeof b.hasEbook === "boolean") &&
+        cached.authorsPrivateMigratedV1 === true;
       if ((age < CATALOG_R2_TTL_MS && schemaCurrent) || recentlyTried || firestoreQuotaOpen()) {
         const value = strictifyCachedCatalog(cached, storeOrigin);
         catalogMemo = { ...catalogMemo, at: Date.now(), value };
@@ -6389,7 +6376,7 @@ async function refreshPublicCatalog(env, projectId, storeOrigin) {
       const out = { items, authors: authorList, authorsCount: authorMeta.size, verifiedAuthorsCount: [...authorMeta.values()].filter((a) => a.verified).length, source: "firestore" };
       await writeReaderIndex(env, books, privateById, existingIdx);
       const bucket = resolveR2Bucket(env);
-      if (bucket) await bucket.put(CATALOG_CACHE_R2_KEY, JSON.stringify({ ok: true, count: out.items.length, authorsCount: out.authorsCount, verifiedAuthorsCount: out.verifiedAuthorsCount, books: out.items, authors: authorList, cachedAt: new Date().toISOString() }), { httpMetadata: { contentType: "application/json" } }).catch(() => {});
+      if (bucket) await bucket.put(CATALOG_CACHE_R2_KEY, JSON.stringify({ ok: true, count: out.items.length, authorsCount: out.authorsCount, verifiedAuthorsCount: out.verifiedAuthorsCount, books: out.items, authors: authorList, authorsPrivateMigratedV1: true, cachedAt: new Date().toISOString() }), { httpMetadata: { contentType: "application/json" } }).catch(() => {});
       return out;
     }
   } catch (_) { /* حصة/عطل Firestore: نكمل للكاش/البذرة */ }
@@ -8474,96 +8461,6 @@ async function createTrialOrder(env, projectId, user, body) {
   }
   await writeAuditLog(env, projectId, user, "subscriptions.trial", { orderId, packageId, trialDays }).catch(() => {});
   return { ok: true, orderId, ticketCode: payload.ticketCode, durationDays: trialDays, total: 0, shipping: 0 };
-}
-
-/* إلغاء العميل لطلبه خادمياً بحساب الخدمة (قواعد Firestore تمنع العميل من
- * تحديث orders مباشرة فكان الزر يفشل). مالك فقط، انتظار فقط، غير مدفوع
- * فقط؛ يعيد المخزون والكوبون مرة واحدة ذرّياً، والتكرار idempotent. */
-const CANCELLABLE_ORDER_STATUSES = ["pending_whatsapp", "pending_payment", "pending"];
-async function cancelOwnOrder(env, projectId, user, rawOrderId) {
-  const orderId = String(rawOrderId || "").trim();
-  if (!/^[A-Za-z0-9_-]{3,128}$/.test(orderId)) {
-    return { ok: false, status: 400, code: "ORDER_ID_INVALID", message: "رقم الطلب غير صالح." };
-  }
-  const writeToken = (await getServiceAccountToken(env)) || user.token;
-  const now = new Date().toISOString();
-  const res = await firestoreRunTransaction(writeToken, projectId, async (txRead) => {
-    const r = await txRead(`orders/${encodeURIComponent(orderId)}`);
-    if (!r.ok || !r.doc) return { ok: false, status: 404, code: "ORDER_NOT_FOUND", message: "الطلب غير موجود." };
-    const order = r.doc;
-    if (order.userId !== user.uid && String(order.userEmail || "").toLowerCase() !== user.email) {
-      return { ok: false, status: 403, code: "ORDER_NOT_OWNED", message: "هذا الطلب ليس من حسابك." };
-    }
-    if (order.status === "cancelled" || order.status === "canceled") {
-      return { writes: [], result: { ok: true, orderId, status: "cancelled", duplicate: true } };
-    }
-    if (!CANCELLABLE_ORDER_STATUSES.includes(order.status)) {
-      return { ok: false, status: 409, code: "ORDER_NOT_CANCELLABLE",
-        message: "لا يمكن إلغاء هذا الطلب من حسابك بعد بدء تجهيزه؛ تواصل مع الدار." };
-    }
-    if (order.paymentStatus === "paid") {
-      return { ok: false, status: 409, code: "ORDER_PAID_REFUND",
-        message: "هذا الطلب مدفوع؛ إلغاؤه واسترداده عبر إدارة الدار." };
-    }
-    const writes = [{
-      update: { name: docResourceName(projectId, `orders/${orderId}`),
-        fields: toFirestoreFields({ status: "cancelled", cancelledBy: "customer",
-          cancelledAt: now, updatedAt: now }) },
-      updateMask: { fieldPaths: ["status", "cancelledBy", "cancelledAt", "updatedAt"] }
-    }];
-    const grouped = new Map();
-    for (const it of Array.isArray(order.items) ? order.items : []) {
-      const coll = it.type === "accessory" ? "accessories" : it.type === "bundle" ? "" : "books";
-      if (!coll || !it.id) continue;
-      const key = `${coll}/${encodeURIComponent(it.id)}`;
-      const prev = grouped.get(key) || { coll, id: it.id, qty: 0 };
-      prev.qty += Math.max(0, Number(it.qty || 0));
-      grouped.set(key, prev);
-    }
-    for (const [path, item] of grouped.entries()) {
-      const d = await txRead(path);
-      if (!d.ok || !d.doc) continue;
-      const field = item.coll === "books" ? "paperStock"
-        : ["stock", "quantity", "inventory"].find((f) => d.doc[f] !== undefined && d.doc[f] !== null);
-      if (!field || !Number.isFinite(Number(d.doc[field]))) continue;
-      writes.push({ update: { name: docResourceName(projectId, path),
-        fields: toFirestoreFields({ [field]: Number(d.doc[field]) + item.qty, updatedAt: now }) },
-        updateMask: { fieldPaths: [field, "updatedAt"] } });
-    }
-    const code = String(order.couponCode || "").trim();
-    if (code && Number(order.discount || 0) > 0) {
-      const c = await txRead(`coupons/${encodeURIComponent(code)}`);
-      if (c.ok && c.doc && Number(c.doc.usedCount || 0) > 0) {
-        writes.push({ update: { name: docResourceName(projectId, `coupons/${code}`),
-          fields: toFirestoreFields({ usedCount: Number(c.doc.usedCount) - 1, updatedAt: now }) },
-          updateMask: { fieldPaths: ["usedCount", "updatedAt"] } });
-      }
-    }
-    return { writes, result: { ok: true, orderId, status: "cancelled" } };
-  });
-  if (!res.ok) {
-    return res.code ? res : { ok: false, status: 502, code: "ORDER_CANCEL_FAILED",
-      message: "تعذر إلغاء الطلب حالياً؛ حاول مرة أخرى أو تواصل مع الدار." };
-  }
-  if (!res.duplicate) {
-    await writeAuditLog(env, projectId, user, "orders.cancel_by_customer", { orderId }).catch(() => {});
-  }
-  return res;
-}
-
-async function markOwnOrderWhatsappSent(env, projectId, user, rawOrderId) {
-  const orderId = String(rawOrderId || "").trim();
-  if (!/^[A-Za-z0-9_-]{3,128}$/.test(orderId)) return { ok: false, status: 400, message: "رقم الطلب غير صالح." };
-  const token = (await getServiceAccountToken(env)) || user.token;
-  const order = await fetchFirestoreDoc(`orders/${encodeURIComponent(orderId)}`, token, projectId);
-  if (!order) return { ok: false, status: 404, message: "الطلب غير موجود." };
-  if (order.userId !== user.uid && String(order.userEmail || "").toLowerCase() !== user.email) {
-    return { ok: false, status: 403, message: "هذا الطلب ليس من حسابك." };
-  }
-  const now = new Date().toISOString();
-  const ok = await patchFirestoreDoc(`orders/${orderId}`,
-    { whatsappSentAt: now, updatedAt: now }, token, projectId);
-  return ok ? { ok: true, orderId } : { ok: false, status: 502, message: "تعذر حفظ تأكيد واتساب." };
 }
 
 async function createCancelAutoRenewOrder(env, projectId, user) {
