@@ -2688,7 +2688,15 @@ export default {
       }
 
       return jsonResponse({ ok: false, message: "المسار غير موجود." }, 404, corsHeaders);
-    } catch (_) {
+    } catch (err) {
+      // سجل خادمي منزوع البيانات الحساسة لتسهيل التشخيص دون تسريب أي تفاصيل للعميل
+      try {
+        console.error("INTERNAL_ERROR", {
+          method: request.method,
+          pathname,
+          name: String(err?.name || "Error").slice(0, 60)
+        });
+      } catch (_) {}
       // لا تُسرَّب رسائل الأخطاء الداخلية للعميل
       return jsonResponse(
         { ok: false, code: "INTERNAL_ERROR", message: "حدث خطأ غير متوقع في الجسر السحابي." },
@@ -3797,6 +3805,7 @@ async function resolveUserRole(user, projectId, opts = {}) {
 async function resolveUserRoleUncached(user, projectId) {
   const none = { isDeveloper: false, isAdmin: false, isStaff: false, permissions: {} };
   if (!user) return none;
+  const plainMap = (v) => (v && typeof v === "object" && !Array.isArray(v) ? v : null);
 
   if (user.email === PRIMARY_DEV_EMAIL) {
     return { isDeveloper: true, isAdmin: true, isStaff: true, permissions: { "*": true } };
@@ -3807,13 +3816,15 @@ async function resolveUserRoleUncached(user, projectId) {
     // فهي ليست افتراضية لها ولا تُمنح إلا بقرار صريح من المطور.
     const enc = encodeURIComponent(user.email);
     const [admDoc, stfDoc] = await Promise.all([
-      fetchFirestoreDoc(`admin_accounts/${enc}`, user.token, projectId),
-      fetchFirestoreDoc(`staff_accounts/${enc}`, user.token, projectId)
+      fetchFirestoreDoc(`admin_accounts/${enc}`, user.token, projectId).catch(() => null),
+      fetchFirestoreDoc(`staff_accounts/${enc}`, user.token, projectId).catch(() => null)
     ]);
     const explicit = {};
     for (const doc of [stfDoc, admDoc]) {
-      if (!doc || doc.active === false || !doc.permissions) continue;
-      for (const [k, v] of Object.entries(doc.permissions)) {
+      const perms = doc && doc.active !== false ? plainMap(doc.permissions) : null;
+      if (!perms) continue;
+      for (const [k, v] of Object.entries(perms)) {
+        if (k === "__proto__") continue;
         if (v === true) explicit[k] = true;
         else if (v === false) delete explicit[k];
       }
@@ -3823,9 +3834,9 @@ async function resolveUserRoleUncached(user, projectId) {
 
   const encEmail = encodeURIComponent(user.email);
   const [devDoc, admDoc, stfDoc] = await Promise.all([
-    fetchFirestoreDoc(`dev_accounts/${encEmail}`, user.token, projectId),
-    fetchFirestoreDoc(`admin_accounts/${encEmail}`, user.token, projectId),
-    fetchFirestoreDoc(`staff_accounts/${encEmail}`, user.token, projectId)
+    fetchFirestoreDoc(`dev_accounts/${encEmail}`, user.token, projectId).catch(() => null),
+    fetchFirestoreDoc(`admin_accounts/${encEmail}`, user.token, projectId).catch(() => null),
+    fetchFirestoreDoc(`staff_accounts/${encEmail}`, user.token, projectId).catch(() => null)
   ]);
 
   // active=false وحده يقطع الوصول فوراً (كما في الكنترول: غياب active في
@@ -3839,15 +3850,15 @@ async function resolveUserRoleUncached(user, projectId) {
     (staffActive && stfDoc.role === "admin");
   const isStaff = isAdmin || staffActive;
   let permissions =
-    (isDeveloper && devDoc?.permissions) ||
-    (admDoc && admDoc.active !== false && admDoc?.permissions) ||
-    (staffActive && stfDoc?.permissions) ||
+    (isDeveloper && plainMap(devDoc?.permissions)) ||
+    (admDoc && admDoc.active !== false && plainMap(admDoc?.permissions)) ||
+    (staffActive && plainMap(stfDoc?.permissions)) ||
     {};
   if (isAdmin && !isDeveloper) {
     permissions = { ...adminDefaultPermissions(), ...permissions };
-    const raw = (staffActive && stfDoc?.permissions) ||
-      (admDoc && admDoc.active !== false && admDoc?.permissions) || {};
-    for (const [k, v] of Object.entries(raw)) if (v === false) delete permissions[k];
+    const raw = (staffActive && plainMap(stfDoc?.permissions)) ||
+      (admDoc && admDoc.active !== false && plainMap(admDoc?.permissions)) || {};
+    for (const [k, v] of Object.entries(raw)) if (v === false && k !== "__proto__") delete permissions[k];
   }
   return { isDeveloper, isAdmin, isStaff, permissions: normalizePermissions(permissions) };
 }
@@ -3862,13 +3873,19 @@ async function fetchFirestoreDoc(docPath, idToken, projectId) {
   if (!res || !res.ok) { if (res) noteFirestoreStatus(res.status); return null; }
 
   const json = await res.json().catch(() => null);
-  if (!json || !json.fields) return null;
-  return parseFirestoreFields(json.fields);
+  if (!json || !json.fields || typeof json.fields !== "object" || Array.isArray(json.fields)) return null;
+  try {
+    return parseFirestoreFields(json.fields);
+  } catch (_) {
+    return null;
+  }
 }
 
 function parseFirestoreFields(fields) {
   const out = {};
-  for (const [k, v] of Object.entries(fields || {})) {
+  if (!fields || typeof fields !== "object" || Array.isArray(fields)) return out;
+  for (const [k, v] of Object.entries(fields)) {
+    if (k === "__proto__") continue;
     out[k] = parseFirestoreValue(v);
   }
   return out;
@@ -3882,8 +3899,16 @@ function parseFirestoreValue(v) {
   if ("doubleValue" in v) return Number(v.doubleValue);
   if ("timestampValue" in v) return v.timestampValue;
   if ("nullValue" in v) return null;
-  if ("mapValue" in v) return parseFirestoreFields(v.mapValue.fields || {});
-  if ("arrayValue" in v) return (v.arrayValue.values || []).map(parseFirestoreValue);
+  if ("mapValue" in v) {
+    return v.mapValue && typeof v.mapValue === "object"
+      ? parseFirestoreFields(v.mapValue.fields)
+      : {};
+  }
+  if ("arrayValue" in v) {
+    return v.arrayValue && typeof v.arrayValue === "object" && Array.isArray(v.arrayValue.values)
+      ? v.arrayValue.values.map(parseFirestoreValue)
+      : [];
+  }
   return null;
 }
 
@@ -4037,13 +4062,14 @@ const LEGACY_PERMISSION_MAP = {
 
 function normalizePermissions(raw) {
   const out = {};
-  if (!raw || typeof raw !== "object") return out;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  const has = Object.prototype.hasOwnProperty;
   for (const [k, v] of Object.entries(raw)) {
-    if (v !== true) continue;
-    if (LEGACY_PERMISSION_MAP[k]) {
+    if (v !== true || k === "__proto__") continue;
+    if (has.call(LEGACY_PERMISSION_MAP, k) && Array.isArray(LEGACY_PERMISSION_MAP[k])) {
       for (const p of LEGACY_PERMISSION_MAP[k]) {
         // السحب الصريح للمفتاح الجديد يمنع إعادة تفعيله بالمفتاح القديم
-        if (raw[p] === false) continue;
+        if (has.call(raw, p) && raw[p] === false) continue;
         out[p] = true;
       }
     } else if (k.includes(".") || k === "*") {
@@ -4052,7 +4078,7 @@ function normalizePermissions(raw) {
   }
   // احترام السحب الصريح false دائماً
   for (const [k, v] of Object.entries(raw)) {
-    if (v === false) delete out[k];
+    if (v === false && k !== "__proto__") delete out[k];
   }
   return out;
 }
@@ -7109,15 +7135,25 @@ function defaultShippingDoc() {
   return { version: 0, source: "seed", requireZone: false, defaultZoneId: "",
     currency: "", zones: seedShippingZones(), updatedBy: "", updatedAt: null };
 }
+function safeShippingStr(v) {
+  if (v === null || v === undefined) return "";
+  if (typeof v === "string") return v;
+  if (typeof v === "number" || typeof v === "boolean") return String(v);
+  try { return String(v); } catch (_) { return ""; }
+}
+function countryNameOf(code) {
+  return code && Object.prototype.hasOwnProperty.call(COUNTRY_NAME_BY_CODE, code)
+    ? COUNTRY_NAME_BY_CODE[code] : "";
+}
 /* تطبيع أسماء الأماكن للمطابقة: همزات/تاء مربوطة/ألف مقصورة/تشكيل/«ال» */
 function normalizePlace(v) {
-  return String(v || "").trim().toLowerCase()
+  return safeShippingStr(v).trim().toLowerCase()
     .replace(/[ً-ٰٟ]/g, "").replace(/ـ/g, "")
     .replace(/[إأآ]/g, "ا").replace(/ة/g, "ه").replace(/ى/g, "ي").replace(/ؤ/g, "و").replace(/ئ/g, "ي")
     .replace(/\s+/g, " ").replace(/^ال/, "").trim();
 }
 function normalizeCountryCode(v) {
-  const raw = String(v || "").trim();
+  const raw = safeShippingStr(v).trim();
   if (!raw) return "";
   if (/^[A-Za-z]{2}$/.test(raw)) return raw.toUpperCase();
   const n = normalizePlace(raw);
@@ -7130,14 +7166,19 @@ function normalizeCountryCode(v) {
     "somalia": "SO", "djibouti": "DJ", "comoros": "KM",
     "المملكه العربيه السعوديه": "SA", "الامارات العربيه المتحده": "AE",
     "دوله فلسطين": "PS", "جمهوريه مصر العربيه": "EG" };
-  return aliases[n] || aliases[raw.toLowerCase()] || "";
+  const has = Object.prototype.hasOwnProperty;
+  const rawLow = raw.toLowerCase();
+  if (has.call(aliases, n)) return aliases[n];
+  if (has.call(aliases, rawLow)) return aliases[rawLow];
+  return "";
 }
 function shippingNum(v, field, errors, { min = 0, max = 1000000, nullable = false } = {}) {
   if (v === null || v === undefined || v === "") {
     if (nullable) return null;
     return 0;
   }
-  const n = Number(v);
+  let n;
+  try { n = Number(v); } catch (_) { n = NaN; }
   if (!Number.isFinite(n) || n < min || n >= max) {
     errors.push(`قيمة ${field} غير صالحة (رقم بين ${min} و${max}).`);
     return nullable ? null : 0;
@@ -7146,11 +7187,11 @@ function shippingNum(v, field, errors, { min = 0, max = 1000000, nullable = fals
 }
 function sanitizeShippingZone(raw, errors, idx = 0) {
   const z = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
-  const id = String(z.id || "").trim().toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 80);
+  const id = safeShippingStr(z.id).trim().toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 80);
   if (!id) errors.push(`منطقة رقم ${idx + 1}: يلزم معرّف id لاتيني.`);
-  const name = String(z.name || "").trim().slice(0, 160);
+  const name = safeShippingStr(z.name).trim().slice(0, 160);
   if (!name) errors.push(`المنطقة ${id || idx + 1}: يلزم اسم.`);
-  const countryRaw = String(z.country || "").trim();
+  const countryRaw = safeShippingStr(z.country).trim();
   const country = countryRaw === "*" ? "" : normalizeCountryCode(countryRaw);
   if (countryRaw && countryRaw !== "*" && !country) {
     errors.push(`المنطقة ${id}: بلد غير معروف «${countryRaw.slice(0, 40)}» (رمز ISO من حرفين أو اسم عربي).`);
@@ -7165,14 +7206,15 @@ function sanitizeShippingZone(raw, errors, idx = 0) {
   if (enabled && !configured) {
     errors.push(`المنطقة ${id}: لا تُفعَّل منطقة غير مضبوطة السعر (configured=false) حتى لا يصير الصفر شحناً مجانياً بلا قرار إدارة.`);
   }
-  const priority = Math.trunc(Number(z.priority || 0));
+  let priority;
+  try { priority = Math.trunc(Number(z.priority || 0)); } catch (_) { priority = NaN; }
   if (!Number.isFinite(priority) || priority < -1000 || priority > 1000) {
     errors.push(`المنطقة ${id}: priority خارج النطاق.`);
   }
   return {
     id, name, country,
-    region: String(z.region || z.governorate || "").trim().slice(0, 120),
-    city: String(z.city || "").trim().slice(0, 120),
+    region: safeShippingStr(z.region || z.governorate).trim().slice(0, 120),
+    city: safeShippingStr(z.city).trim().slice(0, 120),
     price: shippingNum(z.price, "price", errors),
     freeAbove: shippingNum(z.freeAbove, "freeAbove", errors, { nullable: true }),
     perItem: shippingNum(z.perItem, "perItem", errors),
@@ -7181,7 +7223,7 @@ function sanitizeShippingZone(raw, errors, idx = 0) {
     etaDaysMax: etaMax === null ? null : Math.trunc(etaMax),
     enabled, blocked: z.blocked === true, configured,
     priority: Number.isFinite(priority) ? priority : 0,
-    note: String(z.note || "").trim().slice(0, 500)
+    note: safeShippingStr(z.note).trim().slice(0, 500)
   };
 }
 function sanitizeShippingDoc(input) {
@@ -7195,18 +7237,20 @@ function sanitizeShippingDoc(input) {
     if (z.id && seen.has(z.id)) errors.push(`معرّف منطقة مكرر: ${z.id}.`);
     seen.add(z.id);
   }
-  const defaultZoneId = String(d.defaultZoneId || "").trim().toLowerCase().slice(0, 80);
+  const defaultZoneId = safeShippingStr(d.defaultZoneId).trim().toLowerCase().slice(0, 80);
   if (defaultZoneId && !zones.some((z) => z.id === defaultZoneId)) {
     errors.push("defaultZoneId لا يشير إلى منطقة موجودة.");
   }
+  let version = 0;
+  try { version = Number(d.version || 0) || 0; } catch (_) { version = 0; }
   return { errors, doc: {
-    version: Number(d.version || 0) || 0,
-    source: String(d.source || "kontrol").slice(0, 40),
+    version,
+    source: safeShippingStr(d.source || "kontrol").slice(0, 40),
     requireZone: d.requireZone === true,
     defaultZoneId,
-    currency: currencyCodeClean(d.currency || ""),
+    currency: currencyCodeClean(safeShippingStr(d.currency)),
     zones,
-    updatedBy: String(d.updatedBy || "").slice(0, 200),
+    updatedBy: safeShippingStr(d.updatedBy).slice(0, 200),
     updatedAt: d.updatedAt || null
   } };
 }
@@ -7230,9 +7274,33 @@ async function readShippingDoc(env, projectId = null, idToken = null, fresh = fa
     if (!doc && projectId) {
       const fromFs = await fetchFirestoreDoc("settings/shipping", idToken || null, projectId).catch(() => null);
       if (fromFs) {
-        const parsed = sanitizeShippingDoc(fromFs.config || fromFs);
-        if (!parsed.errors.length && parsed.doc.zones.length && parsed.doc.version > 0) {
-          doc = { ...parsed.doc, source: "firestore-sync" };
+        const fsCandidate = (
+          fromFs.config &&
+          typeof fromFs.config === "object" &&
+          !Array.isArray(fromFs.config) &&
+          Array.isArray(fromFs.config.zones)
+        ) ? fromFs.config : fromFs;
+        let parsed;
+        try {
+          parsed = sanitizeShippingDoc(fsCandidate);
+        } catch (_) {
+          if (fresh) {
+            const err = new Error("shipping doc unreadable");
+            err.code = "SHIPPING_DOC_UNREADABLE";
+            throw err;
+          }
+          parsed = null;
+        }
+        if (parsed) {
+          if (!parsed.errors.length && parsed.doc.zones.length && parsed.doc.version > 0) {
+            doc = { ...parsed.doc, source: "firestore-sync" };
+          } else if (fresh && parsed.errors.length && parsed.doc.zones.length && parsed.doc.version > 0) {
+            // لا نسقط لبذرة فارغة في مسار الإدارة عند وجود وثيقة محفوظة بها أخطاء حتى لا تُمسح المناطق والأسعار عند الحفظ
+            const err = new Error("shipping doc invalid");
+            err.code = "SHIPPING_DOC_INVALID";
+            err.errors = parsed.errors.slice(0, 5);
+            throw err;
+          }
         }
       }
     }
@@ -7312,7 +7380,7 @@ function matchShippingZone(doc, rawAddr) {
 function computeShippingQuote(doc, rawAddr, { subtotal = 0, qty = 1, weightKg = null } = {}) {
   const m = matchShippingZone(doc, rawAddr);
   const place = [rawAddr?.city, rawAddr?.region || rawAddr?.governorate,
-    COUNTRY_NAME_BY_CODE[m.addr.country] || rawAddr?.country].filter(Boolean).join(" — ");
+    countryNameOf(m.addr.country) || rawAddr?.country].filter(Boolean).join(" — ");
   if (m.status === "blocked") {
     return { ok: false, status: 422, code: "SHIPPING_ZONE_BLOCKED", zone: publicShippingZone(m.zone),
       message: `الشحن إلى «${place || m.zone.name}» ممنوع حالياً بقرار الإدارة؛ تواصل مع الدار لبديل.` };
@@ -7343,7 +7411,7 @@ function computeShippingQuote(doc, rawAddr, { subtotal = 0, qty = 1, weightKg = 
 function publicShippingZone(z, { includeInternal = false } = {}) {
   if (!z) return null;
   const out = { id: z.id, name: z.name, country: z.country,
-    countryName: COUNTRY_NAME_BY_CODE[z.country] || "", region: z.region, city: z.city,
+    countryName: countryNameOf(z.country), region: z.region, city: z.city,
     price: money(z.price || 0), freeAbove: z.freeAbove ?? null,
     perItem: money(z.perItem || 0), perKg: money(z.perKg || 0),
     etaDaysMin: z.etaDaysMin ?? null, etaDaysMax: z.etaDaysMax ?? null,
@@ -7388,7 +7456,7 @@ function filterShippingZones(zones, params) {
     if (configured !== null && (z.configured === true) !== configured) return false;
     if (enabled !== null && (z.enabled === true) !== enabled) return false;
     if (blocked !== null && (z.blocked === true) !== blocked) return false;
-    if (q && !normalizePlace(`${z.id} ${z.name} ${z.region} ${z.city} ${COUNTRY_NAME_BY_CODE[z.country] || ""}`).includes(q)) return false;
+    if (q && !normalizePlace(`${safeShippingStr(z.id)} ${safeShippingStr(z.name)} ${safeShippingStr(z.region)} ${safeShippingStr(z.city)} ${countryNameOf(z.country)}`).includes(q)) return false;
     return true;
   });
 }
@@ -7513,8 +7581,31 @@ async function handleShippingRoute(request, env, projectId, url, pathname, corsH
       message: write ? "إدارة مناطق الشحن للمطور/الإدارة أو من يملك settings.shipping."
         : "عرض مناطق الشحن للمطور/الإدارة أو من يملك settings.shipping_view." }, 403, corsHeaders);
   }
+  const readAdminShippingDoc = async () => {
+    try {
+      return { doc: await readShippingDoc(env, projectId, user.token, true), errorRes: null };
+    } catch (err) {
+      if (err?.code === "SHIPPING_DOC_UNREADABLE" || err?.code === "SHIPPING_DOC_INVALID") {
+        return {
+          doc: null,
+          errorRes: jsonResponse(
+            {
+              ok: false,
+              code: err.code,
+              message: "تعذرت قراءة إعدادات الشحن المحفوظة بأمان؛ تم إيقاف العرض والحفظ لحماية مناطقك وأسعارك.",
+              ...(Array.isArray(err.errors) && err.errors.length ? { errors: err.errors.slice(0, 5) } : {})
+            },
+            503,
+            { ...corsHeaders, "Cache-Control": "no-store" }
+          )
+        };
+      }
+      throw err;
+    }
+  };
   if (pathname === "/admin/shipping" && method === "GET") {
-    const doc = await readShippingDoc(env, projectId, user.token, true);
+    const { doc, errorRes } = await readAdminShippingDoc();
+    if (errorRes) return errorRes;
     const filtered = filterShippingZones(doc.zones, url.searchParams);
     const page = Math.max(1, Math.floor(Number(url.searchParams.get("page") || 1)) || 1);
     const pageSize = Math.min(500, Math.max(1, Math.floor(Number(url.searchParams.get("pageSize") || 100)) || 100));
@@ -7528,7 +7619,8 @@ async function handleShippingRoute(request, env, projectId, url, pathname, corsH
   }
   if (pathname === "/admin/shipping/test" && method === "POST") {
     const body = await request.json().catch(() => ({}));
-    const doc = await readShippingDoc(env, projectId, user.token, true);
+    const { doc, errorRes } = await readAdminShippingDoc();
+    if (errorRes) return errorRes;
     let subtotal = 0, qty = 1, weightKg = null, itemsNote = "بلا عناصر: قطعة واحدة ومجموع صفر للاختبار.";
     if (Array.isArray(body.items) && body.items.length) {
       const token = (await getServiceAccountToken(env)) || user.token;
@@ -7549,7 +7641,8 @@ async function handleShippingRoute(request, env, projectId, url, pathname, corsH
   }
   if (pathname === "/admin/shipping" && method === "PUT") {
     const body = await request.json().catch(() => ({}));
-    const current = await readShippingDoc(env, projectId, user.token, true);
+    const { doc: current, errorRes } = await readAdminShippingDoc();
+    if (errorRes) return errorRes;
     // تحديث إعدادات فقط (requireZone/defaultZoneId) بلا مساس بالمناطق
     const input = Array.isArray(body.zones) ? body
       : { ...current, requireZone: body.requireZone ?? current.requireZone,
@@ -7575,7 +7668,8 @@ async function handleShippingRoute(request, env, projectId, url, pathname, corsH
   }
   if (pathname === "/admin/shipping/bulk" && method === "POST") {
     const body = await request.json().catch(() => ({}));
-    const current = await readShippingDoc(env, projectId, user.token, true);
+    const { doc: current, errorRes } = await readAdminShippingDoc();
+    if (errorRes) return errorRes;
     const ids = Array.isArray(body.ids) ? body.ids.map((x) => String(x).trim().toLowerCase()).filter(Boolean) : [];
     let targets;
     if (ids.length) {

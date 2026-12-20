@@ -292,3 +292,133 @@ test("الفاتورة تذكر طريقة الدفع وحالتها ورقم Pa
   const pdf = new TextDecoder("latin1").decode(__test.buildInvoicePdf(inv));
   assert.ok(pdf.startsWith("%PDF"));
 });
+
+test("حراسة انحدار: منع 500 INTERNAL_ERROR في admin shipping وحماية المناطق المحفوظة من المسح", async () => {
+  const prevFetch = globalThis.fetch;
+  const adminTok = token("a1", "safaqatkitabiya@gmail.com");
+  const staffProtoTok = token("s2", "staffproto@example.com");
+  const staffBadPermsTok = token("s3", "staffbadperms@example.com");
+  const emptyBucket = makeBucket();
+  const fsEnv = { FIREBASE_PROJECT_ID: "safaqat-kitabiya", SAFAQAT_BUCKET: emptyBucket };
+  let rawDocs = {};
+
+  globalThis.fetch = async (input, init = {}) => {
+    const url = String(input);
+    if (url.includes("googleapis.com/service_accounts")) return Response.json({ keys: [jwk] });
+    const m = /firestore\.googleapis\.com\/v1\/projects\/[^/]+\/databases\/\(default\)\/documents\/([^?]+)/.exec(url);
+    if (!m) return prevFetch(input, init);
+    const key = decodeURIComponent(m[1]);
+    if (rawDocs[key]) {
+      return new Response(rawDocs[key], { status: 200, headers: { "Content-Type": "application/json" } });
+    }
+    return Response.json({ error: { status: "NOT_FOUND" } }, { status: 404 });
+  };
+
+  try {
+    // 1) صلاحيات موروثة (toString/valueOf/constructor/hasOwnProperty) + mapValue:null/arrayValue:null لا ترمي 500
+    assert.deepEqual(
+      __test.normalizePermissions({ toString: true, valueOf: true, constructor: true, hasOwnProperty: true, "shipping.view": true }),
+      { "settings.shipping_view": true }
+    );
+    rawDocs = {
+      "admin_accounts/safaqatkitabiya@gmail.com": JSON.stringify({
+        fields: {
+          active: { booleanValue: true },
+          permissions: { mapValue: { fields: { toString: { booleanValue: true }, valueOf: { booleanValue: true }, "settings.shipping": { booleanValue: true } } } },
+          extra: { mapValue: null },
+          tags: { arrayValue: null }
+        }
+      }),
+      "staff_accounts/safaqatkitabiya@gmail.com": JSON.stringify({
+        fields: { active: { booleanValue: true }, permissions: { mapValue: null }, list: { arrayValue: { values: "bad" } } }
+      }),
+      "staff_accounts/staffproto@example.com": JSON.stringify({
+        fields: {
+          active: { booleanValue: true },
+          role: { stringValue: "admin" },
+          permissions: { mapValue: { fields: { constructor: { booleanValue: true }, hasOwnProperty: { booleanValue: true }, "shipping.view": { booleanValue: true } } } },
+          tags: { arrayValue: null }
+        }
+      }),
+      "staff_accounts/staffbadperms@example.com": JSON.stringify({
+        fields: { active: { booleanValue: true }, permissions: { arrayValue: { values: [{ stringValue: "settings.shipping" }] } } }
+      }),
+      // 2) وثيقة settings/shipping محفوظة في Firestore مع mapValue:null وarrayValue:null وconfig فارغ و__proto__ على المستوى الأعلى
+      "settings/shipping": JSON.stringify({
+        fields: {
+          version: { integerValue: "2" },
+          __proto__: { nullValue: null },
+          config: { mapValue: {} },
+          extra: { mapValue: null },
+          tags: { arrayValue: null },
+          zones: {
+            arrayValue: {
+              values: [
+                {
+                  mapValue: {
+                    fields: {
+                      id: { stringValue: "eg" },
+                      name: { stringValue: "مصر" },
+                      country: { stringValue: "EG" },
+                      price: { integerValue: "55" },
+                      enabled: { booleanValue: true },
+                      configured: { booleanValue: true }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      })
+    };
+
+    __test.resetPhase5StateForTest();
+    let r = await call("/admin/shipping", { tok: adminTok, envOverride: fsEnv });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.equal(r.data.source, "firestore-sync");
+    assert.equal(r.data.total, 1);
+    assert.equal(r.data.zones[0].id, "eg");
+    assert.equal(r.data.zones[0].price, 55);
+
+    __test.resetPhase5StateForTest();
+    r = await call("/admin/shipping", { tok: staffProtoTok, envOverride: fsEnv });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.equal(r.data.zones[0].price, 55);
+
+    // permissions غير كائنية (مصفوفة) لا ترمي 500 ولا تمنح صلاحية
+    __test.resetPhase5StateForTest();
+    r = await call("/admin/shipping", { tok: staffBadPermsTok, envOverride: fsEnv });
+    assert.equal(r.status, 403);
+
+    // 3) وثيقة settings/shipping بها __proto__ داخل zone.id وبلد constructor: لا 500، ولا سقوط لبذرة فارغة في الإدارة
+    rawDocs["settings/shipping"] = "{\"fields\":{\"version\":{\"integerValue\":\"3\"},\"zones\":{\"arrayValue\":{\"values\":[{\"mapValue\":{\"fields\":{\"id\":{\"mapValue\":{\"fields\":{\"__proto__\":{\"nullValue\":null}}}},\"name\":{\"stringValue\":\"تالف\"},\"country\":{\"stringValue\":\"constructor\"}}}},{\"mapValue\":{\"fields\":{\"id\":{\"stringValue\":\"eg\"},\"name\":{\"stringValue\":\"مصر\"},\"country\":{\"stringValue\":\"EG\"},\"price\":{\"integerValue\":\"70\"},\"enabled\":{\"booleanValue\":true},\"configured\":{\"booleanValue\":true}}}}]}}}}";
+    __test.resetPhase5StateForTest();
+    r = await call("/admin/shipping", { tok: dev, envOverride: fsEnv });
+    assert.equal(r.status, 503, JSON.stringify(r.data));
+    assert.equal(r.data.code, "SHIPPING_DOC_INVALID");
+    assert.ok(Array.isArray(r.data.errors) && r.data.errors.length >= 1);
+
+    // الحفظ الإداري يتوقف أيضاً (503) حمايةً للمناطق والأسعار المحفوظة من المسح
+    r = await call("/admin/shipping", { method: "PUT", tok: dev, envOverride: fsEnv, body: { defaultZoneId: "eg" } });
+    assert.equal(r.status, 503);
+    assert.equal(r.data.code, "SHIPPING_DOC_INVALID");
+
+    // العام يبقى آمناً (200 بذرة غير مضبوطة بلا تفعيل مجاني)
+    __test.resetPhase5StateForTest();
+    r = await call("/shipping/config", { envOverride: fsEnv });
+    assert.equal(r.status, 200);
+    assert.equal(r.data.source, "seed");
+    assert.equal(r.data.configured, false);
+
+    // country: "constructor" لا يرجع Function أبداً
+    const badCountry = __test.sanitizeShippingDoc({
+      zones: [{ id: "z1", name: "منطقة", country: "constructor", price: 20, configured: true, enabled: false }]
+    });
+    assert.equal(badCountry.doc.zones[0].country, "");
+    assert.ok(badCountry.errors.some((e) => e.includes("بلد غير معروف")));
+  } finally {
+    globalThis.fetch = prevFetch;
+    __test.resetPhase5StateForTest();
+  }
+});
