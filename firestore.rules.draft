@@ -1,6 +1,9 @@
-// مسودة قواعد Firestore لمرحلة 2 — لا تُنشر كما هي قبل مراجعة أحمد ونسخ
-// القواعد الحية الحالية ومقارنتها. الجسر بحساب خدمة يتجاوز القواعد، لذا
-// منع كتابة العميل المباشرة هنا هو ما يجعل التسعير الخادمي ملزماً فعلاً.
+// مسودة قواعد Firestore (المرحلة 5 — محلي/غير منشور).
+// تحذير مهم: لا تُنشر هذه المسودة قبل تفعيل أحمد شخصياً للتحقق بخطوتين (2FA)
+// لحساب الدار، وبعد مقارنة القواعد الحية الحالية، واستكمال ترحيل authors_private
+// ونقطة معاينة الكوبونات الخادمية الموثقة أدناه.
+// الجسر بحساب خدمة يتجاوز القواعد، لذا منع كتابة العميل المباشرة هنا هو ما
+// يجعل التسعير الخادمي والحدود الذرية ملزمة فعلاً.
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -23,16 +26,42 @@ service cloud.firestore {
     function staffDoc() {
       return get(/databases/$(database)/documents/staff_accounts/$(email())).data;
     }
+    function isStaff() {
+      return isAdmin() || (signedIn()
+        && exists(/databases/$(database)/documents/staff_accounts/$(email()))
+        && staffDoc().active != false);
+    }
+    function staffDenied(perm) {
+      return signedIn()
+        && exists(/databases/$(database)/documents/staff_accounts/$(email()))
+        && staffDoc().permissions.get(perm, true) == false;
+    }
     function hasPerm(perm) {
-      // إدارة الدار: افتراضيات وحدات العمل عدا المحاسبة، والسحب الصريح
-      // false في الوثيقة يلغي الافتراضي (مطابق للكنترول والجسر).
+      // إدارة الدار: افتراضيات وحدات العمل عدا المحاسبة ومنح الصلاحيات
+      // ومفاتيح الميزات وapp.notify، والسحب الصريح false يلغي الافتراضي.
       return isDev() || (signedIn()
         && exists(/databases/$(database)/documents/staff_accounts/$(email()))
         && staffDoc().active != false
         && (staffDoc().permissions.get(perm, false) == true
             || (staffDoc().role == 'admin'
                 && !perm.matches('accounting\\..*')
+                && !perm.matches('access\\..*')
+                && perm != 'features.toggle'
+                && perm != 'app.notify'
                 && staffDoc().permissions.get(perm, true) != false)));
+    }
+    // توافق أسماء صلاحيات الشحن الموحّدة مع المرحلة 4:
+    // الأساس settings.shipping_view / settings.shipping مع توافق خلفي
+    // لمفاتيح shipping.* القديمة دون تجاوز السحب الصريح (false).
+    function hasShippingPerm(write) {
+      return isDev() || isAdmin()
+        || (write
+            ? (hasPerm('settings.shipping')
+               || (hasPerm('shipping.edit') && !staffDenied('settings.shipping')))
+            : (hasPerm('settings.shipping_view')
+               || hasPerm('settings.shipping')
+               || (hasPerm('shipping.view') && !staffDenied('settings.shipping_view'))
+               || (hasPerm('shipping.edit') && !staffDenied('settings.shipping'))));
     }
     function flagOn(key) {
       return exists(/databases/$(database)/documents/settings/features)
@@ -61,9 +90,8 @@ service cloud.firestore {
     // مناطق الشحن: نسخة مزامنة من R2 الجسر؛ لا قراءة عامة (العام عبر
     // GET /shipping/config بالمفعّل المضبوط فقط)
     match /settings/shipping {
-      allow read: if isDev() || isAdmin() || hasPerm('settings.shipping_view')
-        || hasPerm('settings.shipping');
-      allow write: if isDev() || isAdmin() || hasPerm('settings.shipping');
+      allow read: if hasShippingPerm(false);
+      allow write: if hasShippingPerm(true);
     }
     match /settings/{doc} {
       allow read: if true && doc != 'notification_templates' && doc != 'notification_settings'
@@ -114,11 +142,23 @@ service cloud.firestore {
         || hasPerm('books.edit') || hasPerm('books.create');
       allow delete: if isDev() || isAdmin() || hasPerm('books.delete');
     }
+    // مؤلفون: ملاحظة أمنية (linkedEmail) — القراءة العامة الحالية تكشف المستند كاملاً.
+    // خطة الترحيل الآمنة دون كسر شارات التوثيق (isVerified) موثقة في PHASE5-REPORT.md:
+    //   1) نسخ linkedEmail إلى authors_private/{id} وضبط isVerified: true صراحة في authors/{id}.
+    //   2) تحديث الكتالوج والاقتباسات وواجهات الكنترول لاستخدام authors_private + isVerified.
+    //   3) بعدها فقط يُحظر linkedEmail في authors/{id} على غرار noLegacyBookPrivateFields.
     match /authors/{id} {
       allow read: if true;
       allow create: if hasPerm('authors.create') || isAdmin();
       allow update: if hasPerm('authors.edit') || isAdmin();
       allow delete: if hasPerm('authors.delete') || isDev();
+    }
+    // بيانات المؤلف الخاصة (linkedEmail) — تُجهَّز للترحيل، غير عامة أبداً
+    match /authors_private/{id} {
+      allow read: if isDev() || isAdmin()
+        || hasPerm('authors.link_account') || hasPerm('authors.view');
+      allow create, update: if isDev() || isAdmin() || hasPerm('authors.link_account');
+      allow delete: if isDev() || isAdmin() || hasPerm('authors.delete');
     }
 
     // تعاقدات: المنشور فقط عاماً، والمسودة لا تُقرأ ولا تُسرد
@@ -170,9 +210,12 @@ service cloud.firestore {
       allow write: if false; // الجسر فقط، حتى لا يُزوَّر «مدفوع»
     }
 
-    // كوبونات: لا سرد ولا كتابة للعميل؛ الاستهلاك بمعاملة الجسر فقط
+    // كوبونات: منع تعداد/تخمين الرموز للعميل؛ التحقق يتم خادمياً داخل الجسر.
+    // تنبيه قبل النشر: account-hub.js:848 وsubscriptions-view.js:953 في المتجر
+    // يستخدمان getDoc مباشرة حالياً؛ يلزم تحويل معاينة الكوبون لنقطة جسر
+    // محدودة المعدل قبل نشر allow get أدناه حتى لا تنقطع معاينة الكوبون بالمتجر.
     match /coupons/{code} {
-      allow get: if signedIn();
+      allow get: if hasPerm('coupons.view') || isAdmin();
       allow list: if hasPerm('coupons.view') || isAdmin();
       allow write: if hasPerm('coupons.edit') || isAdmin();
     }
@@ -188,9 +231,13 @@ service cloud.firestore {
     }
     match /admin_accounts/{id} { allow read: if isAdmin(); allow write: if isDev(); }
     match /dev_accounts/{id} { allow read: if isDev(); allow write: if isDev(); }
+    // سجل التدقيق: لا إنشاء من العملاء أبداً، والموظف يكتب بهويته الحقيقية فقط
+    // (سجلات source='bridge' تُكتب بحساب خدمة الجسر حصراً)
     match /audit_logs/{id} {
       allow read: if hasPerm('audit.view') || isAdmin();
-      allow create: if signedIn();
+      allow create: if isStaff()
+        && request.resource.data.actorEmail == email()
+        && request.resource.data.get('source', 'kontrol') != 'bridge';
       allow update, delete: if false;
     }
 
@@ -227,7 +274,8 @@ service cloud.firestore {
       allow write: if hasPerm('categories.edit') || isAdmin();
     }
     match /accessories/{id} {
-      allow read: if resource.data.published != false || isAdmin() || hasPerm('books.view');
+      allow read: if (resource.data.published != false && resource.data.active != false)
+        || isAdmin() || hasPerm('books.view');
       allow write: if hasPerm('books.edit') || isAdmin();
     }
     match /bundles/{id} {
@@ -248,20 +296,31 @@ service cloud.firestore {
     }
     match /reviews/{id} {
       allow read: if true;
-      allow create: if signedIn();
+      allow create: if signedIn() && request.resource.data.userId == request.auth.uid;
       allow update, delete: if hasPerm('reviews.moderate') || isAdmin();
     }
     match /comments/{id} {
       allow read: if true;
-      allow create: if signedIn();
+      allow create: if signedIn() && request.resource.data.userId == request.auth.uid;
       allow update, delete: if hasPerm('reviews.moderate') || isAdmin();
     }
     match /support_tickets/{id} {
       allow read: if hasPerm('support.view') || isAdmin()
         || (signedIn() && resource.data.userId == request.auth.uid);
-      allow create: if signedIn();
+      allow create: if signedIn()
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.get('status', 'open') == 'open';
       allow update: if hasPerm('support.reply') || isAdmin();
       allow delete: if isDev();
+      match /messages/{mid} {
+        allow read: if hasPerm('support.view') || isAdmin()
+          || (signedIn() && get(/databases/$(database)/documents/support_tickets/$(id)).data.userId == request.auth.uid);
+        allow create: if hasPerm('support.reply') || isAdmin()
+          || (signedIn()
+              && get(/databases/$(database)/documents/support_tickets/$(id)).data.userId == request.auth.uid
+              && request.resource.data.get('userId', request.auth.uid) == request.auth.uid);
+        allow update, delete: if isDev();
+      }
     }
     match /author_snippets/{id} {
       allow read: if true;
@@ -326,8 +385,11 @@ service cloud.firestore {
         allow read: if signedIn() && request.auth.uid == uid;
         allow write: if false;
       }
-      match /{sub=**} {
-        allow read, write: if signedIn() && request.auth.uid == uid;
+      // بقية مجموعات المستخدم الفرعية فقط — استبعاد notifications وdevices صراحةً
+      // لمنع منطق OR في Firestore من تجاوز قيودهما أعلاه
+      match /{sub}/{rest=**} {
+        allow read, write: if signedIn() && request.auth.uid == uid
+          && sub != 'notifications' && sub != 'devices';
       }
     }
   }

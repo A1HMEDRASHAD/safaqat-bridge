@@ -256,7 +256,7 @@ const json = (t, body) => ({ method: "POST", headers: { ...auth(t), "Content-Typ
 
 test("health + robots + sitemap ديناميكي بكل المنشور فقط", async () => {
   const h = await (await call("/health")).json();
-  assert.equal(h.version, "3.14");
+  assert.equal(h.version, "3.15");
   assert.equal(h.deviceLimitEnforced, true);
   assert.equal(h.fcmConfigured, false);
   assert.equal(h.currencyManagement, true);
