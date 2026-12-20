@@ -385,11 +385,19 @@ service cloud.firestore {
         allow read: if signedIn() && request.auth.uid == uid;
         allow write: if false;
       }
-      // بقية مجموعات المستخدم الفرعية فقط — استبعاد notifications وdevices صراحةً
-      // لمنع منطق OR في Firestore من تجاوز قيودهما أعلاه
+      // عناوين الشحن المحفوظة: خاصة بالحساب؛ الكتابة للمالك وحده،
+      // والقراءة للمالك أو لمن له صلاحية orders.view/الإدارة في الكنترول
+      // (عرض عند معالجة طلب فقط، بلا تعديل من الكنترول أبداً)
+      match /addresses/{id} {
+        allow read: if (signedIn() && request.auth.uid == uid)
+          || hasPerm('orders.view') || isAdmin();
+        allow create, update, delete: if signedIn() && request.auth.uid == uid;
+      }
+      // بقية مجموعات المستخدم الفرعية فقط — استبعاد notifications وdevices
+      // وaddresses صراحةً لمنع منطق OR في Firestore من تجاوز قيودها أعلاه
       match /{sub}/{rest=**} {
         allow read, write: if signedIn() && request.auth.uid == uid
-          && sub != 'notifications' && sub != 'devices';
+          && sub != 'notifications' && sub != 'devices' && sub != 'addresses';
       }
     }
   }

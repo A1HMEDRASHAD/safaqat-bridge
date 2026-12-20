@@ -5915,12 +5915,47 @@ async function readPreviewSettings(env) {
   });
 }
 
+// شارة التوثيق الصارمة: isVerified===true من الكنترول وبريد مرتبط معاً.
+// أي شرط ناقص = لا شارة أبداً. hasLinkedEmail علم منطقي يثبت وجود البريد
+// للواجهات دون كشف قيمته أبداً في الكتالوج العام.
+function isStrictlyVerifiedAuthor(author) {
+  return Boolean(
+    author &&
+    author.isVerified === true &&
+    String(author.linkedEmail || "").trim() !== ""
+  );
+}
+
+// كاش كتالوج قديم قد يحمل توثيق OR؛ يُعاد اشتقاقه صارماً عند كل قراءة:
+// علم واحد (authorVerified/isVerified بلا hasLinkedEmail) لا يكفي أبداً.
+function strictifyCachedCatalog(cached, storeOrigin) {
+  const items = (cached.items || []).map((b) => ({
+    ...b,
+    authorHasLinkedEmail: b.authorHasLinkedEmail === true,
+    authorVerified: b.authorVerified === true && b.authorHasLinkedEmail === true
+  }));
+  const authors = (Array.isArray(cached.authors) && cached.authors.length
+    ? cached.authors.filter((a) => a && a.id)
+    : deriveAuthorsFromBooks(items, storeOrigin)
+  ).map((a) => {
+    const strict = a.isVerified === true && a.hasLinkedEmail === true;
+    return { ...a, verified: strict, isVerified: strict, hasLinkedEmail: a.hasLinkedEmail === true };
+  });
+  return {
+    items,
+    authors,
+    authorsCount: cached.authorsCount || authors.length,
+    verifiedAuthorsCount: authors.filter((a) => a.verified).length,
+    source: "r2-cache"
+  };
+}
+
 // محمّل كتالوج الخلاصات: نفس مصدر /catalog/books.json (books+authors من Firestore،
 // المنشور وغير المخفي فقط، حقول بيضاء — لا مفاتيح ملفات ولا بريد مؤلفين).
 function seedCatalogItems(storeOrigin) {
   return CATALOG_SEED.map(([id, title, author, category, branch, price, oldPrice, cover, description, pages, year, series]) => ({
     id, title, authorId: null, authorName: author,
-    authorVerified: author === "راوي الشمال", authorUrl: "",
+    authorVerified: false, authorHasLinkedEmail: false, authorUrl: "",
     categoryId: null, category, branchId: null, branch,
     description: description || `${title} — ${author} | دار صفقات كتابية`,
     tags: series ? ["سلسلة"] : [], availability: "both",
@@ -6016,12 +6051,7 @@ async function loadPublicCatalog(env, projectId, storeOrigin, opts = {}) {
       const recentlyTried = Date.now() - catalogMemo.lastRefreshAttempt < 30 * 60 * 1000;
       const schemaCurrent = cached.items.every((b) => typeof b.hasEbook === "boolean");
       if ((age < CATALOG_R2_TTL_MS && schemaCurrent) || recentlyTried || firestoreQuotaOpen()) {
-        const authors = Array.isArray(cached.authors) && cached.authors.length
-          ? cached.authors.filter((a) => a && a.id)
-          : deriveAuthorsFromBooks(cached.items, storeOrigin);
-        const value = { items: cached.items, authors,
-          authorsCount: cached.authorsCount || authors.length,
-          verifiedAuthorsCount: cached.verifiedAuthorsCount || 0, source: "r2-cache" };
+        const value = strictifyCachedCatalog(cached, storeOrigin);
         catalogMemo = { ...catalogMemo, at: Date.now(), value };
         return value;
       }
@@ -6067,7 +6097,9 @@ async function refreshPublicCatalog(env, projectId, storeOrigin) {
       }
     }
     const authorMeta = new Map(authors.filter((a) => a.published !== false && a.hidden !== true).map((a) => [a.id, {
-      name: cleanText(a.name || ""), verified: a.isVerified === true || Boolean(a.linkedEmail),
+      name: cleanText(a.name || ""),
+      verified: isStrictlyVerifiedAuthor(a),
+      hasLinkedEmail: String(a.linkedEmail || "").trim() !== "",
       url: `${storeOrigin}/?p=author&id=${encodeURIComponent(a.id)}`,
       bio: cleanText(a.bio || "").slice(0, 600),
       avatarUrl: safeHttpUrl(a.avatarUrl || a.avatar || ""),
@@ -6080,7 +6112,7 @@ async function refreshPublicCatalog(env, projectId, storeOrigin) {
       return {
         id: b.id, title: String(b.title || ""), authorId: b.authorId || null,
         authorName: String(b.authorName || b.author || am?.name || ""),
-        authorVerified: am ? am.verified : false, authorUrl: am ? am.url : "",
+        authorVerified: am ? am.verified : false, authorHasLinkedEmail: am ? am.hasLinkedEmail : false, authorUrl: am ? am.url : "",
         categoryId: b.categoryId || null, category: String(b.category || b.categoryName || ""),
         branchId: b.branchId || null, branch: String(b.branchName || b.branch || b.subcategory || ""),
         description: String(b.description || b.synopsis || b.summary || "").replace(/\s+/g, " ").slice(0, 600),
@@ -6103,7 +6135,7 @@ async function refreshPublicCatalog(env, projectId, storeOrigin) {
       };
     });
     if (items.length) {
-      const authorList = [...authorMeta.entries()].map(([id, a]) => ({ id, name: a.name, verified: a.verified, isVerified: a.verified, url: a.url, bio: a.bio, avatarUrl: a.avatarUrl, followersCount: a.followersCount, gender: a.gender, updatedAt: a.updatedAt }));
+      const authorList = [...authorMeta.entries()].map(([id, a]) => ({ id, name: a.name, verified: a.verified, isVerified: a.verified, hasLinkedEmail: a.hasLinkedEmail, url: a.url, bio: a.bio, avatarUrl: a.avatarUrl, followersCount: a.followersCount, gender: a.gender, updatedAt: a.updatedAt }));
       const out = { items, authors: authorList, authorsCount: authorMeta.size, verifiedAuthorsCount: [...authorMeta.values()].filter((a) => a.verified).length, source: "firestore" };
       await writeReaderIndex(env, books, privateById, existingIdx);
       const bucket = resolveR2Bucket(env);
@@ -6114,26 +6146,27 @@ async function refreshPublicCatalog(env, projectId, storeOrigin) {
   const cached = await readCatalogCache(env);
   if (cached) {
     // كاش أقدم بلا قائمة مؤلفين: تُشتق من كتب الكاش نفسها (authorId/authorUrl)
-    // حتى لا تختفي صفحات المؤلفين من sitemap عند انقطاع Firestore.
-    const authors = Array.isArray(cached.authors) && cached.authors.length
-      ? cached.authors.filter((a) => a && a.id)
-      : deriveAuthorsFromBooks(cached.items, storeOrigin);
-    return { items: cached.items, authors, authorsCount: cached.authorsCount || authors.length, verifiedAuthorsCount: cached.verifiedAuthorsCount || 0, source: "r2-cache" };
+    // حتى لا تختفي صفحات المؤلفين من sitemap عند انقطاع Firestore،
+    // مع إعادة اشتقاق التوثيق صارماً (علم واحد لا يكفي).
+    return strictifyCachedCatalog(cached, storeOrigin);
   }
   const items = seedCatalogItems(storeOrigin);
   // بذر كاش R2 الآن حتى تخدم النسخ التالية منه مباشرة
   const bucket = resolveR2Bucket(env);
   const authorsCount = new Set(items.map((i) => i.authorName)).size;
-  if (bucket) await bucket.put(CATALOG_CACHE_R2_KEY, JSON.stringify({ ok: true, count: items.length, authorsCount, verifiedAuthorsCount: 1, books: items, source: "seed", cachedAt: new Date().toISOString() }), { httpMetadata: { contentType: "application/json" } }).catch(() => {});
-  return { items, authors: deriveAuthorsFromBooks(items, storeOrigin), authorsCount, verifiedAuthorsCount: 1, source: "seed" };
+  if (bucket) await bucket.put(CATALOG_CACHE_R2_KEY, JSON.stringify({ ok: true, count: items.length, authorsCount, verifiedAuthorsCount: 0, books: items, source: "seed", cachedAt: new Date().toISOString() }), { httpMetadata: { contentType: "application/json" } }).catch(() => {});
+  return { items, authors: deriveAuthorsFromBooks(items, storeOrigin), authorsCount, verifiedAuthorsCount: 0, source: "seed" };
 }
 
 function deriveAuthorsFromBooks(items, storeOrigin) {
   const byId = new Map();
   for (const b of items || []) {
     if (!b.authorId || byId.has(b.authorId)) continue;
+    const strict = b.authorVerified === true && b.authorHasLinkedEmail === true;
     byId.set(b.authorId, {
-      id: b.authorId, name: cleanText(b.authorName || ""), verified: b.authorVerified === true,
+      id: b.authorId, name: cleanText(b.authorName || ""),
+      verified: strict, isVerified: strict,
+      hasLinkedEmail: b.authorHasLinkedEmail === true,
       url: b.authorUrl || `${storeOrigin}/?p=author&id=${encodeURIComponent(b.authorId)}`,
       updatedAt: b.updatedAt || null
     });
@@ -6170,11 +6203,14 @@ async function loadQuotes(env, projectId) {
           listFirestoreCollection("author_quotes", projectId, null).catch(() => []),
           listFirestoreCollection("authors", projectId, null).catch(() => [])
         ]);
-        const verifiedIds = new Set(authors.filter((a) => a.isVerified === true || a.linkedEmail).map((a) => a.id));
+        const strictAuthors = authors.filter((a) => isStrictlyVerifiedAuthor(a));
+        const verifiedIds = new Set(strictAuthors.map((a) => a.id));
+        const verifiedNames = new Set(strictAuthors.map((a) => cleanText(a.name || "")).filter(Boolean));
         items = [
           ...snips.filter((q) => q.hiddenByAdmin !== true && q.text && verifiedIds.has(q.authorId))
             .map((q) => ({ text: cleanText(q.text).slice(0, 400), author: cleanText(q.authorName || ""), verified: true, kind: "مقتطف كاتب" })),
-          ...manual.filter((q) => q.published !== false && q.verified === true && q.text && q.author)
+          ...manual.filter((q) => q.published !== false && q.verified === true && q.text && q.author &&
+            (verifiedIds.has(q.authorId) || verifiedNames.has(cleanText(q.author))))
             .map((q) => ({ text: cleanText(q.text).slice(0, 400), author: cleanText(q.author), verified: true, kind: "مقتطف كاتب" }))
         ].filter((q) => q.author && q.text).slice(0, 100);
       } catch (_) { items = []; }
