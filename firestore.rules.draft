@@ -130,8 +130,8 @@ service cloud.firestore {
         && noLegacyBookPrivateFields(request.resource.data);
       allow update: if ((hasPerm('books.edit') || isAdmin())
         && noLegacyBookPrivateFields(request.resource.data))
-        || (signedIn() && request.resource.data.diff(resource.data).affectedKeys()
-          .hasOnly(['viewsCount', 'favoritesCount', 'ratingCount', 'ratingSum', 'ratingAvg']));
+        || request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['viewsCount', 'favoritesCount', 'ratingCount', 'ratingSum', 'ratingAvg']);
       allow delete: if hasPerm('books.delete') || isDev();
     }
     // بيانات الكتاب الخاصة (مفتاح الملف الرقمي وبريد المؤلف): لا عام أبداً.
@@ -158,8 +158,7 @@ service cloud.firestore {
         && noAuthorPrivateFields(request.resource.data);
       allow update: if ((hasPerm('authors.edit') || isAdmin())
         && noAuthorPrivateFields(request.resource.data))
-        || (signedIn() && request.resource.data.diff(resource.data).affectedKeys()
-          .hasOnly(['followersCount']));
+        || request.resource.data.diff(resource.data).affectedKeys().hasOnly(['followersCount']);
       allow delete: if hasPerm('authors.delete') || isDev();
     }
     // بيانات المؤلف الخاصة (linkedEmail) — تُجهَّز للترحيل، غير عامة أبداً
@@ -306,8 +305,10 @@ service cloud.firestore {
       allow read: if true;
       allow create: if signedIn() && request.resource.data.userId == request.auth.uid;
       allow update: if hasPerm('reviews.moderate') || isAdmin()
+        || (signedIn() && resource.data.userId == request.auth.uid
+            && request.resource.data.userId == request.auth.uid)
         || (signedIn() && request.resource.data.diff(resource.data).affectedKeys()
-          .hasOnly(['likedBy', 'likesCount', 'repliesCount']));
+              .hasOnly(['likedBy', 'likesCount']));
       allow delete: if hasPerm('reviews.moderate') || isAdmin()
         || (signedIn() && resource.data.userId == request.auth.uid);
     }
@@ -315,8 +316,10 @@ service cloud.firestore {
       allow read: if true;
       allow create: if signedIn() && request.resource.data.userId == request.auth.uid;
       allow update: if hasPerm('reviews.moderate') || isAdmin()
+        || (signedIn() && resource.data.userId == request.auth.uid
+            && request.resource.data.userId == request.auth.uid)
         || (signedIn() && request.resource.data.diff(resource.data).affectedKeys()
-          .hasOnly(['likedBy', 'likesCount', 'repliesCount']));
+              .hasOnly(['likedBy', 'likesCount', 'repliesCount']));
       allow delete: if hasPerm('reviews.moderate') || isAdmin()
         || (signedIn() && resource.data.userId == request.auth.uid);
     }
