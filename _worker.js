@@ -6277,7 +6277,7 @@ async function loadPublicCatalog(env, projectId, storeOrigin, opts = {}) {
       const recentlyTried = Date.now() - catalogMemo.lastRefreshAttempt < 30 * 60 * 1000;
       const schemaCurrent = cached.items.every((b) => typeof b.hasEbook === "boolean") &&
         cached.authorsPrivateMigratedV2 === true;
-      if ((age < CATALOG_R2_TTL_MS && schemaCurrent) || recentlyTried || firestoreQuotaOpen()) {
+      if ((age < CATALOG_R2_TTL_MS && schemaCurrent) || (recentlyTried && schemaCurrent) || firestoreQuotaOpen()) {
         const value = strictifyCachedCatalog(cached, storeOrigin);
         catalogMemo = { ...catalogMemo, at: Date.now(), value };
         return value;
