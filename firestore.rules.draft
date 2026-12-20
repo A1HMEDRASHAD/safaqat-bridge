@@ -1,7 +1,9 @@
 // مسودة قواعد Firestore (المرحلة 5 — محلي/غير منشور).
 // تحذير مهم: لا تُنشر هذه المسودة قبل تفعيل أحمد شخصياً للتحقق بخطوتين (2FA)
-// لحساب الدار، وبعد مقارنة القواعد الحية الحالية، واستكمال ترحيل authors_private
-// ونقطة معاينة الكوبونات الخادمية الموثقة أدناه.
+// لحساب الدار وبعد مقارنة القواعد الحية الحالية في Firebase Console.
+// متطلبات الكود اكتملت 2026-12-20: معاينة كوبون خادمية محدودة المعدل
+// (POST /coupons/preview + GET /coupons/auto) وترحيل linkedEmail إلى
+// authors_private مع isVerified/hasLinkedEmail صريحين في الوثيقة العامة.
 // الجسر بحساب خدمة يتجاوز القواعد، لذا منع كتابة العميل المباشرة هنا هو ما
 // يجعل التسعير الخادمي والحدود الذرية ملزمة فعلاً.
 rules_version = '2';
@@ -142,15 +144,18 @@ service cloud.firestore {
         || hasPerm('books.edit') || hasPerm('books.create');
       allow delete: if isDev() || isAdmin() || hasPerm('books.delete');
     }
-    // مؤلفون: ملاحظة أمنية (linkedEmail) — القراءة العامة الحالية تكشف المستند كاملاً.
-    // خطة الترحيل الآمنة دون كسر شارات التوثيق (isVerified) موثقة في PHASE5-REPORT.md:
-    //   1) نسخ linkedEmail إلى authors_private/{id} وضبط isVerified: true صراحة في authors/{id}.
-    //   2) تحديث الكتالوج والاقتباسات وواجهات الكنترول لاستخدام authors_private + isVerified.
-    //   3) بعدها فقط يُحظر linkedEmail في authors/{id} على غرار noLegacyBookPrivateFields.
+    // مؤلفون: linkedEmail ممنوع في الوثيقة العامة نهائياً (مكانه
+    // authors_private)؛ العام يحمل isVerified وhasLinkedEmail فقط حتى
+    // تبقى شارة التوثيق الصارمة دون كشف البريد.
+    function noAuthorPrivateFields(data) {
+      return !data.keys().hasAny(['linkedEmail']);
+    }
     match /authors/{id} {
       allow read: if true;
-      allow create: if hasPerm('authors.create') || isAdmin();
-      allow update: if hasPerm('authors.edit') || isAdmin();
+      allow create: if (hasPerm('authors.create') || isAdmin())
+        && noAuthorPrivateFields(request.resource.data);
+      allow update: if (hasPerm('authors.edit') || isAdmin())
+        && noAuthorPrivateFields(request.resource.data);
       allow delete: if hasPerm('authors.delete') || isDev();
     }
     // بيانات المؤلف الخاصة (linkedEmail) — تُجهَّز للترحيل، غير عامة أبداً
@@ -211,9 +216,8 @@ service cloud.firestore {
     }
 
     // كوبونات: منع تعداد/تخمين الرموز للعميل؛ التحقق يتم خادمياً داخل الجسر.
-    // تنبيه قبل النشر: account-hub.js:848 وsubscriptions-view.js:953 في المتجر
-    // يستخدمان getDoc مباشرة حالياً؛ يلزم تحويل معاينة الكوبون لنقطة جسر
-    // محدودة المعدل قبل نشر allow get أدناه حتى لا تنقطع معاينة الكوبون بالمتجر.
+    // المتجر يستخدم POST /coupons/preview وGET /coupons/auto عند الجسر
+    // (2026-12-20)؛ لا قراءة coupons مباشرة من المتصفح بعد الآن.
     match /coupons/{code} {
       allow get: if hasPerm('coupons.view') || isAdmin();
       allow list: if hasPerm('coupons.view') || isAdmin();

@@ -1478,6 +1478,12 @@ export default {
         const bpRes = await handleBooksPrivateRoute(request, env, projectId, pathname, corsHeaders);
         if (bpRes) return bpRes;
       }
+      if (pathname === "/admin/authors-private" ||
+          pathname.startsWith("/admin/authors-private/") ||
+          pathname === "/authors/me") {
+        const apRes = await handleAuthorsPrivateRoute(request, env, projectId, pathname, corsHeaders);
+        if (apRes) return apRes;
+      }
 
       // تحديث قسري للكتالوج وفهرس القارئ من Firestore: مطور فقط، يُستدعى
       // من الكنترول بعد نشر/تعديل كتاب فلا ننتظر TTL ولا نقرأ Firestore دورياً.
@@ -2151,6 +2157,12 @@ export default {
        *     يُحسبون هنا من Firestore. الكتابة بحساب خدمة إن وُجد سره،
        *     وإلا بتوكن العميل (ومنع التجاوز المباشر يحتاج قواعد Firestore).
        * =================================================================== */
+      if (pathname === "/coupons/auto" && request.method === "GET") {
+        return handleAutoCoupons(request, env, projectId, corsHeaders);
+      }
+      if (pathname === "/coupons/preview" && request.method === "POST") {
+        return handleCouponPreview(request, env, projectId, corsHeaders);
+      }
       if (pathname === "/orders/create" && request.method === "POST") {
         const user = await requireFirebaseUser(request, projectId);
         if (!user) {
@@ -5023,6 +5035,208 @@ async function syncReaderIndexForBook(env, projectId, saToken, bookId, priv) {
   } catch (_) { /* التحديث التالي للكتالوج يعيد بناء الفهرس */ }
 }
 
+
+/* ============================================================================
+ * authors_private: linkedEmail خارج وثيقة المؤلف العامة
+ * الوثيقة العامة تحمل فقط isVerified صريحاً وhasLinkedEmail منطقياً؛ قيمة
+ * البريد في authors_private/{id} بحساب الخدمة/صلاحيات authors.*. الترحيل
+ * idempotent وقابل للعكس (القيمة محفوظة في الخاص، وسكربت/نقطة migrate
+ * تستطيع إعادة كتابتها للعام عند الحاجة عبر restore في الكنترول/الجسر).
+ * لا يُمنح توثيق جديد: isVerified الصريح = القيمة الحالية === true فقط.
+ * ========================================================================== */
+const AUTHORS_PRIVATE_MIGRATE_PER_REFRESH = 50;
+function authorNeedsPrivateMigration(author, privateDoc = null) {
+  if (!author?.id) return false;
+  const legacy = String(author.linkedEmail || "").trim();
+  const has = authorHasLinkedEmail(author, privateDoc);
+  return Boolean(legacy) ||
+    typeof author.isVerified !== "boolean" ||
+    author.hasLinkedEmail !== has;
+}
+async function migrateAuthorPrivateFields(env, projectId, opts = {}) {
+  const authors = Array.isArray(opts.authors) ? opts.authors : [];
+  const privateById = opts.privateById instanceof Map ? opts.privateById : new Map();
+  const saToken = opts.saToken || null;
+  const limit = Math.max(0, Number(opts.limit ?? AUTHORS_PRIVATE_MIGRATE_PER_REFRESH) || 0);
+  const counts = { configured: Boolean(saToken), scanned: authors.length,
+    candidates: 0, migrated: 0, privateWritten: 0, fieldsDeleted: 0,
+    failed: 0, remaining: 0 };
+  if (!saToken) return counts;
+  const candidates = authors.filter((a) =>
+    authorNeedsPrivateMigration(a, privateById.get(a.id)));
+  counts.candidates = candidates.length;
+  const batch = candidates.slice(0, limit);
+  let next = 0;
+  async function worker() {
+    while (next < batch.length) {
+      const author = batch[next++];
+      try {
+        if (!isSafeBookId(author.id)) { counts.failed++; continue; }
+        const priv = privateById.get(author.id) || null;
+        const legacy = String(author.linkedEmail || "").trim().toLowerCase();
+        const existing = String(priv?.linkedEmail || "").trim().toLowerCase();
+        // قيمة خاصة قائمة لا تُستبدل بقيمة عامة قديمة؛ عند غيابها تُنسخ القديمة
+        const linkedEmail = existing || legacy;
+        const patch = { linkedEmail, updatedAt: new Date().toISOString() };
+        const okPrivate = await patchFirestoreDoc(
+          `authors_private/${encodeURIComponent(author.id)}`, patch, saToken, projectId);
+        if (!okPrivate) { counts.failed++; continue; }
+        counts.privateWritten++;
+        privateById.set(author.id, { ...(priv || {}), ...patch, id: author.id });
+        const explicitVerified = author.isVerified === true;
+        const hasLinkedEmail = linkedEmail !== "";
+        const okPublic = await patchFirestoreDoc(
+          `authors/${encodeURIComponent(author.id)}`,
+          { isVerified: explicitVerified, hasLinkedEmail,
+            updatedAt: new Date().toISOString() }, saToken, projectId);
+        if (!okPublic) { counts.failed++; continue; }
+        if (Object.prototype.hasOwnProperty.call(author, "linkedEmail")) {
+          const okDelete = await deleteFirestoreFields(
+            `authors/${encodeURIComponent(author.id)}`, ["linkedEmail"],
+            saToken, projectId);
+          if (!okDelete) { counts.failed++; continue; }
+          counts.fieldsDeleted++;
+          delete author.linkedEmail;
+        }
+        author.isVerified = explicitVerified;
+        author.hasLinkedEmail = hasLinkedEmail;
+        counts.migrated++;
+      } catch (_) { counts.failed++; }
+    }
+  }
+  await Promise.all(Array.from(
+    { length: Math.min(5, batch.length) }, () => worker()));
+  counts.remaining = counts.candidates - counts.migrated;
+  return counts;
+}
+
+/* نقاط authors_private:
+ * GET  /admin/authors-private         authors.view|authors.link_account|admin|dev (خريطة id->linkedEmail للكنترول)
+ * POST /admin/authors-private         authors.link_account|admin|dev {authorId, linkedEmail, isVerified?}
+ * POST /admin/authors-private/migrate admin|dev (أعداد فقط)
+ * POST /admin/authors-private/restore admin|dev (عكس الترحيل: إعادة linkedEmail للعام من الخاص)
+ * GET  /authors/me                    مستخدم موثّق: مؤلفه المرتبط ببريده فقط */
+async function handleAuthorsPrivateRoute(request, env, projectId, pathname, corsHeaders) {
+  const noStore = { ...corsHeaders, "Cache-Control": "no-store" };
+  const isMe = pathname === "/authors/me" && request.method === "GET";
+  const isList = pathname === "/admin/authors-private" && request.method === "GET";
+  const isSave = pathname === "/admin/authors-private" && request.method === "POST";
+  const isMigrate = pathname === "/admin/authors-private/migrate" && request.method === "POST";
+  const isRestore = pathname === "/admin/authors-private/restore" && request.method === "POST";
+  if (!isMe && !isList && !isSave && !isMigrate && !isRestore) {
+    return jsonResponse({ ok: false, code: "METHOD_NOT_ALLOWED",
+      message: "طريقة غير مدعومة لهذا المسار." }, 405, noStore);
+  }
+  const user = await requireFirebaseUser(request, projectId);
+  if (!user) return jsonResponse({ ok: false, code: "UNAUTHORIZED",
+    message: "يرجى تسجيل الدخول أولاً." }, 401, noStore);
+  if (isMe) {
+    const retry = publicRateLimit("authors-me", request, 30, 60000) ||
+      slidingRateCheck(publicRateHits, `authors-me-uid:${user.uid}`, 30, 60000, LRU_RATE_MAX);
+    if (retry) return rateLimitResponse(noStore, retry);
+  } else {
+    const roleInfo = await resolveUserRole(user, projectId);
+    const isAdminDev = Boolean(roleInfo.isDeveloper || roleInfo.isAdmin);
+    const allowed = (isMigrate || isRestore) ? isAdminDev
+      : isSave ? isAdminDev || hasPermission(roleInfo, "authors.link_account")
+      : isAdminDev || hasPermission(roleInfo, "authors.view") ||
+        hasPermission(roleInfo, "authors.link_account");
+    if (!allowed) return jsonResponse({ ok: false, code: "FORBIDDEN",
+      message: "ليست لديك صلاحية بيانات المؤلفين الخاصة لهذا الإجراء." }, 403, noStore);
+  }
+  if (firestoreQuotaOpen()) return jsonResponse({ ok: false, code: "FIRESTORE_QUOTA",
+    message: "حصة Firestore مستنفدة مؤقتاً؛ أعد المحاولة بعد قليل." }, 503, noStore);
+  const saToken = await getServiceAccountToken(env).catch(() => null);
+  if (!saToken) return jsonResponse({ ok: false, code: "SERVICE_ACCOUNT_REQUIRED",
+    message: "بيانات المؤلفين الخاصة تحتاج حساب خدمة Firebase مهيأً في الجسر." }, 503, noStore);
+
+  if (isMe) {
+    const [authors, privateDocs] = await Promise.all([
+      listFirestoreCollection("authors", projectId, saToken),
+      listFirestoreCollection("authors_private", projectId, saToken).catch(() => [])
+    ]);
+    const privateById = new Map(privateDocs.filter((d) => d.id).map((d) => [d.id, d]));
+    const email = String(user.email || "").trim().toLowerCase();
+    const author = authors.find((a) =>
+      String(privateById.get(a.id)?.linkedEmail || a.linkedEmail || "")
+        .trim().toLowerCase() === email && email) || null;
+    if (!author) return jsonResponse({ ok: true, author: null }, 200, noStore);
+    const priv = privateById.get(author.id) || null;
+    return jsonResponse({ ok: true, author: {
+      id: author.id, name: String(author.name || ""),
+      isVerified: isStrictlyVerifiedAuthor(author, priv),
+      hasLinkedEmail: authorHasLinkedEmail(author, priv)
+    } }, 200, noStore);
+  }
+  if (isList) {
+    const privateDocs = await listFirestoreCollection(
+      "authors_private", projectId, saToken).catch(() => []);
+    const emails = {};
+    for (const d of privateDocs) {
+      const e = String(d.linkedEmail || "").trim().toLowerCase();
+      if (d.id && e) emails[d.id] = e;
+    }
+    return jsonResponse({ ok: true, emails }, 200, noStore);
+  }
+  if (isSave) {
+    const body = await request.json().catch(() => ({}));
+    const authorId = String(body.authorId || body.id || "").trim();
+    if (!isSafeBookId(authorId)) return jsonResponse({ ok: false,
+      code: "AUTHOR_ID_INVALID", message: "معرّف المؤلف غير صالح." }, 400, noStore);
+    const linkedEmail = String(body.linkedEmail || "").trim().toLowerCase();
+    if (linkedEmail && (linkedEmail.length > 254 ||
+        !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(linkedEmail))) {
+      return jsonResponse({ ok: false, code: "AUTHOR_EMAIL_INVALID",
+        message: "بريد المؤلف غير صالح." }, 400, noStore);
+    }
+    const okPrivate = await patchFirestoreDoc(
+      `authors_private/${encodeURIComponent(authorId)}`,
+      { linkedEmail, updatedAt: new Date().toISOString() }, saToken, projectId);
+    if (!okPrivate) return jsonResponse({ ok: false,
+      code: "AUTHORS_PRIVATE_WRITE_FAILED",
+      message: "تعذر حفظ بريد المؤلف الخاص." }, 502, noStore);
+    const publicPatch = { hasLinkedEmail: linkedEmail !== "",
+      updatedAt: new Date().toISOString() };
+    if (typeof body.isVerified === "boolean") publicPatch.isVerified = body.isVerified;
+    await patchFirestoreDoc(`authors/${encodeURIComponent(authorId)}`,
+      publicPatch, saToken, projectId).catch(() => false);
+    await deleteFirestoreFields(`authors/${encodeURIComponent(authorId)}`,
+      ["linkedEmail"], saToken, projectId).catch(() => false);
+    await writeAuditLog(env, projectId, user, "authors_private.update",
+      { authorId, hasLinkedEmail: linkedEmail !== "" }).catch(() => {});
+    return jsonResponse({ ok: true, authorId,
+      hasLinkedEmail: linkedEmail !== "" }, 200, noStore);
+  }
+  const [authors, privateDocs] = await Promise.all([
+    listFirestoreCollection("authors", projectId, saToken),
+    listFirestoreCollection("authors_private", projectId, saToken).catch(() => [])
+  ]);
+  const privateById = new Map(privateDocs.filter((d) => d.id).map((d) => [d.id, d]));
+  if (isRestore) {
+    let restored = 0, failed = 0;
+    for (const a of authors) {
+      const e = String(privateById.get(a.id)?.linkedEmail || "").trim().toLowerCase();
+      if (!e || !isSafeBookId(a.id)) continue;
+      const ok = await patchFirestoreDoc(`authors/${encodeURIComponent(a.id)}`,
+        { linkedEmail: e, updatedAt: new Date().toISOString() },
+        saToken, projectId).catch(() => false);
+      if (ok) restored++; else failed++;
+    }
+    await writeAuditLog(env, projectId, user, "authors_private.restore",
+      { restored, failed }).catch(() => {});
+    return jsonResponse({ ok: true, restored, failed }, 200, noStore);
+  }
+  const counts = await migrateAuthorPrivateFields(env, projectId,
+    { authors, privateById, saToken, limit: 2000 });
+  await writeAuditLog(env, projectId, user, "authors_private.migrate",
+    { candidates: counts.candidates, migrated: counts.migrated,
+      failed: counts.failed, remaining: counts.remaining }).catch(() => {});
+  return jsonResponse({ ok: true, scanned: counts.scanned,
+    candidates: counts.candidates, migrated: counts.migrated,
+    privateWritten: counts.privateWritten, fieldsDeleted: counts.fieldsDeleted,
+    failed: counts.failed, remaining: counts.remaining }, 200, noStore);
+}
+
 /* نقاط الكنترول لبيانات الكتاب الخاصة. الصلاحيات:
  *   POST   /admin/books-private          books.create|books.edit|admin|dev
  *   GET    /admin/books-private/{id}     books.view|books.edit|admin|dev
@@ -5918,12 +6132,19 @@ async function readPreviewSettings(env) {
 // شارة التوثيق الصارمة: isVerified===true من الكنترول وبريد مرتبط معاً.
 // أي شرط ناقص = لا شارة أبداً. hasLinkedEmail علم منطقي يثبت وجود البريد
 // للواجهات دون كشف قيمته أبداً في الكتالوج العام.
-function isStrictlyVerifiedAuthor(author) {
+function isStrictlyVerifiedAuthor(author, privateDoc = null) {
   return Boolean(
     author &&
     author.isVerified === true &&
-    String(author.linkedEmail || "").trim() !== ""
+    (String(author.linkedEmail || "").trim() !== "" ||
+     String(privateDoc?.linkedEmail || "").trim() !== "" ||
+     author.hasLinkedEmail === true)
   );
+}
+function authorHasLinkedEmail(author, privateDoc = null) {
+  return String(author?.linkedEmail || "").trim() !== "" ||
+    String(privateDoc?.linkedEmail || "").trim() !== "" ||
+    author?.hasLinkedEmail === true;
 }
 
 // كاش كتالوج قديم قد يحمل توثيق OR؛ يُعاد اشتقاقه صارماً عند كل قراءة:
@@ -6079,6 +6300,7 @@ async function refreshPublicCatalog(env, projectId, storeOrigin) {
       books = await listFirestoreCollection("books", projectId, null);
     }
     let privateById = new Map();
+    let authorPrivateById = new Map();
     let existingIdx = {};
     if (books.length) {
       const [privateDocs, idx] = await Promise.all([
@@ -6094,12 +6316,26 @@ async function refreshPublicCatalog(env, projectId, storeOrigin) {
         // ترحيل تلقائي محدود العدد لكل تحديث؛ فشله لا يفشل الكتالوج
         await migrateBookPrivateFields(env, projectId,
           { books, privateById, saToken }).catch(() => null);
+        const authorPrivateDocs = await listFirestoreCollection(
+          "authors_private", projectId, saToken).catch(() => []);
+        authorPrivateById = new Map(
+          authorPrivateDocs.filter((d) => d.id).map((d) => [d.id, d]));
+        await migrateAuthorPrivateFields(env, projectId,
+          { authors, privateById: authorPrivateById, saToken }).catch(() => null);
       }
+    }
+    if (saToken && authors.length && !authorPrivateById.size) {
+      const authorPrivateDocs = await listFirestoreCollection(
+        "authors_private", projectId, saToken).catch(() => []);
+      authorPrivateById = new Map(
+        authorPrivateDocs.filter((d) => d.id).map((d) => [d.id, d]));
+      await migrateAuthorPrivateFields(env, projectId,
+        { authors, privateById: authorPrivateById, saToken }).catch(() => null);
     }
     const authorMeta = new Map(authors.filter((a) => a.published !== false && a.hidden !== true).map((a) => [a.id, {
       name: cleanText(a.name || ""),
-      verified: isStrictlyVerifiedAuthor(a),
-      hasLinkedEmail: String(a.linkedEmail || "").trim() !== "",
+      verified: isStrictlyVerifiedAuthor(a, authorPrivateById.get(a.id)),
+      hasLinkedEmail: authorHasLinkedEmail(a, authorPrivateById.get(a.id)),
       url: `${storeOrigin}/?p=author&id=${encodeURIComponent(a.id)}`,
       bio: cleanText(a.bio || "").slice(0, 600),
       avatarUrl: safeHttpUrl(a.avatarUrl || a.avatar || ""),
@@ -6849,6 +7085,79 @@ function couponPerCustomerLimit(coupon) {
 
 function couponRedemptionSlotId(code, uid, slot) {
   return slot <= 1 ? `${code}_${uid}` : `${code}_${uid}_${slot}`;
+}
+
+
+/* معاينة كوبون خادمية محدودة المعدل: بديل قراءة coupons المباشرة من
+ * المتجر حتى تُغلق القواعد على تعداد الرموز. مستخدم موثّق فقط،
+ * 10/دقيقة لكل IP وحساب، رمز غير موجود = رسالة عامة واحدة، والرد
+ * حقول عرض فقط (لا usedCount التفصيلي beyond اللازم لرسالة الاستنفاد
+ * ولا أي حقل إداري آخر). الحسم النهائي يبقى validateCoupon عند الطلب. */
+
+function publicCoupon(code, coupon) {
+  const idList = (v) => (Array.isArray(v) ? v : [])
+    .map((x) => String(x || "").trim()).filter(Boolean).slice(0, 200);
+  return {
+    code: String(code || coupon?.code || ""),
+    type: coupon?.type === "percent" ? "percent" : "fixed",
+    value: Math.max(0, Number(coupon?.value) || 0),
+    maxDiscount: Math.max(0, Number(coupon?.maxDiscount) || 0),
+    minOrder: Math.max(0, Number(coupon?.minOrder) || 0),
+    scope: String(coupon?.scope || "all"),
+    targetBookIds: idList(coupon?.targetBookIds),
+    categoryIds: idList(coupon?.categoryIds),
+    branchIds: idList(coupon?.branchIds),
+    currency: currencyCodeClean(coupon?.currency || ""),
+    active: coupon?.active !== false,
+    startsAt: coupon?.startsAt ? String(coupon.startsAt) : "",
+    expiresAt: coupon?.expiresAt ? String(coupon.expiresAt) : "",
+    maxUses: Math.max(0, Number(coupon?.maxUses || coupon?.usageLimit || 0)),
+    usedCount: Math.max(0, Number(coupon?.usedCount || 0))
+  };
+}
+/* كوبونات autoApply المعلنة فقط، مقنّنة الحقول ومحدودة المعدل؛
+ * لا سرد لبقية الكوبونات ولا حقول إدارية. */
+async function handleAutoCoupons(request, env, projectId, corsHeaders) {
+  const retry = publicRateLimit("coupons-auto", request, 60, 60000);
+  if (retry) return rateLimitResponse(corsHeaders, retry);
+  const saToken = await getServiceAccountToken(env).catch(() => null);
+  if (!saToken || firestoreQuotaOpen()) {
+    return jsonResponse({ ok: true, coupons: [] }, 200,
+      { ...corsHeaders, "Cache-Control": "public, max-age=60" });
+  }
+  const docs = await listFirestoreCollection("coupons", projectId, saToken)
+    .catch(() => []);
+  const coupons = docs
+    .filter((c) => c.autoApply === true && c.active !== false)
+    .slice(0, 20)
+    .map((c) => publicCoupon(c.id, c));
+  return jsonResponse({ ok: true, coupons }, 200,
+    { ...corsHeaders, "Cache-Control": "public, max-age=60" });
+}
+
+async function handleCouponPreview(request, env, projectId, corsHeaders) {
+  const noStore = { ...corsHeaders, "Cache-Control": "no-store" };
+  const user = await requireFirebaseUser(request, projectId);
+  if (!user) return jsonResponse({ ok: false, code: "ACCOUNT_REQUIRED",
+    message: "سجّل دخولك بحساب وبريد موثّق أولاً." }, 401, noStore);
+  const retry = publicRateLimit("coupon-preview", request, 10, 60000) ||
+    slidingRateCheck(publicRateHits, `coupon-preview-uid:${user.uid}`, 10, 60000, LRU_RATE_MAX);
+  if (retry) return rateLimitResponse(noStore, retry,
+    "محاولات كثيرة للتحقق من الكوبونات؛ انتظر قليلاً ثم حاول مجدداً.");
+  const body = await request.json().catch(() => ({}));
+  const code = String(body.code || body.couponCode || "").trim().toUpperCase()
+    .replace(/[^A-Z0-9_-]/g, "").slice(0, 64);
+  if (!code) return jsonResponse({ ok: false, code: "COUPON_INVALID",
+    message: "رمز الكوبون غير صحيح." }, 400, noStore);
+  if (firestoreQuotaOpen()) return jsonResponse({ ok: false,
+    code: "FIRESTORE_QUOTA",
+    message: "تعذر التحقق من الكوبون حالياً؛ حاول بعد قليل." }, 503, noStore);
+  const readToken = (await getServiceAccountToken(env).catch(() => null)) || user.token;
+  const coupon = await fetchFirestoreDoc(
+    `coupons/${encodeURIComponent(code)}`, readToken, projectId).catch(() => null);
+  if (!coupon) return jsonResponse({ ok: false, code: "COUPON_INVALID",
+    message: "رمز الكوبون غير صحيح." }, 400, noStore);
+  return jsonResponse({ ok: true, coupon: publicCoupon(code, coupon) }, 200, noStore);
 }
 
 async function validateCoupon(env, projectId, user, code, subtotal, items, scope, orderCurrency = "EGP", currencySymbol = "ج.م") {

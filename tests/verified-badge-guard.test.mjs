@@ -15,8 +15,9 @@ test("guard: no OR verification in bridge catalog or quotes", () => {
 });
 
 test("guard: strict helper and catalog emit both flags without the email value", () => {
-  assert.match(src, /author\.isVerified === true &&\s*String\(author\.linkedEmail \|\| ""\)\.trim\(\) !== ""/);
-  assert.match(src, /verified: isStrictlyVerifiedAuthor\(a\),/);
+  assert.match(src, /author\.isVerified === true &&\s*\(String\(author\.linkedEmail \|\| ""\)\.trim\(\) !== "" \|\|/);
+  assert.match(src, /author\.hasLinkedEmail === true\)/);
+  assert.match(src, /verified: isStrictlyVerifiedAuthor\(a, authorPrivateById\.get\(a\.id\)\),/);
   assert.match(src, /authorHasLinkedEmail: am \? am\.hasLinkedEmail : false/);
   assert.match(src, /hasLinkedEmail: a\.hasLinkedEmail,/);
   // البريد نفسه لا يدخل قائمة المؤلفين العامة
