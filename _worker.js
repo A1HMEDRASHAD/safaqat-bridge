@@ -7036,10 +7036,12 @@ function shippingConfig(env) {
  * - price أساس الشحنة، perItem لكل قطعة إضافية بعد الأولى، perKg لكل
  *   كيلوغرام من وزن الكتالوج المسجل (غياب الوزن مع perKg = رفض صريح
  *   لا تخمين)، freeAbove: مجاني عند بلوغ المجموع بعد الخصم الحد.
- * - إنفاذ الطلب: عند إرسال عنوان شحن (country/region/city) أو تفعيل
- *   requireZone أو وجود منطقة مضبوطة مفعلة واحدة على الأقل. قبل ذلك
- *   يبقى الرسم الثابت القديم (عملة/بيئة) كما هو حتى لا ينقطع البيع
- *   أثناء إدخال الأسعار، ويُوسم الطلب shippingStatus بصراحة.
+ * - أمر أحمد (2026-12-20): المناطق للسعر فقط لا قيد على الطلب. العميل
+ *   يطلب من أي منطقة في العالم حتى لو غير مضبوطة/ممنوعة/مخفية؛ عندها
+ *   يمر الطلب بسعر شحن «يُؤكَّد لاحقاً» (amount=null، بلا مبلغ مختلق ولا
+ *   مجاني مدّعى) ويُوسم shippingStatus=price_to_confirm. requireZone
+ *   إعداد تاريخي لا يمنع طلباً أبداً. إخفاء الميزة يوقف التسعير بالمناطق
+ *   ويبقى الرسم الثابت القديم كما هو.
  * ========================================================================== */
 const SHIPPING_R2_KEY = "private/settings/shipping.json";
 const ARAB_COUNTRIES = [
@@ -7381,29 +7383,29 @@ function computeShippingQuote(doc, rawAddr, { subtotal = 0, qty = 1, weightKg = 
   const m = matchShippingZone(doc, rawAddr);
   const place = [rawAddr?.city, rawAddr?.region || rawAddr?.governorate,
     countryNameOf(m.addr.country) || rawAddr?.country].filter(Boolean).join(" — ");
-  if (m.status === "blocked") {
-    return { ok: false, status: 422, code: "SHIPPING_ZONE_BLOCKED", zone: publicShippingZone(m.zone),
-      message: `الشحن إلى «${place || m.zone.name}» ممنوع حالياً بقرار الإدارة؛ تواصل مع الدار لبديل.` };
-  }
   if (m.status !== "ok") {
-    return { ok: false, status: 422,
-      code: m.status === "not_found" ? "SHIPPING_ZONE_NOT_FOUND" : "SHIPPING_NOT_CONFIGURED",
+    // سعر فقط لا قيد: الطلب يمر من أي منطقة، والسعر يُؤكَّد مع العميل لاحقاً
+    const code = m.status === "blocked" ? "SHIPPING_ZONE_BLOCKED"
+      : m.status === "not_found" ? "SHIPPING_ZONE_NOT_FOUND" : "SHIPPING_NOT_CONFIGURED";
+    return { ok: true, priced: false, orderable: true, amount: null, free: false, code,
       zone: m.zone ? publicShippingZone(m.zone) : null,
-      message: m.status === "not_found"
-        ? `لا توجد منطقة شحن مسجلة لعنوانك (${place || "غير محدد"})؛ تحقق من البلد والمحافظة والمدينة أو تواصل مع الدار.`
-        : `سعر الشحن إلى «${place || m.zone?.name || ""}» لم يُضبط بعد من الإدارة؛ لا يمكن إتمام الطلب بسعر مختلق، تواصل مع الدار أو جرّب لاحقاً.` };
+      etaDaysMin: null, etaDaysMax: null, qty: Math.max(1, Math.floor(Number(qty) || 1)),
+      weightKg: weightKg === null || weightKg === undefined ? null : money(weightKg),
+      message: `يمكنك إتمام الطلب إلى «${place || m.zone?.name || "منطقتك"}»؛ سعر الشحن غير مضبوط لهذه المنطقة بعد وسيُؤكَّد معك من الدار قبل الشحن.` };
   }
   const z = m.zone;
   const q = Math.max(1, Math.floor(Number(qty) || 1));
   if (Number(z.perKg || 0) > 0 && (weightKg === null || weightKg === undefined || !Number.isFinite(Number(weightKg)))) {
-    return { ok: false, status: 422, code: "SHIPPING_WEIGHT_UNKNOWN", zone: publicShippingZone(z),
-      message: "سعر شحن هذه المنطقة بالوزن، ووزن أحد العناصر غير مسجل في الكتالوج؛ تواصل مع الدار لإتمام الطلب." };
+    return { ok: true, priced: false, orderable: true, amount: null, free: false,
+      code: "SHIPPING_WEIGHT_UNKNOWN", zone: publicShippingZone(z),
+      etaDaysMin: z.etaDaysMin, etaDaysMax: z.etaDaysMax, qty: q, weightKg: null,
+      message: "يمكنك إتمام الطلب؛ سعر شحن هذه المنطقة بالوزن وسيُؤكَّد معك من الدار قبل الشحن." };
   }
   const free = z.freeAbove !== null && z.freeAbove !== undefined && Number(subtotal) >= Number(z.freeAbove);
   const amount = free ? 0 : money(Number(z.price || 0) +
     Number(z.perItem || 0) * Math.max(0, q - 1) +
     Number(z.perKg || 0) * Math.max(0, Number(weightKg) || 0));
-  return { ok: true, amount, free, zone: publicShippingZone(z), specificity: m.specificity,
+  return { ok: true, priced: true, orderable: true, amount, free, zone: publicShippingZone(z), specificity: m.specificity,
     etaDaysMin: z.etaDaysMin, etaDaysMax: z.etaDaysMax, qty: q,
     weightKg: weightKg === null || weightKg === undefined ? null : money(weightKg),
     message: free ? "شحن مجاني لبلوغ طلبك حد الشحن المجاني لهذه المنطقة." : "" };
@@ -7544,8 +7546,10 @@ async function handleShippingRoute(request, env, projectId, url, pathname, corsH
     );
   }
   if (pathname === "/shipping/quote" && method === "POST") {
-    if (!zonesOn) return jsonResponse({ ok: false, code: "FEATURE_DISABLED",
-      message: "مناطق الشحن موقوفة من الإدارة." }, 403, corsHeaders);
+    if (!zonesOn) return jsonResponse({ ok: true, priced: false, orderable: true,
+      shipping: null, amount: null, free: false, code: "FEATURE_DISABLED", zone: null,
+      message: "يمكنك إتمام الطلب من أي منطقة؛ سعر الشحن يُؤكَّد معك من الدار قبل الشحن." },
+      200, { ...corsHeaders, "Cache-Control": "no-store" });
     const ip = request.headers.get("CF-Connecting-IP") || request.headers.get("X-Forwarded-For") || "anon";
     if (shippingQuoteRateLimit(ip)) return jsonResponse({ ok: false, code: "RATE_LIMITED",
       message: "طلبات تسعيرة كثيرة؛ انتظر دقيقة." }, 429, corsHeaders);
@@ -7563,9 +7567,11 @@ async function handleShippingRoute(request, env, projectId, url, pathname, corsH
       { country: body.country, region: body.region || body.governorate, city: body.city },
       { subtotal: resolved.subtotal, qty: resolved.qty, weightKg: resolved.weightKg });
     if (!quote.ok) return jsonResponse({ ...quote, currency }, quote.status || 422, corsHeaders);
-    return jsonResponse({ ok: true, shipping: quote.amount, amount: quote.amount, free: quote.free,
+    return jsonResponse({ ok: true, priced: quote.priced !== false, orderable: true,
+      code: quote.code || "", shipping: quote.amount, amount: quote.amount, free: quote.free,
       zone: quote.zone, etaDaysMin: quote.etaDaysMin, etaDaysMax: quote.etaDaysMax,
-      subtotal: resolved.subtotal, total: money(resolved.subtotal + quote.amount),
+      subtotal: resolved.subtotal,
+      total: quote.amount === null ? resolved.subtotal : money(resolved.subtotal + quote.amount),
       qty: resolved.qty, weightKg: quote.weightKg, currency,
       currencySymbol: currencyCfg.baseSymbol, message: quote.message },
       200, { ...corsHeaders, "Cache-Control": "no-store" });
@@ -7860,8 +7866,9 @@ async function createBookOrder(env, projectId, user, body, idempotencyKey) {
   const couponInfo = await validateCoupon(env, projectId, user, couponPick.code, subtotal, items, "books",
     currencyCfg.baseCurrency, currencyCfg.baseSymbol);
   if (!couponInfo.ok) return couponInfo;
-  /* الشحن: مناطق خادمية عند إرسال عنوان أو requireZone أو تفعيل منطقة
-   * مضبوطة؛ وإلا الرسم الثابت القديم موسوماً بصراحة. مبلغ العميل يُتجاهل. */
+  /* الشحن للسعر فقط (أمر أحمد): منطقة مضبوطة مفعلة = سعرها؛ غيرها يمر
+   * الطلب من أي مكان بسعر يُؤكَّد لاحقاً. إخفاء الميزة = الرسم الثابت القديم.
+   * مبلغ العميل يُتجاهل دائماً. */
   const shipAddrIn = (body.shippingAddress && typeof body.shippingAddress === "object")
     ? body.shippingAddress : customer;
   const shipAddr = {
@@ -7871,10 +7878,8 @@ async function createBookOrder(env, projectId, user, body, idempotencyKey) {
   };
   const shipFlags = await getFeatureFlags(projectId, user.token, false, env);
   const shipDoc = await readShippingDoc(env, projectId, user.token);
-  const zonesActive = flagOn(shipFlags, "store.shipping_zones") &&
-    (shipDoc.requireZone === true || shippingSummary(shipDoc).enabled > 0 ||
-     Boolean(shipAddr.country || shipAddr.region || shipAddr.city));
-  let shipping, shippingZone = null, shippingStatus;
+  const zonesActive = flagOn(shipFlags, "store.shipping_zones");
+  let shipping, shippingZone = null, shippingStatus, shippingPriced = true;
   if (zonesActive) {
     const qtyTotal = items.reduce((n, i) => n + i.qty, 0);
     const weightKnown = items.every((i) => i.weightKg !== null && i.weightKg !== undefined);
@@ -7882,8 +7887,18 @@ async function createBookOrder(env, projectId, user, body, idempotencyKey) {
       subtotal: money(Math.max(0, subtotal - couponInfo.discount)), qty: qtyTotal,
       weightKg: weightKnown ? money(items.reduce((n, i) => n + i.weightKg * i.qty, 0)) : null });
     if (!quote.ok) return { ok: false, status: quote.status || 422, code: quote.code, message: quote.message };
-    shipping = quote.amount; shippingZone = quote.zone;
-    shippingStatus = quote.free ? "free_above_threshold" : "zone_priced";
+    shippingPriced = quote.priced !== false && quote.amount !== null;
+    const hasAddr = Boolean(shipAddr.country || shipAddr.region || shipAddr.city);
+    if (!shippingPriced && !hasAddr) {
+      // بلا عنوان أصلاً: الرسم الثابت القديم كما كان (توافق خلفي)
+      const legacy = resolvedShipping(currencyCfg);
+      shipping = legacy.flat; shippingZone = quote.zone; shippingPriced = legacy.configured;
+      shippingStatus = legacy.configured ? "legacy_flat" : "price_to_confirm";
+    } else {
+      shipping = shippingPriced ? quote.amount : 0; shippingZone = quote.zone;
+      shippingStatus = !shippingPriced ? "price_to_confirm"
+        : quote.free ? "free_above_threshold" : "zone_priced";
+    }
   } else {
     const legacy = resolvedShipping(currencyCfg);
     shipping = legacy.flat;
@@ -7901,7 +7916,7 @@ async function createBookOrder(env, projectId, user, body, idempotencyKey) {
     paymentMode: payMode.mode,
     paymentStatus: "unpaid",
     items, subtotal, discount: couponInfo.discount, shipping, shippingZone, shippingStatus,
-    shippingAddress: shipAddr,
+    shippingPriced, shippingAddress: shipAddr,
     couponCode: couponInfo.discount > 0 ? couponInfo.coupon.code : "",
     total, currency: currencyCfg.baseCurrency, currencySymbol: currencyCfg.baseSymbol,
     fxSnapshot: fxSnapshot(currencyCfg),
@@ -7924,7 +7939,7 @@ async function createBookOrder(env, projectId, user, body, idempotencyKey) {
   await writeAuditLog(env, projectId, user, "orders.create",
     { orderId, subtotal, discount: couponInfo.discount, shipping, total, couponCode: payload.couponCode }).catch(() => {});
   return { ok: true, orderId, orderNumber: payload.orderNumber, items, subtotal,
-    discount: couponInfo.discount, shipping, shippingZone, shippingStatus,
+    discount: couponInfo.discount, shipping, shippingZone, shippingStatus, shippingPriced,
     total, currency: payload.currency, couponCode: payload.couponCode };
 }
 

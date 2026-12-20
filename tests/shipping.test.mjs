@@ -134,7 +134,7 @@ test("بذرة: مصر 27 محافظة ومدنها وكل العرب، كلها
   assert.equal(zones.filter((z) => z.country === "DZ" && z.region).length, 58);
 });
 
-test("مطابقة أدق منطقة ثم priority، والممنوع يحجب، وغير المضبوط لا يسقط لمجاني", () => {
+test("مطابقة أدق منطقة ثم priority، والمناطق للسعر فقط: الممنوع/غير المضبوط يمر بلا سعر مختلق", () => {
   const base = __test.defaultShippingDoc();
   const set = (id, patch) => { Object.assign(base.zones.find((z) => z.id === id), patch); };
   const cairo = base.zones.find((z) => z.country === "EG" && z.region === "القاهرة" && !z.city);
@@ -151,13 +151,15 @@ test("مطابقة أدق منطقة ثم priority، والممنوع يحجب،
   assert.equal(q.amount, 0); assert.equal(q.free, true);
   set(nasr.id, { blocked: true });
   q = __test.computeShippingQuote(base, { country: "EG", region: "القاهرة", city: "مدينة نصر" }, { subtotal: 100, qty: 1 });
-  assert.equal(q.ok, false); assert.equal(q.code, "SHIPPING_ZONE_BLOCKED");
+  assert.equal(q.ok, true); assert.equal(q.priced, false); assert.equal(q.amount, null);
+  assert.equal(q.orderable, true); assert.equal(q.code, "SHIPPING_ZONE_BLOCKED");
   // بلد بلا ضبط: رسالة عربية لا صفر مجاني
   const fresh = __test.defaultShippingDoc();
   q = __test.computeShippingQuote(fresh, { country: "SA", region: "الرياض" }, { subtotal: 100, qty: 1 });
-  assert.equal(q.ok, false); assert.equal(q.code, "SHIPPING_NOT_CONFIGURED"); assert.match(q.message, /لم يُضبط/);
+  assert.equal(q.ok, true); assert.equal(q.priced, false); assert.equal(q.amount, null);
+  assert.equal(q.code, "SHIPPING_NOT_CONFIGURED"); assert.match(q.message, /إتمام الطلب/);
   q = __test.computeShippingQuote(fresh, { country: "FR", region: "باريس" }, { subtotal: 100, qty: 1 });
-  assert.equal(q.code, "SHIPPING_ZONE_NOT_FOUND");
+  assert.equal(q.ok, true); assert.equal(q.priced, false); assert.equal(q.code, "SHIPPING_ZONE_NOT_FOUND");
   // perKg بلا وزن مسجل = رفض لا تخمين
   set(nasr.id, { blocked: false, perKg: 10 });
   q = __test.computeShippingQuote(base, { country: "EG", region: "القاهرة", city: "مدينة نصر" }, { subtotal: 100, qty: 1, weightKg: null });
@@ -180,7 +182,8 @@ test("API: config عام بكل المناطق للبحث، quote يرفض غي�
   r = await call("/shipping/quote", { method: "POST", body: {
     country: "EG", region: "القاهرة", city: "مدينة نصر",
     items: [{ id: "b1", qty: 2 }], subtotal: 1, shipping: 0 } });
-  assert.equal(r.status, 422); assert.equal(r.data.code, "SHIPPING_NOT_CONFIGURED");
+  assert.equal(r.status, 200); assert.equal(r.data.priced, false); assert.equal(r.data.shipping, null);
+  assert.equal(r.data.orderable, true); assert.equal(r.data.code, "SHIPPING_NOT_CONFIGURED");
   // إدارة بلا توكن / بصلاحية عرض فقط
   r = await call("/admin/shipping"); assert.equal(r.status, 401);
   r = await call("/admin/shipping?q=مدينة%20نصر", { tok: staffShip });
@@ -234,12 +237,20 @@ test("API: config عام بكل المناطق للبحث، quote يرفض غي�
   assert.match(csv, /out of stock/); assert.match(csv, /EG:القاهرة:/);
 });
 
-test("طلب: عنوان بلا سعر مضبوط يُرفض، وبسعر مضبوط يدخل الإجمالي والفاتورة", async () => {
+test("طلب: عنوان بلا سعر مضبوط يمر بسعر يُؤكَّد لاحقاً، وبسعر مضبوط يدخل الإجمالي والفاتورة", async () => {
   const customer = { name: "عميل اختبار", phone: "01000000000", address: "شارع 1" };
   let r = await call("/orders/create", { method: "POST", tok: cust, body: {
     items: [{ bookId: "b1", qty: 1 }], customer, shipping: 0,
     shippingAddress: { country: "SA", region: "الرياض", city: "" } } });
-  assert.equal(r.status, 422); assert.equal(r.data.code, "SHIPPING_NOT_CONFIGURED");
+  assert.equal(r.status, 201, JSON.stringify(r.data));
+  assert.equal(r.data.shipping, 0); assert.equal(r.data.shippingPriced, false);
+  assert.equal(r.data.shippingStatus, "price_to_confirm"); assert.equal(r.data.total, 100);
+  // طلب من بلد خارج البذرة أصلاً يمر أيضاً
+  r = await call("/orders/create", { method: "POST", tok: cust, body: {
+    items: [{ bookId: "b1", qty: 1 }], customer, shipping: 999,
+    shippingAddress: { country: "فرنسا", region: "باريس", city: "باريس" } } });
+  assert.equal(r.status, 201, JSON.stringify(r.data));
+  assert.equal(r.data.shippingStatus, "price_to_confirm"); assert.equal(r.data.total, 100);
   r = await call("/orders/create", { method: "POST", tok: cust, body: {
     items: [{ bookId: "b1", qty: 2 }], customer, shipping: 0, total: 1,
     shippingAddress: { country: "EG", region: "القاهرة", city: "مدينة نصر" } } });
@@ -247,7 +258,7 @@ test("طلب: عنوان بلا سعر مضبوط يُرفض، وبسعر مضب
   assert.equal(r.data.shipping, 45); assert.equal(r.data.total, 245);
   assert.equal(r.data.shippingStatus, "zone_priced");
   assert.ok(r.data.shippingZone.id);
-  const stored = Object.values(db.orders)[0];
+  const stored = Object.values(db.orders).find((o) => o.shippingStatus === "zone_priced");
   assert.equal(stored.shipping, 45); assert.equal(stored.total, 245);
   const inv = __test.buildInvoiceData("order", r.data.orderId, stored, null, "cust@example.com");
   assert.equal(inv.shipping, 45); assert.equal(inv.total, 245);
