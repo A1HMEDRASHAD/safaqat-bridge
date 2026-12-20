@@ -1,7 +1,22 @@
-# جسر صفقات كتابية (safaqat-bridge) — v3.13
+# جسر صفقات كتابية (safaqat-bridge) — v3.15 (محلي / غير منشور)
+
+> **حالة الإصدار:** v3.15 (المرحلة 5) **محلي فقط — غير منشور على Cloudflare أو Firebase** بانتظار المراجعة والإذن بالنشر.
+> نشر مسودة `firestore.rules.draft` ينتظر تفعيل أحمد شخصياً للتحقق بخطوتين (2FA) لحساب الدار، وإتمام ترحيل `authors_private` ونقطة معاينة الكوبونات الخادمية قبل التبديل.
 
 Cloudflare Worker + R2 + Firebase Auth (RS256). لا أسرار في الكود؛ الأسرار
 تُضبط في بيئة Worker فقط (انظر «التهيئة المطلوبة»).
+
+### ملخص التطورات منذ v3.13
+- **v3.14:** R2 أولاً دائماً للكتالوج وفهرس القارئ والاقتباسات والإصدارات + قاطع حصة Firestore (429) + ترحيل `ebookKey`/`authorEmail` إلى `books_private` بحساب الخدمة فقط.
+- **v3.15 (المرحلة 5 — محلي/غير منشور):**
+  - **الأمان (5A):** حظر رفع HTML/JS/XML والملفات المتنكرة في `public/apk` مع `CSP: sandbox; default-src 'none'` و`Content-Disposition: attachment`، حجب `updatedBy`/`lastBackup.by`/`note` الداخلية عن الردود العامة، رفض `qty` غير الصحيح (`NaN`/0/سالب/عشري)، منع تجاوز حد `/ai/chat` بتدوير `sessionId`، منع تخزين JWT الخام في `safaqat_session` عند غياب R2، دعم `FIREBASE_SERVICE_ACCOUNT_JSON` في `saConfigured` لـ PayPal، تعميم فحص تغيّر الإجمالي على جميع العملات (لا EGP فقط)، تضييق `Access-Control-Allow-Credentials` وإتاحة `Idempotency-Key`، وحماية `private/subscriptions` و`private/subscription-cache`.
+  - **الاستقرار والسباقات (5B):** `hasEbook: false` في `CATALOG_SEED`، إبطال وتحديث كاش `books.json` عند تطبيق/التراجع عن العملة، إزالة تكرار `gemini-flash-lite-latest`، معاملات ذرية (`firestoreRunTransaction`) لمنع سباقات `maxUses` للكوبون وخصم المخزون (overselling) والتجربة المجانية المتعددة وتمديد PayPal المزدوج، قفل `sending` بـ TTL (5 دقائق) لـ FCM والتحديثات، بث مباشر اختياري وفحص `Content-Length` في `POST /upload`، استدعاء `noteFirestoreStatus` في دوال الكتابة والمعاملات، وحدود LRU لجميع الـ `Map` الداخلية.
+  - **القواعد (5C):** تقوية `firestore.rules.draft` فقط (لا نشر) — إغلاق تداخل `match /{sub=**}` تحت `users/{uid}` مع `notifications`/`devices`، تقييد `audit_logs` بالموظفين وهوية المرسل، مواءمة `accessories.published && active`، تقييد `userId == auth.uid` في `reviews`/`comments`/`support_tickets` (+ `messages`)، إغلاق تعداد `coupons`، إضافة `authors_private` وخطة ترحيل `linkedEmail` دون كسر شارات `isVerified`، ومواءمة `settings.shipping_view`/`settings.shipping` مع توافق `shipping.*`.
+  - **طبقة التوسع المجانية (5D):** `caches.default` + `ETag`/`304`/`stale-while-revalidate` مع عزل CORS وإبطال عند الكتابة لنقاط القراءة العامة و`/health`، مدخل كاش موحّد لـ `/app/update` و`/config/app`، إزالة `fresh=true` القسري حيث يضر، `singleFlight`، وحدود معدل على النقاط العامة.
+  - **تطبيق SAAD:** إشعارات التطبيق محصورة في `app.notify` فقط (الكنترول والجسر)، وعناوين الجسر موحّدة على `https://api.safaqatkitabiya.com`.
+
+### خطة التوسع المستقبلية المؤجلة (خدمات Cloudflare مدفوعة — غير مفعّلة)
+لم تُعدَّل `wrangler.toml` لتفعيل أي خدمة مدفوعة؛ عند بلوغ ذروات حركة كبرى لاحقاً تُدرس إضافة: **KV** (كاش موزّع عالمياً)، **Durable Objects** (أقفال ذرية وحدود معدل وقاطع دائرة موزع)، **Queues** (إشعارات جماعية وتطبيق العملة وتنظيف الأيتام على دفعات)، **Cron Triggers** (تحديث دوري لكاش R2)، و**Rate Limiting** الأصلي من Cloudflare.
 
 ## نقاط النهاية
 
@@ -354,7 +369,7 @@ unconfigured_zero` حتى لا ينقطع البيع أثناء إدخال ال�
   وبحالة صادقة `manual_sent` (أكّد الموظف) أو `manual_opened` (فُتح فقط)،
   مع نسخة التحديث في حساب العميل عند التأكيد. لا ربط ولا API جديد.
 
-### إشعارات تطبيق «صاد» FCM + تحديث التطبيق (v3.11)
+### إشعارات تطبيق SAAD FCM + تحديث التطبيق (v3.11)
 FCM HTTP v1 من سر بيئة Worker واحد `FIREBASE_SERVICE_ACCOUNT_JSON` (JSON حساب
 الخدمة كاملاً كما ينزله Firebase؛ لا قيمة له في الكود ولا تعود لأي واجهة).
 الصلاحية `app.notify` في الكتالوج، **للمطور أو بمنح صريح فقط — ليست من
@@ -471,8 +486,8 @@ FCM HTTP v1 من سر بيئة Worker واحد `FIREBASE_SERVICE_ACCOUNT_JSON` (
 (واختيارياً `www.` مثلهما)، ثم أرسل الخريطة في Search Console وBing.
 
 ## اختبارات
-`node --test tests/*.mjs` — تشمل bridge وshipping (بذرة/مطابقة/جماعي/طلب/SA) وapp-notifications (FCM/صلاحية app.notify/تحديث) وprovider-config وinternal-alerts
-وseo-bundle وcurrency (معاينة/تطبيق/تراجع/صلاحيات/PayPal بسعر الكنترول) وbooks-private (ترحيل/حذف حقول/كتالوج بلا تسريب/صلاحيات نقاط الكنترول)؛ محاكاة Firestore/R2/بريد/PayPal وJWT
+`node --test tests/*.mjs` — تشمل bridge وp0-security وphase5 وshipping (بذرة/مطابقة/جماعي/طلب/SA) وapp-notifications (FCM/صلاحية app.notify/تحديث) وprovider-config وinternal-alerts
+وseo-bundle وcurrency (معاينة/تطبيق/تراجع/صلاحيات/PayPal بسعر الكنترول) وbooks-private (ترحيل/حذف حقول/كتالوج بلا تسريب/صلاحيات نقاط الكنترول)؛ محاكاة Firestore/R2/بريد/PayPal/caches.default وJWT
 حقيقي: sitemap، كتالوج/تعاقدات، تسعير وكوبون ذرّي، اشتراك، دفع PayPal
 (رفض والمفتاح مطفأ، تحويل خادمي، منع تكرار، عدم تطابق مبلغ)، فاتورة PDF
 وبريد، صلاحيات دقيقة، إيصالات خاصة، مفاتيح ميزات، مركز تحديثات العملاء

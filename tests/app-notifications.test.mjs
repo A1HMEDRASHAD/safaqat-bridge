@@ -1,4 +1,4 @@
-// اختبارات إشعارات تطبيق «صاد» FCM HTTP v1 + /app/update (v3.11)
+// اختبارات إشعارات تطبيق SAAD FCM HTTP v1 + /app/update (v3.11)
 // تشغيل: node --test tests/app-notifications.test.mjs
 import test from "node:test";
 import assert from "node:assert/strict";

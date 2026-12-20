@@ -268,7 +268,7 @@ test("helpers: تحليل معرّفات وتسعير وتوفر", () => {
   assert.equal(__test.slugifySeo("قصص قصيرة"), "قصص-قصيرة");
 });
 
-test("روابط عميقة: assetlinks على api وزر افتح في صاد للكتاب والمؤلف والباكج", async () => {
+test("روابط عميقة: assetlinks على api وزر افتح في SAAD للكتاب والمؤلف والباكج", async () => {
   const r = await call("/.well-known/assetlinks.json");
   assert.equal(r.status, 200);
   const links = await r.json();
@@ -277,13 +277,13 @@ test("روابط عميقة: assetlinks على api وزر افتح في صاد �
 
   const book = await (await call("/book/b1")).text();
   assert.match(book, /intent:\/\/book\/b1#Intent;scheme=saad;package=com\.safaqatkitabiya\.saad;/);
-  assert.match(book, /افتح الكتاب في تطبيق صاد/);
+  assert.match(book, /افتح الكتاب في تطبيق SAAD/);
 
   const author = await (await call("/author/a1")).text();
   assert.match(author, /intent:\/\/author\/a1#Intent;scheme=saad;/);
-  assert.match(author, /افتح صفحة المؤلف في تطبيق صاد/);
+  assert.match(author, /افتح صفحة المؤلف في تطبيق SAAD/);
 
   const bundle = await (await call("/bundle/auto/b1.b2")).text();
   assert.match(bundle, /intent:\/\/bundle\/b1,b2#Intent;scheme=saad;/);
-  assert.match(bundle, /افتح الباكج في تطبيق صاد/);
+  assert.match(bundle, /افتح الباكج في تطبيق SAAD/);
 });
