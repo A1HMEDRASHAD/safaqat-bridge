@@ -7171,7 +7171,8 @@ function seedShippingZones() {
 }
 function defaultShippingDoc() {
   return { version: 0, source: "seed", requireZone: false, defaultZoneId: "",
-    currency: "", zones: seedShippingZones(), updatedBy: "", updatedAt: null };
+    currency: "", zones: seedShippingZones(), general: defaultGeneralShipping(),
+    updatedBy: "", updatedAt: null };
 }
 function safeShippingStr(v) {
   if (v === null || v === undefined) return "";
@@ -7264,6 +7265,24 @@ function sanitizeShippingZone(raw, errors, idx = 0) {
     note: safeShippingStr(z.note).trim().slice(0, 500)
   };
 }
+function defaultGeneralShipping() {
+  return { price: 0, freeAbove: null, perItem: 0, perKg: 0, etaDaysMin: null,
+    etaDaysMax: null, enabled: false, configured: false, includeEgypt: false };
+}
+function sanitizeGeneralShipping(raw, errors) {
+  const g = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  const configured = g.configured === true, enabled = g.enabled === true;
+  if (enabled && !configured) errors.push("السعر العام: لا يُفعَّل قبل ضبطه (configured) حتى لا يصير الصفر مجانياً بلا قرار.");
+  const etaMin = shippingNum(g.etaDaysMin, "general.etaDaysMin", errors, { max: 365, nullable: true });
+  const etaMax = shippingNum(g.etaDaysMax, "general.etaDaysMax", errors, { max: 365, nullable: true });
+  return { price: shippingNum(g.price, "general.price", errors),
+    freeAbove: shippingNum(g.freeAbove, "general.freeAbove", errors, { nullable: true }),
+    perItem: shippingNum(g.perItem, "general.perItem", errors),
+    perKg: shippingNum(g.perKg, "general.perKg", errors),
+    etaDaysMin: etaMin === null ? null : Math.trunc(etaMin),
+    etaDaysMax: etaMax === null ? null : Math.trunc(etaMax),
+    enabled, configured, includeEgypt: g.includeEgypt === true };
+}
 function sanitizeShippingDoc(input) {
   const errors = [];
   const d = input && typeof input === "object" && !Array.isArray(input) ? input : {};
@@ -7287,7 +7306,7 @@ function sanitizeShippingDoc(input) {
     requireZone: d.requireZone === true,
     defaultZoneId,
     currency: currencyCodeClean(safeShippingStr(d.currency)),
-    zones,
+    zones, general: sanitizeGeneralShipping(d.general, errors),
     updatedBy: safeShippingStr(d.updatedBy).slice(0, 200),
     updatedAt: d.updatedAt || null
   } };
@@ -7419,6 +7438,14 @@ function computeShippingQuote(doc, rawAddr, { subtotal = 0, qty = 1, weightKg = 
   const m = matchShippingZone(doc, rawAddr);
   const place = [rawAddr?.city, rawAddr?.region || rawAddr?.governorate,
     countryNameOf(m.addr.country) || rawAddr?.country].filter(Boolean).join(" — ");
+  const general = doc?.general;
+  if (m.status !== "ok" && m.status !== "blocked" && general?.configured === true &&
+      general?.enabled === true && (m.addr.country !== "EG" || general.includeEgypt === true)) {
+    const gz = { id: "general", name: "سعر التوصيل العام", country: "", region: "", city: "",
+      ...general, blocked: false, priority: -1000 };
+    return computeShippingQuote({ zones: [gz] }, { country: "", region: "", city: "" },
+      { subtotal, qty, weightKg });
+  }
   if (m.status !== "ok") {
     // سعر فقط لا قيد: الطلب يمر من أي منطقة، والسعر يُؤكَّد مع العميل لاحقاً
     const code = m.status === "blocked" ? "SHIPPING_ZONE_BLOCKED"
@@ -7427,7 +7454,7 @@ function computeShippingQuote(doc, rawAddr, { subtotal = 0, qty = 1, weightKg = 
       zone: m.zone ? publicShippingZone(m.zone) : null,
       etaDaysMin: null, etaDaysMax: null, qty: Math.max(1, Math.floor(Number(qty) || 1)),
       weightKg: weightKg === null || weightKg === undefined ? null : money(weightKg),
-      message: `يمكنك إتمام الطلب إلى «${place || m.zone?.name || "منطقتك"}»؛ سعر الشحن غير مضبوط لهذه المنطقة بعد وسيُؤكَّد معك من الدار قبل الشحن.` };
+      message: `يمكنك إتمام الطلب إلى «${place || m.zone?.name || "منطقتك"}»؛ سعر الشحن غير مضبوط لهذه المنطقة بعد وسيُبلَّغك الدار به قبل موافقتك على الطلب وقبل أي دفع.` };
   }
   const z = m.zone;
   const q = Math.max(1, Math.floor(Number(qty) || 1));
@@ -7442,6 +7469,7 @@ function computeShippingQuote(doc, rawAddr, { subtotal = 0, qty = 1, weightKg = 
     Number(z.perItem || 0) * Math.max(0, q - 1) +
     Number(z.perKg || 0) * Math.max(0, Number(weightKg) || 0));
   return { ok: true, priced: true, orderable: true, amount, free, zone: publicShippingZone(z), specificity: m.specificity,
+    tier: m.specificity >= 2 ? "zone" : m.specificity === 1 ? "country" : "general",
     etaDaysMin: z.etaDaysMin, etaDaysMax: z.etaDaysMax, qty: q,
     weightKg: weightKg === null || weightKg === undefined ? null : money(weightKg),
     message: free ? "شحن مجاني لبلوغ طلبك حد الشحن المجاني لهذه المنطقة." : "" };
@@ -7572,7 +7600,7 @@ async function handleShippingRoute(request, env, projectId, url, pathname, corsH
             ok: true, enabled: zonesOn, requireZone: doc.requireZone === true,
             currency, currencySymbol: currencyCfg.baseSymbol,
             configured: configuredZones.length > 0, zones, count: zones.length, configuredCount: configuredZones.length,
-            summary: shippingSummary(doc), version: doc.version, source: doc.source,
+            summary: shippingSummary(doc), general: doc.general || defaultGeneralShipping(), version: doc.version, source: doc.source,
             message: !zonesOn ? "مناطق الشحن موقوفة من الإدارة."
                : configuredZones.length ? "" : "أسعار الشحن لم تُضبط بعد من الإدارة لأي منطقة."
           }),
@@ -7654,7 +7682,7 @@ async function handleShippingRoute(request, env, projectId, url, pathname, corsH
     return jsonResponse({ ok: true, enabled: zonesOn, requireZone: doc.requireZone === true,
       defaultZoneId: doc.defaultZoneId || "", currency, version: doc.version,
       source: doc.source, updatedBy: doc.updatedBy || "", updatedAt: doc.updatedAt || null,
-      summary: shippingSummary(doc), total: filtered.length, page, pageSize,
+      summary: shippingSummary(doc), general: doc.general || defaultGeneralShipping(), total: filtered.length, page, pageSize,
       pages: Math.max(1, Math.ceil(filtered.length / pageSize)),
       zones: filtered.slice((page - 1) * pageSize, page * pageSize).map((z) => publicShippingZone(z, { includeInternal: true })) },
       200, { ...corsHeaders, "Cache-Control": "no-store" });
@@ -7688,7 +7716,8 @@ async function handleShippingRoute(request, env, projectId, url, pathname, corsH
     // تحديث إعدادات فقط (requireZone/defaultZoneId) بلا مساس بالمناطق
     const input = Array.isArray(body.zones) ? body
       : { ...current, requireZone: body.requireZone ?? current.requireZone,
-          defaultZoneId: body.defaultZoneId ?? current.defaultZoneId };
+          defaultZoneId: body.defaultZoneId ?? current.defaultZoneId,
+          general: body.general ?? current.general };
     const { doc: clean, errors } = sanitizeShippingDoc(input);
     if (errors.length) return jsonResponse({ ok: false, code: "SHIPPING_INVALID", errors,
       message: errors[0] }, 400, corsHeaders);

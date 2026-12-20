@@ -433,3 +433,28 @@ test("حراسة انحدار: منع 500 INTERNAL_ERROR في admin shipping و�
     __test.resetPhase5StateForTest();
   }
 });
+
+test("تسعير ذكي: منطقة > بلد > عام خارج مصر > يُبلَّغ قبل الدفع", () => {
+  const z = (o) => ({ price: 0, freeAbove: null, perItem: 0, perKg: 0, etaDaysMin: null, etaDaysMax: null, enabled: true, blocked: false, configured: true, priority: 0, note: "", ...o });
+  const doc = { zones: [
+    z({ id: "sa-najran", name: "نجران", country: "SA", region: "نجران", city: "", price: 50 }),
+    z({ id: "sa", name: "السعودية", country: "SA", region: "", city: "", price: 80 }),
+    z({ id: "eg", name: "مصر", country: "EG", region: "", city: "", price: 45 })],
+    general: { price: 300, freeAbove: null, perItem: 0, perKg: 0, etaDaysMin: null, etaDaysMax: null, enabled: true, configured: true, includeEgypt: false } };
+  let q = __test.computeShippingQuote(doc, { country: "SA", region: "نجران", city: "شرورة" }, { subtotal: 100 });
+  assert.equal(q.amount, 50); assert.equal(q.tier, "zone");
+  q = __test.computeShippingQuote(doc, { country: "SA", region: "الرياض", city: "" }, { subtotal: 100 });
+  assert.equal(q.amount, 80); assert.equal(q.tier, "country");
+  q = __test.computeShippingQuote(doc, { country: "FR", region: "باريس", city: "" }, { subtotal: 100 });
+  assert.equal(q.amount, 300); assert.equal(q.tier, "general");
+  const noGen = { ...doc, general: { ...doc.general, enabled: false } };
+  q = __test.computeShippingQuote(noGen, { country: "FR", region: "", city: "" }, { subtotal: 100 });
+  assert.equal(q.priced, false); assert.equal(q.orderable, true);
+  assert.match(q.message, /قبل موافقتك على الطلب وقبل أي دفع/);
+  const egNoCountry = { zones: [], general: doc.general };
+  q = __test.computeShippingQuote(egNoCountry, { country: "EG", region: "القاهرة", city: "" }, { subtotal: 100 });
+  assert.equal(q.priced, false, "العام لا يشمل مصر افتراضياً");
+  q = __test.computeShippingQuote({ zones: [], general: { ...doc.general, includeEgypt: true } },
+    { country: "EG", region: "القاهرة", city: "" }, { subtotal: 100 });
+  assert.equal(q.amount, 300); assert.equal(q.tier, "general");
+});
