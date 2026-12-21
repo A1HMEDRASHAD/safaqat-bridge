@@ -13,6 +13,9 @@ service cloud.firestore {
       return request.auth != null && request.auth.token.email_verified == true;
     }
     function email() { return request.auth.token.email; }
+    function notDisposableEmail() {
+      return signedIn() && !email().matches('.*@(mailinator|tempmail|guerrillamail|yopmail|throwawaymail|getnada|maildrop|dispostable|fakeinbox|trashmail|mintemail|mytemp|tempinbox|emailondeck|mohmal|inboxkitten|mailnesia|tempail|tmpmail|burnermail)[.]..*');
+    }
     function isDev() {
       return signedIn() && (email() == 'rawialshamal@gmail.com'
         || (exists(/databases/$(database)/documents/dev_accounts/$(email()))
@@ -303,7 +306,7 @@ service cloud.firestore {
     }
     match /reviews/{id} {
       allow read: if true;
-      allow create: if signedIn() && request.resource.data.userId == request.auth.uid;
+      allow create: if notDisposableEmail() && request.resource.data.userId == request.auth.uid;
       allow update: if hasPerm('reviews.moderate') || isAdmin()
         || (signedIn() && resource.data.userId == request.auth.uid
             && request.resource.data.userId == request.auth.uid)
@@ -314,7 +317,7 @@ service cloud.firestore {
     }
     match /comments/{id} {
       allow read: if true;
-      allow create: if signedIn() && request.resource.data.userId == request.auth.uid;
+      allow create: if notDisposableEmail() && request.resource.data.userId == request.auth.uid;
       allow update: if hasPerm('reviews.moderate') || isAdmin()
         || (signedIn() && resource.data.userId == request.auth.uid
             && request.resource.data.userId == request.auth.uid)

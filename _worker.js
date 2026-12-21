@@ -2277,6 +2277,7 @@ export default {
             corsHeaders
           );
         }
+        if (isDisposableEmail(user.email)) return disposableEmailResponse(corsHeaders);
         const flags = await getFeatureFlags(projectId, user.token, false, env);
         if (!flagOn(flags, "store.checkout")) {
           return jsonResponse({ ok: false, code: "FEATURE_DISABLED", message: "الشراء موقوف مؤقتاً من الإدارة." }, 403, corsHeaders);
@@ -2309,6 +2310,7 @@ export default {
             corsHeaders
           );
         }
+        if (isDisposableEmail(user.email)) return disposableEmailResponse(corsHeaders);
         const flags = await getFeatureFlags(projectId, user.token, false, env);
         if (!flagOn(flags, "store.subscriptions")) {
           return jsonResponse({ ok: false, code: "FEATURE_DISABLED", message: "بيع الاشتراكات موقوف مؤقتاً من الإدارة." }, 403, corsHeaders);
@@ -2340,6 +2342,7 @@ export default {
             { ok: false, code: "ACCOUNT_REQUIRED", message: "الاشتراك بحساب وبريد موثّق فقط." },
             401, corsHeaders);
         }
+        if (isDisposableEmail(user.email)) return disposableEmailResponse(corsHeaders);
         const body = await request.json().catch(() => ({}));
         const result = pathname === "/subscriptions/trial"
           ? await createTrialOrder(env, projectId, user, body)
@@ -3839,7 +3842,15 @@ async function readResponseTextWithLimit(response, maxBytes) {
  * التحقق التشفيري من Firebase ID Token (RS256) وقراءة الصلاحيات من Firestore
  * ========================================================================== */
 
-async function requireFirebaseUser(request, projectId, tokenOverride = "") {
+/* منع البريد الوهمي: نطاقات مؤقتة معروفة + تطبيع هوية Gmail للمكرر.
+ * الضيف يتصفح بحرية؛ المنع عند التسجيل والشراء والاشتراك والتعليق. */
+const DISPOSABLE_EMAIL_DOMAINS = new Set(("mailinator.com tempmail.com temp-mail.org guerrillamail.com guerrillamail.net sharklasers.com 10minutemail.com 10minutemail.net yopmail.com yopmail.fr throwawaymail.com getnada.com nada.email maildrop.cc dispostable.com fakeinbox.com trashmail.com trashmail.net mintemail.com mytemp.email tempinbox.com emailondeck.com mohmal.com fakemailgenerator.com generator.email inboxkitten.com mailnesia.com spamgourmet.com mailexpire.com tempail.com tmpmail.org tmpmail.net tmpeml.com burnermail.io anonaddy.me simplelogin.com duck.com relay.firefox.com icloud.com").split(" ").filter(d=>d!=="icloud.com"&&d!=="duck.com"));
+function emailDomain(email){const m=String(email||"").toLowerCase().trim().match(/^[^@\s]+@([^@\s]+)$/);return m?m[1]:"";}
+function isDisposableEmail(email){const d=emailDomain(email);if(!d)return false;if(DISPOSABLE_EMAIL_DOMAINS.has(d))return true;return [...DISPOSABLE_EMAIL_DOMAINS].some(x=>d.endsWith("."+x));}
+function normalizeEmailIdentity(email){let e=String(email||"").toLowerCase().trim();const at=e.lastIndexOf("@");if(at<1)return e;let local=e.slice(0,at),domain=e.slice(at+1);local=local.split("+")[0];if(domain==="gmail.com"||domain==="googlemail.com"){local=local.replace(/\./g,"");domain="gmail.com";}return local+"@"+domain;}
+function disposableEmailResponse(corsHeaders){return jsonResponse({ok:false,code:"DISPOSABLE_EMAIL",message:"هذا بريد مؤقت؛ استخدم بريداً حقيقياً تملكه ووثّقه لإتمام العملية."},403,corsHeaders);}
+
+async function requireFirebaseUser(request, projectId, tokenOverride = "", opts = {}) {
   // التوكن في ترويسة Authorization حصراً؛ ?token= أُلغي حتى لا يتسرب للسجلات
   const authHeader = request.headers.get("Authorization") || "";
   const token = tokenOverride || (authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "");
@@ -3860,7 +3871,7 @@ async function requireFirebaseUser(request, projectId, tokenOverride = "") {
       payload.iss !== `https://securetoken.google.com/${projectId}` ||
       !payload.sub ||
       !payload.email ||
-      payload.email_verified !== true ||
+      (opts.allowUnverified !== true && payload.email_verified !== true) ||
       Number(payload.exp || 0) <= nowSec
     ) {
       return null;
@@ -3887,6 +3898,7 @@ async function requireFirebaseUser(request, projectId, tokenOverride = "") {
       email: String(payload.email).toLowerCase().trim(),
       name: String(payload.name || ""),
       photo: String(payload.picture || ""),
+      emailVerified: payload.email_verified === true,
       token
     };
   } catch (_) {
@@ -12493,7 +12505,8 @@ function isLaunchGatePath(p) {
   return p === "/config/app" || p === "/admin/config/app" ||
     p.startsWith("/entitlements") || p === "/crashes/report" || p === "/admin/crashes" ||
     p === "/support/tickets" || p.startsWith("/admin/support") ||
-    p.startsWith("/admin/backup") || p.startsWith("/admin/storage/orphans");
+    p.startsWith("/admin/backup") || p.startsWith("/admin/storage/orphans") ||
+    p === "/auth/email-check" || p === "/auth/risk-signal" || p.startsWith("/admin/fake-users");
 }
 async function handleLaunchGates(request, env, projectId, bucket, url, pathname, corsHeaders, ctx = null) {
   const method = request.method;
@@ -12578,6 +12591,96 @@ async function handleLaunchGates(request, env, projectId, bucket, url, pathname,
     }
     return json({ ok: true, bookId, mode, reason, previewPercent,
       hasEbook: Boolean(entry?.key || catBook?.hasEbook) });
+  }
+
+
+  /* منع الحسابات الوهمية: فحص نطاق مؤقت قبل التسجيل (بلا كشف وجود حساب)،
+   * إشارة مخاطر بعد التسجيل (مكرر Gmail/IP/جهاز)، وقائمة/تنظيف للإدارة.
+   * Turnstile اختياري: إن ضُبط سره وأُرسل رمز يُتحقق منه خادمياً. */
+  if (pathname === "/auth/email-check" && method === "POST") {
+    const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+    if (!gateRateOk("email_check:" + ip, 30)) return json({ ok: false, code: "RATE_LIMITED", message: "محاولات كثيرة؛ انتظر قليلاً." }, 429);
+    const email = gateClean(body.email, 200).toLowerCase();
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return json({ ok: false, code: "INVALID_EMAIL", message: "أدخل بريداً صحيحاً." }, 400);
+    if (env.TURNSTILE_SECRET_KEY && body.turnstileToken) {
+      const vr = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", { method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ secret: env.TURNSTILE_SECRET_KEY, response: String(body.turnstileToken), remoteip: ip }) }).catch(() => null);
+      const vd = vr ? await vr.json().catch(() => ({})) : {};
+      if (!vd.success) return json({ ok: false, code: "CAPTCHA_FAILED", message: "فشل التحقق البشري؛ حاول مجدداً." }, 403);
+    }
+    const disposable = isDisposableEmail(email);
+    return json({ ok: !disposable, disposable, code: disposable ? "DISPOSABLE_EMAIL" : "EMAIL_OK",
+      captchaConfigured: Boolean(env.TURNSTILE_SECRET_KEY),
+      message: disposable ? "هذا بريد مؤقت؛ استخدم بريداً حقيقياً تملكه." : "البريد مقبول؛ وثّقه بعد إنشاء الحساب." }, disposable ? 403 : 200);
+  }
+  if (pathname === "/auth/risk-signal" && method === "POST") {
+    const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+    if (!gateRateOk("risk_signal:" + ip, 20)) return json({ ok: false, code: "RATE_LIMITED" }, 429);
+    const user = await requireFirebaseUser(request, projectId, "", { allowUnverified: true });
+    if (!user) return json({ ok: false, code: "AUTH_REQUIRED", message: "يلزم تسجيل الدخول." }, 401);
+    const key = "private/auth-risk/index.json";
+    const index = (await r2ReadJson(bucket, key)) || { entries: [] };
+    const entries = Array.isArray(index.entries) ? index.entries : [];
+    const now = new Date().toISOString();
+    const [identityHash, ipHash, deviceHash] = await Promise.all([
+      launchSha256Hex(normalizeEmailIdentity(user.email)),
+      launchSha256Hex("ip:" + ip),
+      launchSha256Hex("device:" + gateClean(body.deviceId, 120) || "device:none")]);
+    let entry = entries.find((e) => e.uid === user.uid);
+    if (!entry) { entry = { uid: user.uid, email: user.email, firstSeen: now, signals: 0 }; entries.push(entry); }
+    Object.assign(entry, { email: user.email, domain: emailDomain(user.email),
+      disposable: isDisposableEmail(user.email), verified: user.emailVerified === true,
+      identityHash, ipHash, deviceHash: body.deviceId ? deviceHash : entry.deviceHash || null,
+      lastSeen: now, signals: (entry.signals || 0) + 1 });
+    const dayAgo = Date.now() - 86400000;
+    const recent = entries.filter((e) => Date.parse(e.lastSeen || e.firstSeen || 0) >= dayAgo);
+    entry.sameIdentity = entries.filter((e) => e.identityHash === identityHash).length;
+    entry.sameIp24h = recent.filter((e) => e.ipHash === ipHash).length;
+    entry.sameDevice = entry.deviceHash ? entries.filter((e) => e.deviceHash === entry.deviceHash).length : 0;
+    entry.reasons = [entry.disposable && "disposable-domain", !entry.verified && "unverified",
+      entry.sameIdentity > 1 && "duplicate-identity", entry.sameIp24h > 3 && "many-accounts-ip",
+      entry.sameDevice > 3 && "many-accounts-device"].filter(Boolean);
+    entry.flagged = entry.reasons.some((r) => r !== "unverified");
+    index.entries = entries.slice(-500);
+    await r2PutJson(bucket, key, index);
+    return json({ ok: true, verified: entry.verified, disposable: entry.disposable, flagged: entry.flagged,
+      limited: !entry.verified || entry.disposable,
+      message: entry.verified && !entry.disposable ? "حساب موثّق." : "وثّق بريدك الحقيقي لفتح الشراء والاشتراك والتعليق؛ التصفح متاح." });
+  }
+  if (pathname === "/admin/fake-users" && method === "GET") {
+    const a = await gateRequireAdmin(request, projectId);
+    if (a.error) return json({ ok: false, code: a.code, message: a.message }, a.error);
+    const index = (await r2ReadJson(bucket, "private/auth-risk/index.json")) || { entries: [] };
+    const weekAgo = Date.now() - 7 * 86400000;
+    const users = (index.entries || []).map((e) => ({ ...e, ipHash: undefined, deviceHash: undefined, identityHash: undefined,
+      cleanupEligible: !e.verified && Date.parse(e.firstSeen || 0) < weekAgo && (e.disposable || e.flagged) }))
+      .filter((e) => e.flagged || !e.verified)
+      .sort((x, y) => String(y.lastSeen || "").localeCompare(String(x.lastSeen || "")));
+    return json({ ok: true, users, cleanupEligible: users.filter((u) => u.cleanupEligible).length });
+  }
+  if (pathname === "/admin/fake-users/cleanup" && method === "POST") {
+    const a = await gateRequireAdmin(request, projectId);
+    if (a.error) return json({ ok: false, code: a.code, message: a.message }, a.error);
+    const key = "private/auth-risk/index.json";
+    const index = (await r2ReadJson(bucket, key)) || { entries: [] };
+    const weekAgo = Date.now() - 7 * 86400000;
+    const wanted = new Set((Array.isArray(body.uids) ? body.uids : []).map(String).slice(0, 50));
+    const targets = (index.entries || []).filter((e) => wanted.has(e.uid) && !e.verified &&
+      Date.parse(e.firstSeen || 0) < weekAgo && (e.disposable || e.flagged));
+    if (!targets.length) return json({ ok: false, code: "NO_ELIGIBLE", message: "لا حسابات مؤهلة للتنظيف: يلزم غير موثّق منذ 7 أيام ومُعلَّم أو مؤقت النطاق." }, 400);
+    const saToken = await getServiceAccountToken(env, "https://www.googleapis.com/auth/identitytoolkit").catch(() => null);
+    if (!saToken) return json({ ok: false, code: "SA_UNAVAILABLE", message: "حساب الخدمة غير متاح لحذف مستخدمي Firebase." }, 503);
+    const del = await fetch(`https://identitytoolkit.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/accounts:batchDelete`, {
+      method: "POST", headers: { Authorization: `Bearer ${saToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ localIds: targets.map((e) => e.uid), force: true }) }).catch(() => null);
+    const delData = del ? await del.json().catch(() => ({})) : {};
+    if (!del?.ok) return json({ ok: false, code: "DELETE_FAILED", message: "رفض Firebase حذف الحسابات؛ لم يُحذف شيء.", detail: gateClean(delData?.error?.message || "", 200) }, 502);
+    const removed = new Set(targets.map((e) => e.uid));
+    index.entries = (index.entries || []).filter((e) => !removed.has(e.uid));
+    await r2PutJson(bucket, key, index);
+    await writeAuditLog(env, projectId, a.user, "fake_users.cleanup", { count: targets.length }).catch(() => {});
+    return json({ ok: true, deleted: targets.length });
   }
 
   /* تتبع أعطال: تقرير منقّح بلا أسرار، بصمة تجميع، قائمة للإدارة */
@@ -12927,6 +13030,7 @@ async function handleTotpRoute(request,env,projectId,pathname,corsHeaders){
 
 // للاختبارات المحلية فقط
 export const __test = {
+  isDisposableEmail, normalizeEmailIdentity,
   totpCode, totpVerifyCode, totpBase32Encode, totpBase32Decode, handleTotpRoute, cborParse, passkeyVerifySignature,
   buildInvoicePdf, shapeArabic, visualSegments, hasPermission, flagOn, normalizePermissions,
   renderNotificationTemplate, normalizePhone, eventTemplateKey, adminDefaultPermissions,
