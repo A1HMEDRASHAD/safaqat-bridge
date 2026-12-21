@@ -3913,6 +3913,7 @@ async function requireFirebaseUser(request, projectId, tokenOverride = "", opts 
       name: String(payload.name || ""),
       photo: String(payload.picture || ""),
       emailVerified: payload.email_verified === true,
+      authTime: Number(payload.auth_time || 0),
       token
     };
   } catch (_) {
@@ -12590,12 +12591,149 @@ async function referencedR2Keys(env) {
   }
   return refs;
 }
+/* حذف حساب المستخدم وبياناته خادمياً بحساب الخدمة.
+ * الهوية: ID Token صحيح + مصادقة حديثة (auth_time خلال 10 دقائق، أي أن
+ * التطبيق أعاد تأكيد الهوية بكلمة المرور أو Google قبل الطلب مباشرة)
+ * + كلمة التأكيد «حذف». لا يحذف إلا حساب صاحب التوكن نفسه.
+ * سجلات الطلبات/الفواتير في المتجر تبقى للمدة القانونية كما في الخصوصية. */
+async function handleAccountDelete(request, env, projectId, body, json) {
+  const user = await requireFirebaseUser(request, projectId, "", { allowUnverified: true });
+  if (!user) return json({ ok: false, code: "AUTH_REQUIRED", message: "يلزم تسجيل الدخول لحذف حسابك." }, 401);
+  if (String(body?.confirm || "").trim() !== "حذف") {
+    return json({ ok: false, code: "CONFIRM_REQUIRED", message: "اكتب «حذف» للتأكيد." }, 400);
+  }
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (!user.authTime || nowSec - user.authTime > 600) {
+    return json({ ok: false, code: "REAUTH_REQUIRED",
+      message: "أكّد هويتك من جديد ثم أعد محاولة الحذف." }, 403);
+  }
+  const saToken = await getServiceAccountToken(env);
+  if (!saToken) return json({ ok: false, code: "SERVICE_ACCOUNT_REQUIRED",
+    message: "حذف الحساب غير مهيأ خادمياً حالياً." }, 503);
+
+  const uid = user.uid;
+  const email = user.email;
+  const deleted = {};
+  const base = firestoreBase(projectId);
+  const authHeaders = { Authorization: `Bearer ${saToken}`, "Content-Type": "application/json" };
+
+  const runQuery = async (collectionId, field, op, value) => {
+    const res = await fetch(`${base}:runQuery`, {
+      method: "POST", headers: authHeaders,
+      body: JSON.stringify({ structuredQuery: {
+        from: [{ collectionId }],
+        where: { fieldFilter: { field: { fieldPath: field }, op, value: toFirestoreValue(value) } },
+        limit: 1000
+      } })
+    }).catch(() => null);
+    if (!res || !res.ok) throw new Error(`query ${collectionId} failed`);
+    const rows = await res.json().catch(() => []);
+    return (Array.isArray(rows) ? rows : [])
+      .filter((r) => r.document?.name)
+      .map((r) => ({
+        path: String(r.document.name).split("/documents/")[1],
+        data: parseFirestoreFields(r.document.fields || {})
+      }));
+  };
+  const deletePath = async (path) => {
+    const ok = await deleteFirestoreDoc(path.split("/").map(encodeURIComponent).join("/"), saToken, projectId);
+    if (!ok) throw new Error(`delete ${path} failed`);
+  };
+  const deleteRecursive = async (path) => {
+    const res = await fetch(`${base}/${path.split("/").map(encodeURIComponent).join("/")}:listCollectionIds`, {
+      method: "POST", headers: authHeaders, body: JSON.stringify({ pageSize: 100 })
+    }).catch(() => null);
+    const collectionIds = res && res.ok ? (await res.json().catch(() => ({}))).collectionIds || [] : [];
+    let count = 0;
+    for (const sub of collectionIds) {
+      const docs = await listFirestoreCollection(`${path}/${sub}`, projectId, saToken);
+      for (const d of docs) count += await deleteRecursive(`${path}/${sub}/${d.id}`);
+    }
+    await deletePath(path);
+    return count + 1;
+  };
+
+  try {
+    // تقييمات المستخدم مع تصحيح مجاميع تقييم الكتب.
+    const reviews = await runQuery("reviews", "userId", "EQUAL", uid);
+    for (const review of reviews) {
+      const bookId = String(review.data.bookId || "");
+      if (bookId) {
+        const book = await fetchFirestoreDoc(`books/${encodeURIComponent(bookId)}`, saToken, projectId).catch(() => null);
+        if (book) {
+          const stars = Number(review.data.rating || 0);
+          const ratingSum = Math.max(0, Number(book.ratingSum || 0) - stars);
+          const ratingCount = Math.max(0, Number(book.ratingCount || book.ratingsCount || 0) - 1);
+          const ratingAvg = ratingCount > 0 ? Number((ratingSum / ratingCount).toFixed(2)) : 0;
+          await patchFirestoreDoc(`books/${encodeURIComponent(bookId)}`,
+            { ratingSum, ratingCount, ratingAvg }, saToken, projectId);
+        }
+      }
+      await deletePath(review.path);
+    }
+    deleted.reviews = reviews.length;
+
+    // إزالة معرّفه من إعجابات الآخرين.
+    for (const collectionId of ["comments", "reviews"]) {
+      const liked = await runQuery(collectionId, "likedBy", "ARRAY_CONTAINS", uid);
+      let n = 0;
+      for (const docItem of liked) {
+        if (docItem.data.userId === uid) continue;
+        const likedBy = (Array.isArray(docItem.data.likedBy) ? docItem.data.likedBy : [])
+          .filter((x) => x !== uid);
+        const likesCount = Math.max(0, Number(docItem.data.likesCount || likedBy.length + 1) - 1);
+        await patchFirestoreDoc(docItem.path.split("/").map(encodeURIComponent).join("/"),
+          { likedBy, likesCount }, saToken, projectId);
+        n += 1;
+      }
+      deleted[`likedBy_${collectionId}`] = n;
+    }
+
+    for (const collectionId of ["comments", "author_snippets"]) {
+      const docs = await runQuery(collectionId, "userId", "EQUAL", uid);
+      for (const d of docs) await deletePath(d.path);
+      deleted[collectionId] = docs.length;
+    }
+    // تذاكر الدعم ورسائلها الفرعية.
+    const tickets = await runQuery("support_tickets", "userId", "EQUAL", uid);
+    for (const t of tickets) await deleteRecursive(t.path);
+    deleted.support_tickets = tickets.length;
+
+    if (email) { await deletePath(`subscriptions/${email}`); deleted.subscriptions = 1; }
+    await deletePath(`subscription_devices/${uid}`);
+    deleted.subscription_devices = 1;
+    // مستند المستخدم وكل مجموعاته الفرعية (ملفات، أجهزة، تقدم، ملاحظات،
+    // بودكاست، عناوين، إشعارات...).
+    deleted.users = await deleteRecursive(`users/${uid}`);
+  } catch (err) {
+    return json({ ok: false, code: "DELETE_INCOMPLETE",
+      message: "تعذر إكمال حذف البيانات حالياً؛ لم يُحذف حساب الدخول، حاول مجدداً." }, 502);
+  }
+
+  // أخيراً حذف حساب الدخول نفسه عبر Identity Toolkit بحساب الخدمة.
+  const idTokenSa = await getServiceAccountToken(env, "https://www.googleapis.com/auth/identitytoolkit");
+  if (!idTokenSa) return json({ ok: false, code: "SERVICE_ACCOUNT_REQUIRED",
+    message: "حُذفت البيانات وتعذر حذف حساب الدخول؛ حاول مجدداً." }, 503);
+  const delRes = await fetch(
+    `https://identitytoolkit.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/accounts:batchDelete`,
+    { method: "POST",
+      headers: { Authorization: `Bearer ${idTokenSa}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ localIds: [uid], force: true }) }
+  ).catch(() => null);
+  if (!delRes || !delRes.ok) {
+    return json({ ok: false, code: "AUTH_DELETE_FAILED",
+      message: "حُذفت البيانات وتعذر حذف حساب الدخول؛ حاول مجدداً." }, 502);
+  }
+  return json({ ok: true, deleted });
+}
+
 function isLaunchGatePath(p) {
   return p === "/config/app" || p === "/admin/config/app" ||
     p.startsWith("/entitlements") || p === "/crashes/report" || p === "/admin/crashes" ||
     p === "/support/tickets" || p.startsWith("/admin/support") ||
     p.startsWith("/admin/backup") || p.startsWith("/admin/storage/orphans") ||
-    p === "/auth/email-check" || p === "/auth/risk-signal" || p.startsWith("/admin/fake-users");
+    p === "/auth/email-check" || p === "/auth/risk-signal" || p.startsWith("/admin/fake-users") ||
+    p === "/account/delete";
 }
 async function handleLaunchGates(request, env, projectId, bucket, url, pathname, corsHeaders, ctx = null) {
   const method = request.method;
@@ -12603,6 +12741,13 @@ async function handleLaunchGates(request, env, projectId, bucket, url, pathname,
   if (!bucket) return json({ ok: false, code: "R2_UNBOUND", message: "خزنة R2 غير مربوطة." }, 500);
   const body = method === "POST" || method === "PATCH"
     ? await request.json().catch(() => ({})) : {};
+
+  /* حذف الحساب ذاتياً: خادمياً بحساب الخدمة، لأن قواعد Firestore تمنع
+   * العميل من حذف اشتراكه وتذاكره وأجهزته وتحديث مجاميع تقييم الكتب،
+   * فكان الحذف من التطبيق يفشل دائماً برسالة تعذر. */
+  if (pathname === "/account/delete" && method === "POST") {
+    return handleAccountDelete(request, env, projectId, body, json);
+  }
 
   /* config/app: حد أدنى للإصدار + صيانة، مدخل كاش موحّد بصرف النظر عن versionCode */
   if (pathname === "/config/app" && (method === "GET" || method === "HEAD")) {
