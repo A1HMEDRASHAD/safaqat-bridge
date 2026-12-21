@@ -1492,6 +1492,10 @@ export default {
         if (apRes) return apRes;
       }
 
+      if (pathname.startsWith("/totp/")) {
+        const tRes = await handleTotpRoute(request, env, projectId, pathname, corsHeaders);
+        if (tRes) return tRes;
+      }
       // تحديث قسري للكتالوج وفهرس القارئ من Firestore: مطور فقط، يُستدعى
       // من الكنترول بعد نشر/تعديل كتاب فلا ننتظر TTL ولا نقرأ Firestore دورياً.
       if (pathname === "/admin/catalog/refresh" && request.method === "POST") {
@@ -3613,7 +3617,7 @@ function buildCorsHeaders(request) {
   const allowed = isAllowedOrigin(origin);
   const headers = {
     "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS, HEAD",
-    "Access-Control-Allow-Headers": "Authorization, Content-Type, Range, If-Range, X-Requested-With, Cache-Control, X-Device-Id, X-Device-Platform, Idempotency-Key, X-Session-Id",
+    "Access-Control-Allow-Headers": "Authorization, Content-Type, Range, If-Range, X-Requested-With, Cache-Control, X-Device-Id, X-Device-Platform, Idempotency-Key, X-Session-Id, X-Totp-Session",
     "Access-Control-Expose-Headers":
       "Content-Length, Content-Range, Accept-Ranges, Content-Type, ETag, Last-Modified, X-Access-Mode, X-Preview-Percent, X-Preview-Bytes, X-Final-Audio-Url, X-Device-Count, X-Max-Devices, X-Edge-Cache, Retry-After",
     Vary: "Origin"
@@ -12754,8 +12758,84 @@ async function handleLaunchGates(request, env, projectId, bucket, url, pathname,
   return json({ ok: false, code: "NOT_FOUND", message: "المسار غير موجود." }, 404);
 }
 
+/* TOTP 2FA مرن: أي تطبيق مصادقة (Google/Microsoft/Authy/1Password...).
+ * السر مشفر AES-GCM في R2 الخاص بمفتاح مشتق من سر خادمي، لا يخرج إلا
+ * لصاحبه مرة التسجيل. أكواد احتياطية مهشمة. Firebase نفسه لا يُحجب هنا:
+ * البوابة في الواجهات + جلسة موقعة؛ الحجب الكامل يحتاج Identity Platform MFA. */
+const TOTP_B32="ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+function totpBase32Encode(bytes){let bits=0,val=0,out="";for(const b of bytes){val=(val<<8)|b;bits+=8;while(bits>=5){out+=TOTP_B32[(val>>>(bits-5))&31];bits-=5;}}if(bits>0)out+=TOTP_B32[(val<<(5-bits))&31];return out;}
+function totpBase32Decode(s){const clean=String(s||"").toUpperCase().replace(/[^A-Z2-7]/g,"");let bits=0,val=0;const out=[];for(const c of clean){val=(val<<5)|TOTP_B32.indexOf(c);bits+=5;if(bits>=8){out.push((val>>>(bits-8))&255);bits-=8;}}return new Uint8Array(out);}
+async function totpCode(secretB32,atMs=Date.now()){const counter=Math.floor(atMs/30000);const msg=new Uint8Array(8);let c=counter;for(let i=7;i>=0;i--){msg[i]=c&255;c=Math.floor(c/256);}const key=await crypto.subtle.importKey("raw",totpBase32Decode(secretB32),{name:"HMAC",hash:"SHA-1"},false,["sign"]);const sig=new Uint8Array(await crypto.subtle.sign("HMAC",key,msg));const off=sig[19]&15;const bin=((sig[off]&127)<<24)|((sig[off+1]&255)<<16)|((sig[off+2]&255)<<8)|(sig[off+3]&255);return String(bin%1000000).padStart(6,"0");}
+async function totpVerifyCode(secretB32,code,atMs=Date.now()){const c=String(code||"").replace(/\D/g,"");if(c.length!==6)return false;for(const d of[-30000,0,30000]){if(await totpCode(secretB32,atMs+d)===c)return true;}return false;}
+async function totpKeyMaterial(env){const s=providerEncryptionSecret(env)||String(env?.FIREBASE_SERVICE_ACCOUNT_JSON||"");if(s.length<32)return null;return new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode("safaqat-totp-v1:"+s)));}
+async function totpEncrypt(env,obj){const km=await totpKeyMaterial(env);if(!km)throw new Error("TOTP_KEY_MISSING");const key=await crypto.subtle.importKey("raw",km,{name:"AES-GCM"},false,["encrypt"]);const iv=crypto.getRandomValues(new Uint8Array(12));const ct=new Uint8Array(await crypto.subtle.encrypt({name:"AES-GCM",iv},key,new TextEncoder().encode(JSON.stringify(obj))));return{v:1,iv:bytesToB64(iv),ct:bytesToB64(ct)};}
+async function totpDecrypt(env,blob){const km=await totpKeyMaterial(env);if(!km||!blob?.ct)return null;try{const key=await crypto.subtle.importKey("raw",km,{name:"AES-GCM"},false,["decrypt"]);const pt=await crypto.subtle.decrypt({name:"AES-GCM",iv:b64ToBytes(blob.iv)},key,b64ToBytes(blob.ct));return JSON.parse(new TextDecoder().decode(pt));}catch(_){return null;}}
+async function totpHash(s){const d=new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode("safaqat-backup:"+s)));return[...d].map(b=>b.toString(16).padStart(2,"0")).join("");}
+function totpBackupCodes(){const codes=[];for(let i=0;i<8;i++){const b=crypto.getRandomValues(new Uint8Array(5));codes.push(totpBase32Encode(b).slice(0,8).toLowerCase());}return codes;}
+async function totpSessionToken(env,uid){const km=await totpKeyMaterial(env);const payload=btoa(JSON.stringify({uid,exp:Date.now()+12*3600*1000})).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");const key=await crypto.subtle.importKey("raw",km,{name:"HMAC",hash:"SHA-256"},false,["sign"]);const sig=new Uint8Array(await crypto.subtle.sign("HMAC",key,new TextEncoder().encode(payload)));return payload+"."+bytesToB64(sig).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");}
+async function totpSessionValid(env,uid,token){try{const[p,s]=String(token||"").split(".");if(!p||!s)return false;const km=await totpKeyMaterial(env);if(!km)return false;const key=await crypto.subtle.importKey("raw",km,{name:"HMAC",hash:"SHA-256"},false,["verify"]);const sig=decodeBase64UrlToBytes(s);if(!await crypto.subtle.verify("HMAC",key,sig,new TextEncoder().encode(p)))return false;const data=JSON.parse(decodeBase64UrlToString(p));return data.uid===uid&&data.exp>Date.now();}catch(_){return false;}}
+async function handleTotpRoute(request,env,projectId,pathname,corsHeaders){
+  const user=await requireFirebaseUser(request,projectId);
+  if(!user)return jsonResponse({ok:false,code:"AUTH_REQUIRED",message:"سجل الدخول أولاً."},401,{...corsHeaders,"Cache-Control":"no-store"});
+  const bucket=resolveR2Bucket(env);if(!bucket)return jsonResponse({ok:false,message:"التخزين غير متاح."},503,corsHeaders);
+  const key=`private/totp/${user.uid}.json`;
+  const blob=await readR2Json(bucket,key);
+  const rec=blob?await totpDecrypt(env,blob):null;
+  const save=async(r)=>bucket.put(key,JSON.stringify(await totpEncrypt(env,r)),{httpMetadata:{contentType:"application/json"}});
+  const body=request.method==="POST"?await request.json().catch(()=>({})):{};
+  const code=String(body.code||"").trim();
+  const checkCode=async(r)=>{
+    if(!r?.secret)return false;
+    if(r.lockedUntil&&r.lockedUntil>Date.now())return false;
+    let ok=await totpVerifyCode(r.secret,code);
+    let usedBackup=-1;
+    if(!ok&&code.length>=8){const h=await totpHash(code.toLowerCase().replace(/[^a-z2-7]/g,""));usedBackup=(r.backupHashes||[]).indexOf(h);ok=usedBackup>=0;}
+    if(ok){r.failures=0;r.lockedUntil=0;if(usedBackup>=0)r.backupHashes.splice(usedBackup,1);await save(r);}
+    else{r.failures=(r.failures||0)+1;if(r.failures>=5){r.lockedUntil=Date.now()+15*60*1000;r.failures=0;}await save(r);}
+    return ok;
+  };
+  if(pathname==="/totp/status"){
+    const verified=await totpSessionValid(env,user.uid,request.headers.get("X-Totp-Session")||"");
+    return jsonResponse({ok:true,enabled:Boolean(rec?.enabled),pending:Boolean(rec?.pendingSecret),backupRemaining:(rec?.backupHashes||[]).length,verified},200,{...corsHeaders,"Cache-Control":"no-store"});
+  }
+  if(pathname==="/totp/enroll/start"&&request.method==="POST"){
+    if(rec?.enabled)return jsonResponse({ok:false,message:"المصادقة مفعلة أصلاً؛ عطّلها أولاً برمز حالي."},409,corsHeaders);
+    const secret=totpBase32Encode(crypto.getRandomValues(new Uint8Array(20)));
+    await save({pendingSecret:secret,pendingExpires:Date.now()+10*60*1000,enabled:false,backupHashes:[],failures:0});
+    const label=encodeURIComponent(`Safaqat Kitabiya:${user.email}`);
+    return jsonResponse({ok:true,secret,secretFormatted:secret.replace(/(.{4})/g,"$1 ").trim(),otpauth:`otpauth://totp/${label}?secret=${secret}&issuer=${encodeURIComponent("Safaqat Kitabiya")}&algorithm=SHA1&digits=6&period=30`,expiresInSeconds:600},200,{...corsHeaders,"Cache-Control":"no-store"});
+  }
+  if(pathname==="/totp/enroll/confirm"&&request.method==="POST"){
+    if(!rec?.pendingSecret||rec.pendingExpires<Date.now())return jsonResponse({ok:false,message:"انتهت جلسة التسجيل؛ ابدأ من جديد."},400,corsHeaders);
+    if(!await totpVerifyCode(rec.pendingSecret,code))return jsonResponse({ok:false,message:"الرمز غير صحيح؛ تأكد من وقت جهازك وحاول مجدداً."},400,corsHeaders);
+    const codes=totpBackupCodes();
+    const next={enabled:true,secret:rec.pendingSecret,backupHashes:await Promise.all(codes.map(totpHash)),failures:0,enabledAt:new Date().toISOString()};
+    await save(next);
+    return jsonResponse({ok:true,enabled:true,backupCodes:codes,session:await totpSessionToken(env,user.uid)},200,{...corsHeaders,"Cache-Control":"no-store"});
+  }
+  if(pathname==="/totp/verify"&&request.method==="POST"){
+    if(!rec?.enabled)return jsonResponse({ok:true,enabled:false,verified:true},200,corsHeaders);
+    if(rec.lockedUntil&&rec.lockedUntil>Date.now())return jsonResponse({ok:false,code:"TOTP_LOCKED",retryAfterSeconds:Math.ceil((rec.lockedUntil-Date.now())/1000),message:"محاولات كثيرة؛ انتظر ثم حاول."},429,corsHeaders);
+    if(!await checkCode(rec))return jsonResponse({ok:false,message:"رمز المصادقة غير صحيح."},401,corsHeaders);
+    return jsonResponse({ok:true,enabled:true,verified:true,backupRemaining:rec.backupHashes.length,session:await totpSessionToken(env,user.uid)},200,{...corsHeaders,"Cache-Control":"no-store"});
+  }
+  if(pathname==="/totp/disable"&&request.method==="POST"){
+    if(!rec?.enabled)return jsonResponse({ok:true,enabled:false},200,corsHeaders);
+    if(!await checkCode(rec))return jsonResponse({ok:false,message:"يلزم رمز مصادقة أو كود احتياطي صحيح للتعطيل."},401,corsHeaders);
+    await bucket.delete(key);
+    return jsonResponse({ok:true,enabled:false},200,corsHeaders);
+  }
+  if(pathname==="/totp/backup/regenerate"&&request.method==="POST"){
+    if(!rec?.enabled||!await checkCode(rec))return jsonResponse({ok:false,message:"يلزم رمز صحيح."},401,corsHeaders);
+    const codes=totpBackupCodes();rec.backupHashes=await Promise.all(codes.map(totpHash));await save(rec);
+    return jsonResponse({ok:true,backupCodes:codes},200,{...corsHeaders,"Cache-Control":"no-store"});
+  }
+  return jsonResponse({ok:false,message:"المسار غير موجود."},404,corsHeaders);
+}
+
 // للاختبارات المحلية فقط
 export const __test = {
+  totpCode, totpVerifyCode, totpBase32Encode, totpBase32Decode, handleTotpRoute,
   buildInvoicePdf, shapeArabic, visualSegments, hasPermission, flagOn, normalizePermissions,
   renderNotificationTemplate, normalizePhone, eventTemplateKey, adminDefaultPermissions,
   sanitizeNotificationSettings, sanitizeNotificationTemplates, mergeNotificationTemplates, notificationVars, paymentInfoOf, invoiceNumberOf, subscriptionEndOf, currencyCodeOf, buildInvoiceData, OFFICIAL_SUPPORT_EMAIL,
