@@ -1,0 +1,3 @@
+import test from "node:test"; import assert from "node:assert/strict"; import { __test } from "../_worker.js";
+test("categories derived",()=>{assert.deepEqual(__test.deriveCategoriesFromBooks([{category:"روايات",branch:"عربي"},{category:"روايات",branch:"مترجم"}])[0].branches,["عربي","مترجم"])});
+test("snapshot stale R2 served without Firestore",async()=>{__test.resetPhase5StateForTest();const v={ok:true,cachedAt:new Date().toISOString(),categories:[],settings:{},packages:[],bundles:[]};const bucket={get:async()=>({text:async()=>JSON.stringify(v)}),put:async()=>{},list:async()=>({objects:[]})};const out=await __test.loadPublicSnapshot({FILES:bucket},"p","https://safaqatkitabiya.com");assert.equal(out.source,"r2-cache")});

@@ -52,6 +52,7 @@ const CURRENCY_BACKUP_PREFIX = "private/settings/currency-backups/";
 const CATALOG_CACHE_R2_KEY = "private/catalog/books.json";
 const QUOTES_CACHE_R2_KEY = "private/catalog/quotes.json";
 const READER_INDEX_R2_KEY = "private/catalog/reader-index.json";
+const PUBLIC_SNAPSHOT_R2_KEY = "private/catalog/public-snapshot.json";
 const APP_RELEASES_CACHE_R2_KEY = "private/app-releases/releases.json";
 const SUBSCRIPTION_CACHE_PREFIX = "private/subscription-cache/";
 /* حل دائم لاستنفاد حصة Firestore (v3.14): R2 أولاً دائماً للكتالوج وفهرس
@@ -84,6 +85,7 @@ let firestoreQuotaUntil = 0;
 let catalogMemo = { at: 0, value: null, promise: null, lastRefreshAttempt: 0, bucket: null };
 let readerIndexMemo = { at: 0, value: null, bucket: null };
 let catalogCacheMemo = { at: 0, value: null, bucket: null };
+let publicSnapshotMemo = { at: 0, value: null, bucket: null, lastRefreshAttempt: 0 };
 let previewMemo = { at: 0, value: null, bucket: null };
 let healthMemo = { at: 0, key: "", bucket: null, payload: null };
 let appConfigMemo = { at: 0, value: null, bucket: null };
@@ -1536,6 +1538,14 @@ export default {
             };
           }
         );
+      }
+
+      if (pathname === "/catalog/public.json" && (request.method === "GET" || request.method === "HEAD")) {
+        const snapRl = publicRateLimit("public_snapshot", request, 120, 60000);
+        if (snapRl > 0) return rateLimitResponse(corsHeaders, snapRl);
+        return await respondWithEdgeCache(request, ctx, corsHeaders, "/catalog/public.json",
+          "public, max-age=300, s-maxage=300, stale-while-revalidate=1800",
+          async () => ({ status: 200, body: JSON.stringify(await loadPublicSnapshot(env, projectId, storeOrigin)), contentType: "application/json; charset=utf-8" }));
       }
 
       // تحديث فوري للاقتباسات بعد دفعة دورية في author_quotes/author_snippets:
@@ -6485,6 +6495,64 @@ async function conventionalBookKey(bucket, bookId) {
     try { if (await bucket.head(k)) return k; } catch (_) {}
   }
   return "";
+}
+
+
+function deriveCategoriesFromBooks(items) {
+  const map = new Map();
+  for (const b of items || []) {
+    const name = String(b.category || "").trim();
+    if (!name) continue;
+    if (!map.has(name)) map.set(name, { id: b.categoryId || name, name, order: map.size, branches: [] });
+    const branch = String(b.branch || "").trim();
+    const cat = map.get(name);
+    if (branch && !cat.branches.includes(branch)) cat.branches.push(branch);
+  }
+  return [...map.values()];
+}
+function publicSnapshotPick(doc, fields) {
+  const out = { id: doc.id };
+  for (const f of fields) if (doc[f] !== undefined) out[f] = doc[f];
+  return out;
+}
+async function loadPublicSnapshot(env, projectId, storeOrigin) {
+  const bucket = resolveR2Bucket(env);
+  if (publicSnapshotMemo.bucket !== bucket) publicSnapshotMemo = { at: 0, value: null, bucket, lastRefreshAttempt: 0 };
+  if (publicSnapshotMemo.value && Date.now() - publicSnapshotMemo.at < CATALOG_MEMO_MS) return publicSnapshotMemo.value;
+  let cached = null;
+  if (bucket) {
+    try { const o = await bucket.get(PUBLIC_SNAPSHOT_R2_KEY); if (o) cached = JSON.parse(await o.text()); } catch (_) {}
+  }
+  const age = cached ? Date.now() - Date.parse(cached.cachedAt || 0) : Infinity;
+  if (cached && (age < CATALOG_R2_TTL_MS || firestoreQuotaOpen() || Date.now() - publicSnapshotMemo.lastRefreshAttempt < 30*60*1000)) {
+    publicSnapshotMemo = { ...publicSnapshotMemo, at: Date.now(), value: { ...cached, source: "r2-cache" } };
+    return publicSnapshotMemo.value;
+  }
+  publicSnapshotMemo.lastRefreshAttempt = Date.now();
+  try {
+    const [cat, pub, branding, labels, runtime, tags, packages, bundles] = await Promise.all([
+      loadPublicCatalog(env, projectId, storeOrigin),
+      fetchFirestoreDoc("settings/public", null, projectId),
+      fetchFirestoreDoc("settings/branding", null, projectId),
+      fetchFirestoreDoc("settings/labels", null, projectId),
+      fetchFirestoreDoc("settings/runtime", null, projectId),
+      fetchFirestoreDoc("settings/tags_index", null, projectId),
+      listFirestoreCollection("packages", projectId, null).catch(() => []),
+      listFirestoreCollection("bundles", projectId, null).catch(() => [])
+    ]);
+    const value = { ok: true, source: "firestore", cachedAt: new Date().toISOString(),
+      categories: deriveCategoriesFromBooks(cat.items),
+      settings: { public: pub || {}, branding: branding || {}, labels: labels || {}, runtime: runtime || {}, tags_index: tags || {} },
+      packages: packages.filter((x) => x.active !== false && x.hidden !== true).map((x) => publicSnapshotPick(x, ["name","description","promoTagline","durationDays","maxDevices","maxProfiles","trialDays","graceDays","maxDownloads","features","isPopular","sortOrder","active","hidden"])),
+      bundles: bundles.filter((x) => x.active !== false && x.published !== false && x.hidden !== true).map((x) => publicSnapshotPick(x, ["title","name","description","summary","bookIds","books","items","book_ids","active","published","hidden","status"])) };
+    if (bucket) await bucket.put(PUBLIC_SNAPSHOT_R2_KEY, JSON.stringify(value), { httpMetadata: { contentType: "application/json" } }).catch(() => {});
+    publicSnapshotMemo = { ...publicSnapshotMemo, at: Date.now(), value };
+    return value;
+  } catch (_) {
+    if (cached) return { ...cached, source: "r2-cache" };
+    const cat = await loadPublicCatalog(env, projectId, storeOrigin).catch(() => ({ items: [] }));
+    return { ok: true, source: "fallback", cachedAt: new Date().toISOString(), categories: deriveCategoriesFromBooks(cat.items), settings: {}, packages: [], bundles: [] };
+  }
 }
 
 async function loadPublicCatalog(env, projectId, storeOrigin, opts = {}) {
@@ -13053,7 +13121,7 @@ export const __test = {
   singleCouponCode, couponEligibleAmount, couponDiscountAmount, couponPerCustomerLimit, shippingConfig,
   seoHtmlPage, parseBundleIds, bundleBookIds, isActiveBundle, bundlePricing, bundleAvailability,
   buildBundlePage, buildBundleSvg, buildSeoSectionPage, slugifySeo, catalogFallbackDoc,
-  cleanText, escapeXml, deriveAuthorsFromBooks, loadQuotes, localizeQuote, quoteI18nFields, quoteTagFields, normalizeQuoteLabels, normalizeQuoteLabel, quotesVersion, finalizeQuotes, sanitizeQuoteTaste, rankQuotesForTaste, parseQuoteSince, sanitizeRotationSeconds, readQuotesRotationSeconds, QUOTES_R2_TTL_MS, QUOTES_MEMO_MS, FALLBACK_QUOTES, loadPublicCatalog, readReaderIndex, firestoreQuotaOpen,
+  cleanText, escapeXml, deriveAuthorsFromBooks, loadQuotes, localizeQuote, quoteI18nFields, quoteTagFields, normalizeQuoteLabels, normalizeQuoteLabel, quotesVersion, finalizeQuotes, sanitizeQuoteTaste, rankQuotesForTaste, parseQuoteSince, sanitizeRotationSeconds, readQuotesRotationSeconds, QUOTES_R2_TTL_MS, QUOTES_MEMO_MS, FALLBACK_QUOTES, loadPublicCatalog, loadPublicSnapshot, deriveCategoriesFromBooks, readReaderIndex, firestoreQuotaOpen,
   STORE_CURRENCIES, PAYPAL_CURRENCIES, defaultCurrencyConfig, sanitizeCurrencyConfig,
   publicCurrencyConfig, canManageCurrency, convertPrice, roundConverted,
   normalizeCurrencyRequest, computeCurrencyPreview, currencyPreviewHash,
@@ -13082,6 +13150,7 @@ export const __test = {
     catalogMemo = { at: 0, value: null, promise: null, lastRefreshAttempt: 0, bucket: null };
     readerIndexMemo = { at: 0, value: null, bucket: null };
     catalogCacheMemo = { at: 0, value: null, bucket: null };
+    publicSnapshotMemo = { at: 0, value: null, bucket: null, lastRefreshAttempt: 0 };
     previewMemo = { at: 0, value: null, bucket: null };
     healthMemo = { at: 0, key: "", bucket: null, payload: null };
     appConfigMemo = { at: 0, value: null, bucket: null };
