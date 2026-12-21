@@ -10436,6 +10436,15 @@ function shortProviderError(prefix, status) {
   return `${prefix}_http_${Number(status) || 0}`; // بلا جسم رد ولا أسرار
 }
 
+/* سبب رفض المزود بصيغة آمنة للتشخيص: اسم الخطأ ورسالته فقط،
+ * منقّحة ومقصوصة، بلا مفاتيح ولا جسم رد كامل. */
+function providerErrorDetail(json) {
+  const name = String(json?.name || json?.code || json?.error?.name || "").replace(/[^a-zA-Z0-9_.-]/g, "").slice(0, 60);
+  const message = String(json?.message || json?.error?.message || (typeof json?.error === "string" ? json.error : ""))
+    .replace(/[\r\n\t]+/g, " ").slice(0, 180);
+  return [name, message].filter(Boolean).join(": ");
+}
+
 const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /* عدّاد حصة البريد اليومي/الشهري لكل مزود على حدة في R2 الخاص؛
@@ -10513,7 +10522,7 @@ async function sendEmailViaProvider(env, pc, provider, msg, html) {
       })
     });
     const json = await res.json().catch(() => ({}));
-    return { res, id: String(json.id || "") };
+    return { res, id: String(json.id || ""), detail: providerErrorDetail(json) };
   }
   if (provider === "brevo") {
     const res = await fetch("https://api.brevo.com/v3/smtp/email", {
@@ -10528,7 +10537,7 @@ async function sendEmailViaProvider(env, pc, provider, msg, html) {
       })
     });
     const json = await res.json().catch(() => ({}));
-    return { res, id: String(json.messageId || "") };
+    return { res, id: String(json.messageId || ""), detail: providerErrorDetail(json) };
   }
   if (provider === "mailjet") {
     const basic = btoa(`${pc.secrets.mailjetApiKey}:${pc.secrets.mailjetSecretKey}`);
@@ -10549,7 +10558,7 @@ async function sendEmailViaProvider(env, pc, provider, msg, html) {
       })
     });
     const json = await res.json().catch(() => ({}));
-    return { res, id: String(json?.Messages?.[0]?.To?.[0]?.MessageID || "") };
+    return { res, id: String(json?.Messages?.[0]?.To?.[0]?.MessageID || ""), detail: providerErrorDetail(json?.Messages?.[0]?.Errors?.[0] || json) };
   }
   const res = await fetch(String(pc.config.email.mailWebhookUrl || env.MAIL_WEBHOOK_URL), {
     method: "POST",
@@ -10561,33 +10570,38 @@ async function sendEmailViaProvider(env, pc, provider, msg, html) {
     })
   });
   const json = await res.json().catch(() => ({}));
-  return { res, id: String(json.id || json.messageId || "") };
+  return { res, id: String(json.id || json.messageId || ""), detail: providerErrorDetail(json) };
 }
 
 async function dispatchNotificationEmail(env, settings, msg, pc = null) {
   const cfg = pc || (await loadProviderConfig(env));
-  if (!emailEnabledEffective(env, cfg)) {
+  // بريد أمان حرج (رمز تحقق): لا يوقفه مفتاح إشعارات ولا عدّاد حصة داخلي؛
+  // حد المزود الحقيقي وحده يحكمه، ورفضه يظهر بسبب آمن للتشخيص.
+  const critical = msg?.critical === true;
+  if (!critical && !emailEnabledEffective(env, cfg)) {
     return { status: "queued_provider", provider: "none", providerMessageId: "", error: "email_disabled" };
   }
-  const order = emailProviderOrder(settings, cfg, emailProviderAvailability(env, cfg), env);
+  const order = critical
+    ? emailProviderOrder(settings, cfg, emailProviderAvailability(env, cfg), { ...env, EMAIL_ENABLED: "true", EMAIL_PROVIDER: emailEnvConfig(env).provider === "none" ? "auto" : env?.EMAIL_PROVIDER })
+    : emailProviderOrder(settings, cfg, emailProviderAvailability(env, cfg), env);
   if (!order.length) {
     return { status: "queued_provider", provider: "none", providerMessageId: "", error: "email_provider_not_configured" };
   }
   const html = buildBrandedEmailHtml(msg.subject, msg.body, msg.cta || null);
   let lastError = "email_provider_not_configured";
   for (const provider of order) {
-    const usage = await emailUsageState(env, cfg, provider);
+    const usage = critical ? { exhausted: false } : await emailUsageState(env, cfg, provider);
     if (usage.exhausted) { lastError = "email_quota_exhausted"; continue; }
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        const { res, id } = await sendEmailViaProvider(env, cfg, provider, msg, html);
+        const { res, id, detail } = await sendEmailViaProvider(env, cfg, provider, msg, html);
         if (res.ok) {
           await recordEmailSent(env, provider);
           return { status: "sent", provider, providerMessageId: id, error: "" };
         }
         if (res.status === 429) { lastError = `${provider}_rate_limited`; break; }
         if (res.status >= 500 && attempt === 0) { await sleepMs(700); continue; }
-        return { status: "failed", provider, providerMessageId: "", error: shortProviderError(provider, res.status) };
+        return { status: "failed", provider, providerMessageId: "", error: shortProviderError(provider, res.status), detail: detail || "" };
       } catch (_) {
         if (attempt === 0) { await sleepMs(700); continue; }
         lastError = "email_provider_unreachable";
@@ -13040,8 +13054,8 @@ async function handleTotpRoute(request,env,projectId,pathname,corsHeaders){
     if(rec.emailSentAt&&Date.now()-rec.emailSentAt<60000)return jsonResponse({ok:false,message:"انتظر دقيقة قبل طلب رمز جديد."},429,corsHeaders);
     const emailCode=String(Math.floor(100000+ (crypto.getRandomValues(new Uint32Array(1))[0]%900000)));
     rec.emailCodeHash=await totpHash("email:"+emailCode);rec.emailCodeExp=Date.now()+10*60*1000;rec.emailSentAt=Date.now();await save(rec);
-    const outcome=await dispatchNotificationEmail(env,null,{to:user.email,subject:"رمز التحقق بخطوتين — دار صفقات كتابية",body:`رمز التحقق الخاص بك: ${emailCode}\nصالح 10 دقائق. إن لم تطلبه فتجاهل هذه الرسالة وغيّر كلمة مرورك.`}).catch(()=>({status:"failed"}));
-    if(outcome.status!=="sent")return jsonResponse({ok:false,message:"تعذر إرسال البريد الآن؛ استخدم تطبيق المصادقة أو كوداً احتياطياً."},503,corsHeaders);
+    const outcome=await dispatchNotificationEmail(env,null,{critical:true,to:user.email,subject:"رمز التحقق بخطوتين — دار صفقات كتابية",body:`رمز التحقق الخاص بك: ${emailCode}\nصالح 10 دقائق. إن لم تطلبه فتجاهل هذه الرسالة وغيّر كلمة مرورك.`}).catch(()=>({status:"failed"}));
+    if(outcome.status!=="sent")return jsonResponse({ok:false,code:outcome.error||"email_send_failed",provider:outcome.provider||"none",detail:outcome.detail||"",message:"تعذر إرسال البريد الآن؛ استخدم تطبيق المصادقة أو كوداً احتياطياً."},503,corsHeaders);
     return jsonResponse({ok:true,message:"أُرسل رمز إلى بريدك المسجل.",expiresInSeconds:600},200,{...corsHeaders,"Cache-Control":"no-store"});
   }
   if(pathname==="/totp/passkey/register/options"&&request.method==="POST"){
