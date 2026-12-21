@@ -4,7 +4,7 @@ compatibility_date = "2026-01-01"
 
 [vars]
 FIREBASE_PROJECT_ID = "safaqat-kitabiya"
-EMAIL_PROVIDER = "resend"
+EMAIL_PROVIDER = "auto"
 EMAIL_ENABLED = "true"
 INVOICE_FROM_EMAIL = "info@safaqatkitabiya.com"
 NOTIFY_FROM_EMAIL = "info@safaqatkitabiya.com"

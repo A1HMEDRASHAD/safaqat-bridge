@@ -10600,6 +10600,8 @@ async function dispatchNotificationEmail(env, settings, msg, pc = null) {
           return { status: "sent", provider, providerMessageId: id, error: "" };
         }
         if (res.status === 429) { lastError = `${provider}_rate_limited`; break; }
+        // مفتاح مرفوض/منتهٍ عند مزود لا يقتل البريد إن وُجد مزود آخر مهيأ
+        if ((res.status === 401 || res.status === 403) && order.length > 1) { lastError = shortProviderError(provider, res.status); break; }
         if (res.status >= 500 && attempt === 0) { await sleepMs(700); continue; }
         return { status: "failed", provider, providerMessageId: "", error: shortProviderError(provider, res.status), detail: detail || "" };
       } catch (_) {
