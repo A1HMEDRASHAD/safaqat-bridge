@@ -12772,8 +12772,35 @@ async function totpEncrypt(env,obj){const km=await totpKeyMaterial(env);if(!km)t
 async function totpDecrypt(env,blob){const km=await totpKeyMaterial(env);if(!km||!blob?.ct)return null;try{const key=await crypto.subtle.importKey("raw",km,{name:"AES-GCM"},false,["decrypt"]);const pt=await crypto.subtle.decrypt({name:"AES-GCM",iv:b64ToBytes(blob.iv)},key,b64ToBytes(blob.ct));return JSON.parse(new TextDecoder().decode(pt));}catch(_){return null;}}
 async function totpHash(s){const d=new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode("safaqat-backup:"+s)));return[...d].map(b=>b.toString(16).padStart(2,"0")).join("");}
 function totpBackupCodes(){const codes=[];for(let i=0;i<8;i++){const b=crypto.getRandomValues(new Uint8Array(5));codes.push(totpBase32Encode(b).slice(0,8).toLowerCase());}return codes;}
-async function totpSessionToken(env,uid){const km=await totpKeyMaterial(env);const payload=btoa(JSON.stringify({uid,exp:Date.now()+12*3600*1000})).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");const key=await crypto.subtle.importKey("raw",km,{name:"HMAC",hash:"SHA-256"},false,["sign"]);const sig=new Uint8Array(await crypto.subtle.sign("HMAC",key,new TextEncoder().encode(payload)));return payload+"."+bytesToB64(sig).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");}
+async function totpSessionToken(env,uid,hours=12){const km=await totpKeyMaterial(env);const payload=btoa(JSON.stringify({uid,exp:Date.now()+hours*3600*1000})).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");const key=await crypto.subtle.importKey("raw",km,{name:"HMAC",hash:"SHA-256"},false,["sign"]);const sig=new Uint8Array(await crypto.subtle.sign("HMAC",key,new TextEncoder().encode(payload)));return payload+"."+bytesToB64(sig).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");}
 async function totpSessionValid(env,uid,token){try{const[p,s]=String(token||"").split(".");if(!p||!s)return false;const km=await totpKeyMaterial(env);if(!km)return false;const key=await crypto.subtle.importKey("raw",km,{name:"HMAC",hash:"SHA-256"},false,["verify"]);const sig=decodeBase64UrlToBytes(s);if(!await crypto.subtle.verify("HMAC",key,sig,new TextEncoder().encode(p)))return false;const data=JSON.parse(decodeBase64UrlToString(p));return data.uid===uid&&data.exp>Date.now();}catch(_){return false;}}
+
+function b64uEncode(bytes){return bytesToB64(bytes).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");}
+function cborParse(buf,off=0){const b=buf[off];const major=b>>5;let arg=b&31;let p=off+1;
+ if(arg===24){arg=buf[p];p+=1;}else if(arg===25){arg=(buf[p]<<8)|buf[p+1];p+=2;}else if(arg===26){arg=buf[p]*2**24+(buf[p+1]<<16)+(buf[p+2]<<8)+buf[p+3];p+=4;}
+ else if(arg===27){arg=Number(BigInt("0x"+[...buf.slice(p,p+8)].map(x=>x.toString(16).padStart(2,"0")).join("")));p+=8;}
+ if(major===0)return{value:arg,next:p};
+ if(major===1)return{value:-1-arg,next:p};
+ if(major===2||major===3){const slice=buf.slice(p,p+arg);return{value:major===2?slice:new TextDecoder().decode(slice),next:p+arg};}
+ if(major===4){const arr=[];for(let i=0;i<arg;i++){const r=cborParse(buf,p);arr.push(r.value);p=r.next;}return{value:arr,next:p};}
+ if(major===5){const map=new Map();for(let i=0;i<arg;i++){const k=cborParse(buf,p);const v=cborParse(buf,k.next);map.set(k.value,v.value);p=v.next;}return{value:map,next:p};}
+ if(major===7)return{value:arg===20?false:arg===21?true:null,next:p};
+ throw new Error("CBOR_UNSUPPORTED");}
+const PASSKEY_ORIGINS=["https://safaqatkitabiya.com","https://www.safaqatkitabiya.com","https://kontrol.safaqatkitabiya.com","https://app.safaqatkitabiya.com"];
+async function passkeyClientDataOk(clientDataB64,challenge,type){
+ try{const cd=JSON.parse(decodeBase64UrlToString(clientDataB64));
+  return cd.type===type&&cd.challenge===challenge&&PASSKEY_ORIGINS.includes(cd.origin)?cd:null;}catch(_){return null;}}
+async function passkeyVerifySignature(cred,authData,clientDataHash,sig){
+ const data=new Uint8Array(authData.length+clientDataHash.length);data.set(authData);data.set(clientDataHash,authData.length);
+ if(cred.alg===-7){const key=await crypto.subtle.importKey("jwk",{kty:"EC",crv:"P-256",x:cred.x,y:cred.y}, {name:"ECDSA",namedCurve:"P-256"},false,["verify"]);
+  // DER -> raw r||s
+  let p=0;if(sig[p++]!==0x30)return false;let len=sig[p++];if(len&0x80)p+=len&0x7f;
+  const readInt=()=>{if(sig[p++]!==0x02)return null;const l=sig[p++];let v=sig.slice(p,p+l);p+=l;while(v.length>32&&v[0]===0)v=v.slice(1);const out=new Uint8Array(32);out.set(v,32-v.length);return out;};
+  const r=readInt(),s2=readInt();if(!r||!s2)return false;const raw=new Uint8Array(64);raw.set(r);raw.set(s2,32);
+  return crypto.subtle.verify({name:"ECDSA",hash:"SHA-256"},key,raw,data);}
+ if(cred.alg===-257){const key=await crypto.subtle.importKey("jwk",{kty:"RSA",n:cred.n,e:cred.e},{name:"RSASSA-PKCS1-v1_5",hash:"SHA-256"},false,["verify"]);
+  return crypto.subtle.verify("RSASSA-PKCS1-v1_5",key,sig,data);}
+ return false;}
 async function handleTotpRoute(request,env,projectId,pathname,corsHeaders){
   const user=await requireFirebaseUser(request,projectId);
   if(!user)return jsonResponse({ok:false,code:"AUTH_REQUIRED",message:"سجل الدخول أولاً."},401,{...corsHeaders,"Cache-Control":"no-store"});
@@ -12787,7 +12814,8 @@ async function handleTotpRoute(request,env,projectId,pathname,corsHeaders){
   const checkCode=async(r)=>{
     if(!r?.secret)return false;
     if(r.lockedUntil&&r.lockedUntil>Date.now())return false;
-    let ok=await totpVerifyCode(r.secret,code);
+    let ok=r.secret?await totpVerifyCode(r.secret,code):false;
+    if(!ok&&r.emailCodeHash&&r.emailCodeExp>Date.now()&&/^\d{6}$/.test(code)){ok=(await totpHash("email:"+code))===r.emailCodeHash;if(ok){r.emailCodeHash="";r.emailCodeExp=0;}}
     let usedBackup=-1;
     if(!ok&&code.length>=8){const h=await totpHash(code.toLowerCase().replace(/[^a-z2-7]/g,""));usedBackup=(r.backupHashes||[]).indexOf(h);ok=usedBackup>=0;}
     if(ok){r.failures=0;r.lockedUntil=0;if(usedBackup>=0)r.backupHashes.splice(usedBackup,1);await save(r);}
@@ -12796,7 +12824,7 @@ async function handleTotpRoute(request,env,projectId,pathname,corsHeaders){
   };
   if(pathname==="/totp/status"){
     const verified=await totpSessionValid(env,user.uid,request.headers.get("X-Totp-Session")||"");
-    return jsonResponse({ok:true,enabled:Boolean(rec?.enabled),pending:Boolean(rec?.pendingSecret),backupRemaining:(rec?.backupHashes||[]).length,verified},200,{...corsHeaders,"Cache-Control":"no-store"});
+    return jsonResponse({ok:true,enabled:Boolean(rec?.enabled||(rec?.passkeys||[]).length),totpEnabled:Boolean(rec?.enabled),passkeys:(rec?.passkeys||[]).length,pending:Boolean(rec?.pendingSecret),backupRemaining:(rec?.backupHashes||[]).length,verified,email:user.email||""},200,{...corsHeaders,"Cache-Control":"no-store"});
   }
   if(pathname==="/totp/enroll/start"&&request.method==="POST"){
     if(rec?.enabled)return jsonResponse({ok:false,message:"المصادقة مفعلة أصلاً؛ عطّلها أولاً برمز حالي."},409,corsHeaders);
@@ -12814,10 +12842,10 @@ async function handleTotpRoute(request,env,projectId,pathname,corsHeaders){
     return jsonResponse({ok:true,enabled:true,backupCodes:codes,session:await totpSessionToken(env,user.uid)},200,{...corsHeaders,"Cache-Control":"no-store"});
   }
   if(pathname==="/totp/verify"&&request.method==="POST"){
-    if(!rec?.enabled)return jsonResponse({ok:true,enabled:false,verified:true},200,corsHeaders);
+    if(!rec?.enabled&&!(rec?.passkeys||[]).length)return jsonResponse({ok:true,enabled:false,verified:true},200,corsHeaders);
     if(rec.lockedUntil&&rec.lockedUntil>Date.now())return jsonResponse({ok:false,code:"TOTP_LOCKED",retryAfterSeconds:Math.ceil((rec.lockedUntil-Date.now())/1000),message:"محاولات كثيرة؛ انتظر ثم حاول."},429,corsHeaders);
     if(!await checkCode(rec))return jsonResponse({ok:false,message:"رمز المصادقة غير صحيح."},401,corsHeaders);
-    return jsonResponse({ok:true,enabled:true,verified:true,backupRemaining:rec.backupHashes.length,session:await totpSessionToken(env,user.uid)},200,{...corsHeaders,"Cache-Control":"no-store"});
+    return jsonResponse({ok:true,enabled:true,verified:true,backupRemaining:(rec.backupHashes||[]).length,session:await totpSessionToken(env,user.uid,body.remember?24*30:12),trustedDays:body.remember?30:0},200,{...corsHeaders,"Cache-Control":"no-store"});
   }
   if(pathname==="/totp/disable"&&request.method==="POST"){
     if(!rec?.enabled)return jsonResponse({ok:true,enabled:false},200,corsHeaders);
@@ -12830,12 +12858,76 @@ async function handleTotpRoute(request,env,projectId,pathname,corsHeaders){
     const codes=totpBackupCodes();rec.backupHashes=await Promise.all(codes.map(totpHash));await save(rec);
     return jsonResponse({ok:true,backupCodes:codes},200,{...corsHeaders,"Cache-Control":"no-store"});
   }
+
+  if(pathname==="/totp/email/send"&&request.method==="POST"){
+    if(!rec?.enabled&&!(rec?.passkeys||[]).length)return jsonResponse({ok:false,message:"المصادقة غير مفعلة."},400,corsHeaders);
+    if(rec.emailSentAt&&Date.now()-rec.emailSentAt<60000)return jsonResponse({ok:false,message:"انتظر دقيقة قبل طلب رمز جديد."},429,corsHeaders);
+    const emailCode=String(Math.floor(100000+ (crypto.getRandomValues(new Uint32Array(1))[0]%900000)));
+    rec.emailCodeHash=await totpHash("email:"+emailCode);rec.emailCodeExp=Date.now()+10*60*1000;rec.emailSentAt=Date.now();await save(rec);
+    const outcome=await dispatchNotificationEmail(env,null,{to:user.email,subject:"رمز التحقق بخطوتين — دار صفقات كتابية",body:`رمز التحقق الخاص بك: ${emailCode}\nصالح 10 دقائق. إن لم تطلبه فتجاهل هذه الرسالة وغيّر كلمة مرورك.`}).catch(()=>({status:"failed"}));
+    if(outcome.status!=="sent")return jsonResponse({ok:false,message:"تعذر إرسال البريد الآن؛ استخدم تطبيق المصادقة أو كوداً احتياطياً."},503,corsHeaders);
+    return jsonResponse({ok:true,message:"أُرسل رمز إلى بريدك المسجل.",expiresInSeconds:600},200,{...corsHeaders,"Cache-Control":"no-store"});
+  }
+  if(pathname==="/totp/passkey/register/options"&&request.method==="POST"){
+    const verified=await totpSessionValid(env,user.uid,request.headers.get("X-Totp-Session")||"");
+    if(rec?.enabled&&!verified)return jsonResponse({ok:false,message:"تحقق بخطوتين أولاً قبل إضافة مفتاح مرور."},401,corsHeaders);
+    const challenge=b64uEncode(crypto.getRandomValues(new Uint8Array(32)));
+    const next=rec||{enabled:false,backupHashes:[],failures:0};next.passkeyChallenge=challenge;next.passkeyChallengeExp=Date.now()+5*60*1000;await save(next);
+    return jsonResponse({ok:true,challenge,userId:b64uEncode(new TextEncoder().encode(user.uid)),userName:user.email||user.uid,exclude:(next.passkeys||[]).map(c=>c.id)},200,{...corsHeaders,"Cache-Control":"no-store"});
+  }
+  if(pathname==="/totp/passkey/register/verify"&&request.method==="POST"){
+    if(!rec?.passkeyChallenge||rec.passkeyChallengeExp<Date.now())return jsonResponse({ok:false,message:"انتهت جلسة مفتاح المرور؛ حاول مجدداً."},400,corsHeaders);
+    const cd=await passkeyClientDataOk(body.clientDataJSON,rec.passkeyChallenge,"webauthn.create");
+    if(!cd)return jsonResponse({ok:false,message:"بيانات مفتاح المرور غير صالحة."},400,corsHeaders);
+    try{
+      const att=cborParse(decodeBase64UrlToBytes(body.attestationObject)).value;
+      const authData=att.get("authData");const rpId=new URL(cd.origin).hostname;
+      const rpHash=new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(rpId)));
+      if(!rpHash.every((v,i)=>authData[i]===v)||!(authData[32]&0x01)||!(authData[32]&0x40))throw new Error("flags");
+      const credLen=(authData[53]<<8)|authData[54];const credId=authData.slice(55,55+credLen);
+      const cose=cborParse(authData,55+credLen).value;const alg=cose.get(3);
+      const cred={id:b64uEncode(credId),alg,rpId,createdAt:new Date().toISOString()};
+      if(alg===-7){cred.x=b64uEncode(cose.get(-2));cred.y=b64uEncode(cose.get(-3));}
+      else if(alg===-257){cred.n=b64uEncode(cose.get(-1));cred.e=b64uEncode(cose.get(-2));}
+      else throw new Error("alg");
+      rec.passkeys=[...(rec.passkeys||[]).filter(c=>c.id!==cred.id),cred];rec.passkeyChallenge="";await save(rec);
+      return jsonResponse({ok:true,passkeys:rec.passkeys.length,session:await totpSessionToken(env,user.uid)},200,{...corsHeaders,"Cache-Control":"no-store"});
+    }catch(_){return jsonResponse({ok:false,message:"تعذر تسجيل مفتاح المرور."},400,corsHeaders);}
+  }
+  if(pathname==="/totp/passkey/auth/options"&&request.method==="POST"){
+    if(!(rec?.passkeys||[]).length)return jsonResponse({ok:false,message:"لا مفتاح مرور مسجل."},400,corsHeaders);
+    const challenge=b64uEncode(crypto.getRandomValues(new Uint8Array(32)));
+    rec.passkeyChallenge=challenge;rec.passkeyChallengeExp=Date.now()+5*60*1000;await save(rec);
+    return jsonResponse({ok:true,challenge,allow:rec.passkeys.map(c=>({id:c.id,rpId:c.rpId}))},200,{...corsHeaders,"Cache-Control":"no-store"});
+  }
+  if(pathname==="/totp/passkey/auth/verify"&&request.method==="POST"){
+    if(!rec?.passkeyChallenge||rec.passkeyChallengeExp<Date.now())return jsonResponse({ok:false,message:"انتهت جلسة مفتاح المرور؛ حاول مجدداً."},400,corsHeaders);
+    const cd=await passkeyClientDataOk(body.clientDataJSON,rec.passkeyChallenge,"webauthn.get");
+    const cred=(rec.passkeys||[]).find(c=>c.id===body.id);
+    if(!cd||!cred)return jsonResponse({ok:false,message:"مفتاح المرور غير معروف."},401,corsHeaders);
+    try{
+      const authData=decodeBase64UrlToBytes(body.authenticatorData);
+      const rpHash=new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(cred.rpId)));
+      if(!rpHash.every((v,i)=>authData[i]===v)||!(authData[32]&0x01))throw new Error("flags");
+      const cdHash=new Uint8Array(await crypto.subtle.digest("SHA-256",decodeBase64UrlToBytes(body.clientDataJSON)));
+      const ok=await passkeyVerifySignature(cred,authData,cdHash,decodeBase64UrlToBytes(body.signature));
+      if(!ok)throw new Error("sig");
+      rec.passkeyChallenge="";rec.failures=0;await save(rec);
+      return jsonResponse({ok:true,verified:true,session:await totpSessionToken(env,user.uid,body.remember?24*30:12)},200,{...corsHeaders,"Cache-Control":"no-store"});
+    }catch(_){return jsonResponse({ok:false,message:"فشل تحقق مفتاح المرور."},401,corsHeaders);}
+  }
+  if(pathname==="/totp/passkey/remove"&&request.method==="POST"){
+    const verified=await totpSessionValid(env,user.uid,request.headers.get("X-Totp-Session")||"");
+    if(!verified)return jsonResponse({ok:false,message:"تحقق أولاً."},401,corsHeaders);
+    rec.passkeys=[];await save(rec);
+    return jsonResponse({ok:true,passkeys:0},200,corsHeaders);
+  }
   return jsonResponse({ok:false,message:"المسار غير موجود."},404,corsHeaders);
 }
 
 // للاختبارات المحلية فقط
 export const __test = {
-  totpCode, totpVerifyCode, totpBase32Encode, totpBase32Decode, handleTotpRoute,
+  totpCode, totpVerifyCode, totpBase32Encode, totpBase32Decode, handleTotpRoute, cborParse, passkeyVerifySignature,
   buildInvoicePdf, shapeArabic, visualSegments, hasPermission, flagOn, normalizePermissions,
   renderNotificationTemplate, normalizePhone, eventTemplateKey, adminDefaultPermissions,
   sanitizeNotificationSettings, sanitizeNotificationTemplates, mergeNotificationTemplates, notificationVars, paymentInfoOf, invoiceNumberOf, subscriptionEndOf, currencyCodeOf, buildInvoiceData, OFFICIAL_SUPPORT_EMAIL,
