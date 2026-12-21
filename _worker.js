@@ -3009,14 +3009,18 @@ async function resolveSubscriptionAccessUncached(env, projectId, user) {
     `subscriptions/${encodeURIComponent(user.email)}`, readToken, projectId
   );
   const active = isSubscriptionDocActive(sub, user);
-  let maxDevices = validDeviceLimit(sub?.maxDevicesOverride) ?? validDeviceLimit(sub?.maxDevices);
-  let limitSource = maxDevices ? "subscription" : "";
+  let maxDevices = validDeviceLimit(sub?.maxDevicesOverride);
+  let limitSource = maxDevices ? "subscription_override" : "";
   if (active && !maxDevices && sub?.packageId) {
     const pkg = await fetchFirestoreDoc(
       `packages/${encodeURIComponent(String(sub.packageId))}`, readToken, projectId
     ).catch(() => null);
     maxDevices = validDeviceLimit(pkg?.maxDevices);
     if (maxDevices) limitSource = "package";
+  }
+  if (!maxDevices) {
+    maxDevices = validDeviceLimit(sub?.maxDevices);
+    if (maxDevices) limitSource = "subscription";
   }
   if (!maxDevices) {
     const runtime = await fetchFirestoreDoc("settings/runtime", readToken, projectId).catch(() => null);
@@ -9249,6 +9253,7 @@ function paidSubscriptionPatch(order, prevSub, nowIso) {
       packageId: order.packageId || "custom",
       packageName: order.packageName || `باقة ${days} يوم`,
       maxDevices: validDeviceLimit(order.maxDevices) ?? DEVICE_LIMIT_DEFAULT,
+      maxDevicesOverride: null,
       expiresAt: new Date(base + days * 864e5).toISOString(),
       source: "paypal_online",
       ticketCode: order.ticketCode || "",

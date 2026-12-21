@@ -939,7 +939,7 @@ test("منطق نقي: نشاط الاشتراك وحد الأجهزة ومعر�
 test("أجهزة: تسجيل حتى الحد، رفض فوقه، خروج يحرر مقعداً، وبوابة /read الكامل والتنزيل", async () => {
   db.settings.runtime = { defaultMaxDevices: 4 };
   db.subscriptions["cust@example.com"] = {
-    email: "cust@example.com", status: "active", packageId: "p1", maxDevices: 2,
+    email: "cust@example.com", status: "active", packageId: "p1", maxDevices: 5, maxDevicesOverride: 2,
     expiresAt: new Date(Date.now() + 30 * 86400000).toISOString()
   };
   const devH = (t, d) => ({ headers: { ...auth(t), "X-Device-Id": d } });
@@ -948,7 +948,7 @@ test("أجهزة: تسجيل حتى الحد، رفض فوقه، خروج يحر
   const empty = await (await call("/devices", { headers: auth(cust) })).json();
   assert.equal(empty.subscriptionActive, true);
   assert.equal(empty.maxDevices, 2);
-  assert.equal(empty.limitSource, "subscription");
+  assert.equal(empty.limitSource, "subscription_override");
   assert.equal(empty.deviceCount, 0);
 
   // بلا اشتراك: القائمة تعرض حد إعداد الكنترول، والتسجيل مرفوض
@@ -1092,11 +1092,10 @@ test("سباق تسجيل جهازين على آخر مقعد: واحد فقط �
 
 test("خفض حد الأجهزة يطرد الأحدث، وتجاوز المشترك يتقدم، وطلب بلا حد باقة يأخذ العام", async () => {
   // cust: حد 2 وجهاز واحد مسجل (dev_aaaa0001) من الاختبارات السابقة
-  db.subscriptions["cust@example.com"].maxDevices = 2;
-  delete db.subscriptions["cust@example.com"].maxDevicesOverride;
+  db.subscriptions["cust@example.com"].maxDevicesOverride = 2;
   assert.equal((await call("/devices/register", json(cust, { deviceId: "dev_bbbb0002" }))).status, 201);
   // خفض الحد إلى 1: الأقدم يقرأ، الأحدث يُرفض قراءة وتسجيلاً
-  db.subscriptions["cust@example.com"].maxDevices = 1;
+  db.subscriptions["cust@example.com"].maxDevicesOverride = 1;
   const devH = (d) => ({ headers: { ...auth(cust), "X-Device-Id": d } });
   assert.equal((await call("/read?bookId=b1", devH("dev_aaaa0001"))).status, 200);
   const overRead = await call("/read?bookId=b1", devH("dev_bbbb0002"));
@@ -1107,10 +1106,9 @@ test("خفض حد الأجهزة يطرد الأحدث، وتجاوز المشت
   db.subscriptions["cust@example.com"].maxDevicesOverride = 3;
   const list = await (await call("/devices", { headers: auth(cust) })).json();
   assert.equal(list.maxDevices, 3);
-  assert.equal(list.limitSource, "subscription");
+  assert.equal(list.limitSource, "subscription_override");
   assert.equal((await call("/read?bookId=b1", devH("dev_bbbb0002"))).status, 200);
-  delete db.subscriptions["cust@example.com"].maxDevicesOverride;
-  db.subscriptions["cust@example.com"].maxDevices = 2;
+  db.subscriptions["cust@example.com"].maxDevicesOverride = 2;
 
   // باقة بلا maxDevices: طلب الاشتراك يأخذ حد الكنترول العام (4 في هذه المحاكاة)
   db.packages.p2 = { name: "VIP سنوي", price: 100, durationDays: 365, active: true };
@@ -1119,4 +1117,33 @@ test("خفض حد الأجهزة يطرد الأحدث، وتجاوز المشت
   const data = await res.json();
   assert.equal(data.maxDevices, 4);
   assert.equal(db.subscription_orders[data.orderId].maxDevices, 4);
+});
+
+test("باقة مرنة 1 ثم 3 ثم 5: الثاني مرفوض عند حد جهاز، وتعديل الكنترول يسري والإلغاء يحرر", async () => {
+  const u = token("u-flex", "flex@example.com");
+  db.packages.pFlex = { name: "مرنة", price: 100, durationDays: 30, maxDevices: 1, maxProfiles: 2, active: true };
+  db.subscriptions["flex@example.com"] = {
+    email: "flex@example.com", status: "active", packageId: "pFlex", maxDevices: 5,
+    expiresAt: new Date(Date.now() + 86400000).toISOString()
+  };
+  const reg = (d) => call("/devices/register", json(u, { deviceId: d }));
+  assert.equal((await reg("dev_flex0001")).status, 201);
+  const second = await reg("dev_flex0002");
+  assert.equal(second.status, 403);
+  assert.equal((await second.json()).code, "DEVICE_LIMIT_REACHED");
+  db.packages.pFlex.maxDevices = 3;
+  assert.equal((await reg("dev_flex0002")).status, 201);
+  assert.equal((await reg("dev_flex0003")).status, 201);
+  assert.equal((await reg("dev_flex0004")).status, 403);
+  db.packages.pFlex.maxDevices = 5;
+  assert.equal((await reg("dev_flex0004")).status, 201);
+  assert.equal((await reg("dev_flex0005")).status, 201);
+  assert.equal((await reg("dev_flex0006")).status, 403);
+  const out = await (await call("/devices/revoke", json(u, { deviceId: "dev_flex0005" }))).json();
+  assert.equal(out.revoked, true);
+  assert.equal((await reg("dev_flex0006")).status, 201);
+  const list = await (await call("/devices", { headers: auth(u) })).json();
+  assert.equal(list.maxDevices, 5);
+  assert.equal(list.limitSource, "package");
+  assert.equal(list.deviceCount, 5);
 });
