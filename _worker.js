@@ -12573,7 +12573,7 @@ function sanitizeAppConfig(raw = {}) {
   return {
     minVersionCode: Math.max(1, Math.floor(Number(raw.minVersionCode) || 1)),
     minVersionName: gateClean(raw.minVersionName || "1.0.0", 30),
-    latestVersionCode: Math.max(0, Math.floor(Number(raw.latestVersionCode) || 0)),
+    latestVersionCode: Math.max(24, Math.floor(Number(raw.latestVersionCode) || 0)), // لا يقل عن بذرة 1.5.4 المنشورة
     maintenance: {
       enabled: m.enabled === true,
       message: gateClean(m.message || "نقوم بصيانة قصيرة، عد بعد قليل.", 300),
