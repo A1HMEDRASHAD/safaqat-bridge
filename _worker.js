@@ -1495,6 +1495,10 @@ export default {
         if (apRes) return apRes;
       }
 
+      if (pathname.startsWith("/passkey/login/")) {
+        const pRes = await handlePasskeyLoginRoute(request, env, pathname, corsHeaders);
+        if (pRes) return pRes;
+      }
       if (pathname.startsWith("/totp/")) {
         const tRes = await handleTotpRoute(request, env, projectId, pathname, corsHeaders);
         if (tRes) return tRes;
@@ -13158,7 +13162,71 @@ function cborParse(buf,off=0){const b=buf[off];const major=b>>5;let arg=b&31;let
  if(major===5){const map=new Map();for(let i=0;i<arg;i++){const k=cborParse(buf,p);const v=cborParse(buf,k.next);map.set(k.value,v.value);p=v.next;}return{value:map,next:p};}
  if(major===7)return{value:arg===20?false:arg===21?true:null,next:p};
  throw new Error("CBOR_UNSUPPORTED");}
-const PASSKEY_ORIGINS=["https://safaqatkitabiya.com","https://www.safaqatkitabiya.com","https://kontrol.safaqatkitabiya.com","https://app.safaqatkitabiya.com"];
+const PASSKEY_ORIGINS=["https://safaqatkitabiya.com","https://www.safaqatkitabiya.com","https://kontrol.safaqatkitabiya.com","https://app.safaqatkitabiya.com",
+/* SAAD Android Credential Manager (Google Password Manager / Samsung Pass):
+   clientData origin is the app signing-cert hash, RP app.safaqatkitabiya.com */
+"android:apk-key-hash:QTNLVtTsH2IKLyJSrF5rUciXT4wcKi3cfzACZEoaJ08",
+"android:apk-key-hash:skzNzppVX-UX6WxD3YpwQz7frhHUaa91a6hBJ0z9x6Y"];
+const PASSKEY_RP_ID="app.safaqatkitabiya.com";
+function passkeyRpIdOf(cd,body){
+  if(String(cd?.origin||"").startsWith("android:apk-key-hash:"))return PASSKEY_RP_ID;
+  try{return new URL(cd.origin).hostname;}catch(_){return String(body?.rpId||"");}
+}
+async function firebaseCustomToken(env,uid){
+  const sa=parseServiceAccount(env);if(!sa)return null;
+  try{
+    const pem=sa.privateKey.replace(/\\n/g,"\n");
+    const b64=pem.replace(/-----[^-]+-----/g,"").replace(/\s+/g,"");
+    const der=decodeBase64UrlToBytes(b64.replace(/\+/g,"-").replace(/\//g,"_"));
+    const key=await crypto.subtle.importKey("pkcs8",der,{name:"RSASSA-PKCS1-v1_5",hash:"SHA-256"},false,["sign"]);
+    const now=Math.floor(Date.now()/1000);
+    const enc=(obj)=>b64uEncode(new TextEncoder().encode(JSON.stringify(obj)));
+    const unsigned=`${enc({alg:"RS256",typ:"JWT"})}.${enc({iss:sa.email,sub:sa.email,aud:"https://identitytoolkit.googleapis.com/google.identity.identitytoolkit.v1.IdentityToolkit",iat:now,exp:now+3600,uid:String(uid)})}`;
+    const sig=await crypto.subtle.sign("RSASSA-PKCS1-v1_5",key,new TextEncoder().encode(unsigned));
+    return `${unsigned}.${b64uEncode(new Uint8Array(sig))}`;
+  }catch(_){return null;}
+}
+/* Passkey sign-in (unauthenticated, discoverable credential):
+   options -> system sheet -> verify signature -> Firebase custom token. */
+async function handlePasskeyLoginRoute(request,env,pathname,corsHeaders){
+  const bucket=resolveR2Bucket(env);
+  if(!bucket)return jsonResponse({ok:false,message:"التخزين غير متاح."},503,corsHeaders);
+  const body=request.method==="POST"?await request.json().catch(()=>({})):{};
+  if(pathname==="/passkey/login/options"&&request.method==="POST"){
+    const challenge=b64uEncode(crypto.getRandomValues(new Uint8Array(32)));
+    const challengeId=b64uEncode(crypto.getRandomValues(new Uint8Array(18)));
+    await bucket.put(`private/passkey-login/${challengeId}.json`,JSON.stringify({challenge,exp:Date.now()+5*60*1000}),{httpMetadata:{contentType:"application/json"}});
+    return jsonResponse({ok:true,challenge,challengeId,rpId:PASSKEY_RP_ID},{...corsHeaders,"Cache-Control":"no-store"});
+  }
+  if(pathname==="/passkey/login/verify"&&request.method==="POST"){
+    const fail=(m)=>jsonResponse({ok:false,message:m},401,corsHeaders);
+    const cid=String(body.challengeId||"").replace(/[^A-Za-z0-9_-]/g,"");
+    const credId=String(body.id||"").replace(/[^A-Za-z0-9_-]/g,"");
+    if(!cid||!credId)return fail("بيانات مفتاح المرور غير صالحة.");
+    const stored=await readR2Json(bucket,`private/passkey-login/${cid}.json`);
+    await bucket.delete(`private/passkey-login/${cid}.json`).catch(()=>{});
+    if(!stored?.challenge||stored.exp<Date.now())return fail("انتهت جلسة مفتاح المرور؛ حاول مجدداً.");
+    const cd=await passkeyClientDataOk(body.clientDataJSON,stored.challenge,"webauthn.get");
+    if(!cd)return fail("بيانات مفتاح المرور غير صالحة.");
+    const index=await readR2Json(bucket,`private/passkey-index/${credId}.json`);
+    if(!index?.uid)return fail("لا حساب مرتبط بمفتاح المرور هذا؛ سجّله أولاً من إعدادات الأمان بعد الدخول.");
+    const blob=await readR2Json(bucket,`private/totp/${index.uid}.json`);
+    const rec=blob?await totpDecrypt(env,blob):null;
+    const cred=(rec?.passkeys||[]).find(c=>c.id===credId);
+    if(!cred)return fail("مفتاح المرور غير معروف.");
+    try{
+      const authData=decodeBase64UrlToBytes(body.authenticatorData);
+      const rpHash=new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(cred.rpId)));
+      if(!rpHash.every((v,i)=>authData[i]===v)||!(authData[32]&0x01))throw new Error("flags");
+      const cdHash=new Uint8Array(await crypto.subtle.digest("SHA-256",decodeBase64UrlToBytes(body.clientDataJSON)));
+      if(!await passkeyVerifySignature(cred,authData,cdHash,decodeBase64UrlToBytes(body.signature)))throw new Error("sig");
+    }catch(_){return fail("فشل تحقق مفتاح المرور.");}
+    const customToken=await firebaseCustomToken(env,index.uid);
+    if(!customToken)return jsonResponse({ok:false,message:"تعذر إتمام الدخول حالياً."},503,corsHeaders);
+    return jsonResponse({ok:true,customToken},{...corsHeaders,"Cache-Control":"no-store"});
+  }
+  return jsonResponse({ok:false,message:"المسار غير موجود."},404,corsHeaders);
+}
 async function passkeyClientDataOk(clientDataB64,challenge,type){
  try{const cd=JSON.parse(decodeBase64UrlToString(clientDataB64));
   return cd.type===type&&cd.challenge===challenge&&PASSKEY_ORIGINS.includes(cd.origin)?cd:null;}catch(_){return null;}}
@@ -13255,7 +13323,7 @@ async function handleTotpRoute(request,env,projectId,pathname,corsHeaders){
     if(!cd)return jsonResponse({ok:false,message:"بيانات مفتاح المرور غير صالحة."},400,corsHeaders);
     try{
       const att=cborParse(decodeBase64UrlToBytes(body.attestationObject)).value;
-      const authData=att.get("authData");const rpId=new URL(cd.origin).hostname;
+      const authData=att.get("authData");const rpId=passkeyRpIdOf(cd,body);
       const rpHash=new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(rpId)));
       if(!rpHash.every((v,i)=>authData[i]===v)||!(authData[32]&0x01)||!(authData[32]&0x40))throw new Error("flags");
       const credLen=(authData[53]<<8)|authData[54];const credId=authData.slice(55,55+credLen);
@@ -13264,7 +13332,7 @@ async function handleTotpRoute(request,env,projectId,pathname,corsHeaders){
       if(alg===-7){cred.x=b64uEncode(cose.get(-2));cred.y=b64uEncode(cose.get(-3));}
       else if(alg===-257){cred.n=b64uEncode(cose.get(-1));cred.e=b64uEncode(cose.get(-2));}
       else throw new Error("alg");
-      rec.passkeys=[...(rec.passkeys||[]).filter(c=>c.id!==cred.id),cred];rec.passkeyChallenge="";await save(rec);
+      rec.passkeys=[...(rec.passkeys||[]).filter(c=>c.id!==cred.id),cred];rec.passkeyChallenge="";await save(rec);await bucket.put(`private/passkey-index/${cred.id}.json`,JSON.stringify({uid:user.uid,rpId:cred.rpId,createdAt:cred.createdAt}),{httpMetadata:{contentType:"application/json"}});
       return jsonResponse({ok:true,passkeys:rec.passkeys.length,session:await totpSessionToken(env,user.uid)},200,{...corsHeaders,"Cache-Control":"no-store"});
     }catch(_){return jsonResponse({ok:false,message:"تعذر تسجيل مفتاح المرور."},400,corsHeaders);}
   }
@@ -13293,7 +13361,7 @@ async function handleTotpRoute(request,env,projectId,pathname,corsHeaders){
   if(pathname==="/totp/passkey/remove"&&request.method==="POST"){
     const verified=await totpSessionValid(env,user.uid,request.headers.get("X-Totp-Session")||"");
     if(!verified)return jsonResponse({ok:false,message:"تحقق أولاً."},401,corsHeaders);
-    rec.passkeys=[];await save(rec);
+    for(const c of (rec.passkeys||[]))await bucket.delete(`private/passkey-index/${c.id}.json`).catch(()=>{});rec.passkeys=[];await save(rec);
     return jsonResponse({ok:true,passkeys:0},200,corsHeaders);
   }
   return jsonResponse({ok:false,message:"المسار غير موجود."},404,corsHeaders);
