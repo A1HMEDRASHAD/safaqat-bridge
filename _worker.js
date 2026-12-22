@@ -3022,9 +3022,10 @@ async function subscriptionCacheKey(email) {
 
 async function resolveSubscriptionAccessUncached(env, projectId, user) {
   const readToken = (await getServiceAccountToken(env)) || user.token;
-  const sub = await fetchFirestoreDoc(
+  const subState = await fetchFirestoreDocState(
     `subscriptions/${encodeURIComponent(user.email)}`, readToken, projectId
   );
+  const sub = subState.doc;
   const active = isSubscriptionDocActive(sub, user);
   let maxDevices = validDeviceLimit(sub?.maxDevicesOverride);
   let limitSource = maxDevices ? "subscription_override" : "";
@@ -3057,7 +3058,10 @@ async function resolveSubscriptionAccessUncached(env, projectId, user) {
       maxDevices, cachedAt: new Date().toISOString() };
     await bucket.put(await subscriptionCacheKey(user.email), JSON.stringify(cacheDoc),
       { httpMetadata: { contentType: "application/json" } }).catch(() => {});
-  } else if (bucket && !sub) {
+  } else if (bucket && !sub && subState.missing) {
+    // وثيقة محذوفة تأكيداً (إلغاء من الكنترول): امسح المرآة ولا تمنح منها
+    await bucket.delete(await subscriptionCacheKey(user.email)).catch(() => {});
+  } else if (bucket && !sub && subState.failed) {
     try {
       const obj = await bucket.get(await subscriptionCacheKey(user.email));
       const cachedSub = obj ? JSON.parse(typeof obj.text === "function" ? await obj.text() : await new Response(obj.body).text()) : null;
@@ -4019,6 +4023,23 @@ async function resolveUserRoleUncached(user, projectId) {
     for (const [k, v] of Object.entries(raw)) if (v === false && k !== "__proto__") delete permissions[k];
   }
   return { isDeveloper, isAdmin, isStaff, permissions: normalizePermissions(permissions) };
+}
+
+async function fetchFirestoreDocState(docPath, idToken, projectId) {
+  if (firestoreQuotaOpen()) return { doc: null, missing: false, failed: true };
+  const endpoint = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents/${docPath}`;
+  const headers = {};
+  if (idToken) headers.Authorization = `Bearer ${idToken}`;
+  const res = await fetch(endpoint, { headers }).catch(() => null);
+  if (!res) return { doc: null, missing: false, failed: true };
+  if (res.status === 404) return { doc: null, missing: true, failed: false };
+  if (!res.ok) { noteFirestoreStatus(res.status); return { doc: null, missing: false, failed: true }; }
+  const json = await res.json().catch(() => null);
+  if (!json || !json.fields || typeof json.fields !== "object" || Array.isArray(json.fields)) {
+    return { doc: null, missing: false, failed: true };
+  }
+  try { return { doc: parseFirestoreFields(json.fields), missing: false, failed: false }; }
+  catch (_) { return { doc: null, missing: false, failed: true }; }
 }
 
 async function fetchFirestoreDoc(docPath, idToken, projectId) {
