@@ -6020,11 +6020,11 @@ async function handleAppRoute(request, env, projectId, bucket, url, pathname, co
       "public, max-age=60, s-maxage=60, stale-while-revalidate=300",
       async () => {
         const releases = await loadAppReleases(env, projectId);
-        // بذرة إصدار منشورة بالكود (آخر مستقرة مبنية SAAD 1.5.2): تعمل حتى لو فرغت app_releases
+        // بذرة إصدار منشورة بالكود (آخر مستقرة مبنية SAAD 1.5.3): تعمل حتى لو فرغت app_releases
         releases.push({
-          id: "seed-saad-1.5.2-b22", versionName: "1.5.2", versionCode: 22, active: true,
-          apkUrl: "https://github.com/A1HMEDRASHAD/safaqat-app/releases/download/v1.5.2-b22/SAAD-v1.5.2.apk",
-          changelog: "النسخة المستقرة: اكتشف مختلط، توصيات داخل الصفحات، شعلة حمراء، بوابة حساب وشروط.",
+          id: "seed-saad-1.5.3-b23", versionName: "1.5.3", versionCode: 23, active: true,
+          apkUrl: "https://github.com/A1HMEDRASHAD/safaqat-app/releases/download/v1.5.3-b23/SAAD-v1.5.3.apk",
+          changelog: "النسخة المستقرة: بطاقة باقتي بعدّاد الأيام، اكتشف مختلط، توصيات داخل الصفحات، شعلة حمراء، بوابة حساب وشروط.",
           mandatory: false, createdAt: "2026-12-22T00:00:00+03:00"
         });
         const valid = releases
