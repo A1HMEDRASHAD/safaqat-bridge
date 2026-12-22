@@ -553,6 +553,28 @@ export default {
       /* =====================================================================
        * 1ج. إشعارات تطبيق SAAD FCM + فحص تحديث التطبيق (v3.11)
        * =================================================================== */
+      if (pathname === "/kontrol/alerts" && request.method === "GET") {
+        const user = await requireFirebaseUser(request, projectId);
+        if (!user) return jsonResponse({ ok: false, code: "ACCOUNT_REQUIRED" }, 401, corsHeaders);
+        const roleInfo = await resolveUserRole(user, projectId);
+        if (!roleInfo.isStaff) return jsonResponse({ ok: false, code: "STAFF_ONLY" }, 403, corsHeaders);
+        const all = await listR2JsonPrefix(env, INTERNAL_ALERTS_R2_PREFIX, 200);
+        const mine = { isDeveloper: roleInfo.isDeveloper, isAdmin: roleInfo.isAdmin, permissions: roleInfo.permissions };
+        const alerts = all.filter((x) => !x.resolved && deviceMayReceiveAlert(mine, x.event, x.kind))
+          .slice(0, 50)
+          .map((x) => ({ id: x.id, event: x.event, kind: x.kind, orderNumber: x.orderNumber,
+            title: x.title, kontrolUrl: x.kontrolUrl, createdAt: x.createdAt }));
+        return jsonResponse({ ok: true, alerts, unread: alerts.length }, 200, { ...corsHeaders, "Cache-Control": "no-store" });
+      }
+      if (pathname === "/kontrol/devices" && (request.method === "POST" || request.method === "DELETE")) {
+        const user = await requireFirebaseUser(request, projectId);
+        if (!user) return jsonResponse({ ok: false, code: "ACCOUNT_REQUIRED", message: "يرجى تسجيل الدخول أولاً." }, 401, corsHeaders);
+        const body = await request.json().catch(() => ({}));
+        const result = request.method === "POST"
+          ? await registerKontrolDevice(env, projectId, user, body)
+          : await unregisterKontrolDevice(env, user, body);
+        return jsonResponse(result, result.ok ? 200 : result.status || 400, { ...corsHeaders, "Cache-Control": "no-store" });
+      }
       if (pathname === "/app/update" || pathname === "/kontrol/update" || pathname === "/app/releases" || pathname.startsWith("/app/notifications")) {
         const appRes = await handleAppRoute(request, env, projectId, bucket, url, pathname, corsHeaders, ctx);
         if (appRes) return appRes;
@@ -5880,14 +5902,14 @@ function sanitizeFcmData(raw, base = {}) {
   return out;
 }
 
-function buildFcmMessage({ title, body, imageUrl, data }) {
+function buildFcmMessage({ title, body, imageUrl, data, token, channelId }) {
   const notification = { title, body };
   if (imageUrl) notification.image = imageUrl;
   const message = {
-    topic: APP_NOTIFY_TOPIC,
+    ...(token ? { token } : { topic: APP_NOTIFY_TOPIC }),
     notification,
     data: sanitizeFcmData(data),
-    android: { priority: "HIGH", notification: { channel_id: "saad_general_updates", ...(imageUrl ? { image: imageUrl } : {}) } },
+    android: { priority: "HIGH", notification: { channel_id: channelId || "saad_general_updates", ...(imageUrl ? { image: imageUrl } : {}) } },
     apns: {
       payload: { aps: { "mutable-content": 1, sound: "default" } },
       ...(imageUrl ? { fcm_options: { image: imageUrl } } : {})
@@ -5896,7 +5918,13 @@ function buildFcmMessage({ title, body, imageUrl, data }) {
   return { message };
 }
 
+async function sendFcmToToken(env, projectId, token, payload) {
+  return sendFcm(env, projectId, { ...payload, token, channelId: payload.channelId || "kontrol_alerts" });
+}
 async function sendFcmToTopic(env, projectId, payload) {
+  return sendFcm(env, projectId, payload);
+}
+async function sendFcm(env, projectId, payload) {
   if (!fcmConfigured(env)) {
     return { ok: false, status: 503, code: "FCM_NOT_CONFIGURED",
       message: "إشعارات التطبيق غير مهيأة: يلزم سر FIREBASE_SERVICE_ACCOUNT_JSON في بيئة الجسر." };
@@ -5919,7 +5947,9 @@ async function sendFcmToTopic(env, projectId, payload) {
   if (!res.ok) {
     // رمز خطأ FCM فقط، بلا أي سر أو توكن
     const fcmCode = String(json?.error?.status || json?.error?.code || res.status).slice(0, 80);
+    const details = JSON.stringify(json?.error?.details || []).slice(0, 300);
     return { ok: false, status: 502, code: "FCM_SEND_FAILED", fcmStatus: res.status, fcmCode,
+      unregistered: /UNREGISTERED|NOT_FOUND/.test(fcmCode + details),
       message: `رفضت FCM الإرسال (${fcmCode}).` };
   }
   return { ok: true, messageId: String(json.name || "") };
@@ -11225,21 +11255,42 @@ async function sendOrderNotification(env, projectId, user, bucket, origin, opts)
  *   لا هاتف ولا عنوان ولا بريد عميل في التنبيه الداخلي.
  * ========================================================================== */
 
-const INTERNAL_ALERT_EVENTS = ["new_order", "payment_confirmed", "new_subscription"];
+const INTERNAL_ALERT_EVENTS = ["new_order", "payment_confirmed", "new_subscription", "support_ticket"];
 const INTERNAL_ALERT_EVENT_LABELS = {
   new_order: "طلب جديد",
   payment_confirmed: "دفع مؤكد",
   new_subscription: "اشتراك جديد",
+  support_ticket: "تذكرة دعم جديدة",
   test: "اختبار تنبيه داخلي"
 };
 const INTERNAL_ALERT_RECIPIENTS_R2_KEY = "private/settings/internal-alert-recipients.json";
 const INTERNAL_ALERTS_R2_PREFIX = "private/internal-alerts/alerts/";
 const INTERNAL_ALERT_LOG_R2_PREFIX = "private/internal-alerts/log/";
 const EMAIL_QUEUE_R2_PREFIX = "private/email-queue/";
+const KONTROL_DEVICES_R2_PREFIX = "private/kontrol-devices/";
+/* صلاحية كل حدث: من لا يملكها لا يصله إشعار الجهاز ولا يُحمَّل جهازه أصلاً.
+   إدارة الدار والمطور يصلهما الكل. */
+const INTERNAL_ALERT_EVENT_PERMISSION = {
+  new_order: "orders.view",
+  payment_confirmed: "orders.view",
+  new_subscription: "subscriptions.view",
+  support_ticket: "support.reply"
+};
+function internalAlertPermission(event, kind) {
+  if (event === "payment_confirmed" && kind === "subscription") return "subscriptions.view";
+  return INTERNAL_ALERT_EVENT_PERMISSION[event] || null;
+}
+function deviceMayReceiveAlert(device, event, kind) {
+  if (!device || device.enabled === false) return false;
+  if (device.isDeveloper || device.isAdmin) return true;
+  const perm = internalAlertPermission(event, kind);
+  if (!perm) return event === "test";
+  return hasPermission({ isDeveloper: false, permissions: device.permissions || {} }, perm);
+}
 
 function kontrolOrderUrl(env, kind, orderId) {
   const origin = String(env?.KONTROL_ORIGIN || "https://kontrol.safaqatkitabiya.com").replace(/\/+$/, "");
-  const view = kind === "subscription" ? "subscriptions" : kind === "customer-updates" ? "customer-updates" : "orders";
+  const view = kind === "subscription" ? "subscriptions" : kind === "customer-updates" ? "customer-updates" : kind === "support" ? "team" : "orders";
   return orderId
     ? `${origin}/?view=${view}&focus=${encodeURIComponent(orderId)}`
     : `${origin}/?view=${view}`;
@@ -11338,7 +11389,8 @@ function internalAlertContent(env, event, data) {
   }
   const lines = [
     `${label} في دار صفقات كتابية.`,
-    `رقم ${data.kind === "subscription" ? "الاشتراك" : "الطلب"}: ${orderNumber}`,
+    `رقم ${data.kind === "subscription" ? "الاشتراك" : data.kind === "support" ? "التذكرة" : "الطلب"}: ${orderNumber}`,
+    data.subject ? `الموضوع: ${String(data.subject).slice(0, 160)}` : "",
     data.total !== undefined && data.total !== null && data.total !== ""
       ? `الإجمالي: ${money(data.total).toFixed(2)} ${currencyLabel(data.currency || "EGP")}` : "",
     data.packageName ? `الباقة: ${data.packageName}${data.durationDays ? ` (${data.durationDays} يوم)` : ""}` : "",
@@ -11356,6 +11408,78 @@ function internalAlertContent(env, event, data) {
   };
 }
 
+async function kontrolDeviceKey(token) {
+  return `${KONTROL_DEVICES_R2_PREFIX}${(await gateSha256Hex(String(token))).slice(0, 48)}.json`;
+}
+async function registerKontrolDevice(env, projectId, user, body) {
+  const token = String(body?.token || "").trim().slice(0, 4096);
+  if (token.length < 20 || /\s/.test(token)) return { ok: false, status: 400, code: "INVALID_TOKEN", message: "توكن الجهاز غير صالح." };
+  const roleInfo = await resolveUserRole(user, projectId);
+  if (!roleInfo.isStaff) return { ok: false, status: 403, code: "STAFF_ONLY", message: "إشعارات الكنترول للموظفين فقط." };
+  const key = await kontrolDeviceKey(token);
+  const existing = await readR2Json(resolveR2Bucket(env), key);
+  const nowIso = new Date().toISOString();
+  const doc = {
+    token, email: user.email, uid: user.uid || "",
+    isDeveloper: Boolean(roleInfo.isDeveloper), isAdmin: Boolean(roleInfo.isAdmin),
+    permissions: roleInfo.permissions || {},
+    platform: String(body?.platform || "android").slice(0, 30),
+    appVersion: String(body?.appVersion || "").slice(0, 30),
+    enabled: true, createdAt: existing?.createdAt || nowIso, updatedAt: nowIso
+  };
+  if (!await putR2Json(env, key, doc)) return { ok: false, status: 503, code: "R2_UNAVAILABLE", message: "تعذر حفظ تسجيل الجهاز." };
+  return { ok: true, registered: true, email: user.email };
+}
+async function unregisterKontrolDevice(env, user, body) {
+  const token = String(body?.token || "").trim();
+  const bucket = resolveR2Bucket(env);
+  if (!bucket) return { ok: true, unregistered: false };
+  if (token) {
+    const key = await kontrolDeviceKey(token);
+    const doc = await readR2Json(bucket, key);
+    if (doc && doc.email === user.email) await bucket.delete(key).catch(() => {});
+    return { ok: true, unregistered: Boolean(doc && doc.email === user.email) };
+  }
+  // بلا توكن: احذف كل أجهزة هذا الموظف (خروج من جهاز لم يعد توكنه معروفاً)
+  const devices = await listR2JsonPrefix(env, KONTROL_DEVICES_R2_PREFIX, 500);
+  let removed = 0;
+  for (const d of devices) if (d.email === user.email && d._r2Key) { await bucket.delete(d._r2Key).catch(() => {}); removed++; }
+  return { ok: true, unregistered: removed > 0, removed };
+}
+async function pushInternalAlertToDevices(env, projectId, event, kind, content, idempotencyKey, opts = {}) {
+  const summary = { sent: 0, failed: 0, duplicate: 0, devices: 0, removed: 0 };
+  const devices = await listR2JsonPrefix(env, KONTROL_DEVICES_R2_PREFIX, 500);
+  const fresh = devices.filter((d) => Date.now() - Date.parse(d.updatedAt || d.createdAt || 0) < 90 * 864e5);
+  const targets = fresh.filter((d) =>
+    deviceMayReceiveAlert(d, event, kind) && (!opts.onlyEmail || d.email === opts.onlyEmail));
+  summary.devices = targets.length;
+  for (const device of targets) {
+    const logId = "iap_" + (await gateSha256Hex(`${idempotencyKey}:push:${device.email}:${await gateSha256Hex(device.token)}`)).slice(0, 36);
+    const existing = await readR2Json(resolveR2Bucket(env), `${INTERNAL_ALERT_LOG_R2_PREFIX}${logId}.json`);
+    if (existing && !opts.forceRetry && ["sent", "failed"].includes(existing.status)) {
+      summary.duplicate++; continue;
+    }
+    const outcome = await sendFcmToToken(env, projectId, device.token, {
+      title: content.subject,
+      body: content.body.split("\n").filter(Boolean).slice(0, 3).join(" — ").slice(0, 300),
+      data: { type: "kontrol_alert", event, kind, url: content.kontrolUrl }
+    }).catch(() => ({ ok: false, code: "FCM_SEND_FAILED" }));
+    if (outcome.unregistered && device._r2Key) {
+      await resolveR2Bucket(env)?.delete(device._r2Key).catch(() => {});
+      summary.removed++;
+    }
+    const status = outcome.ok ? "sent" : "failed";
+    summary[status]++;
+    await putR2Json(env, `${INTERNAL_ALERT_LOG_R2_PREFIX}${logId}.json`, {
+      id: logId, event, kind, channel: "push", recipientEmail: device.email,
+      status, provider: "fcm", error: outcome.ok ? "" : String(outcome.code || "FCM_SEND_FAILED"),
+      idempotencyKey, attempts: Number(existing?.attempts || 0) + 1,
+      createdAt: existing?.createdAt || new Date().toISOString(), updatedAt: new Date().toISOString()
+    });
+  }
+  return summary;
+}
+
 async function dispatchInternalAlert(env, projectId, actor, data, opts = {}) {
   const event = INTERNAL_ALERT_EVENTS.includes(data.event) || data.event === "test" ? data.event : null;
   if (!event) return { ok: false, skipped: true, reason: "unknown_event" };
@@ -11368,7 +11492,7 @@ async function dispatchInternalAlert(env, projectId, actor, data, opts = {}) {
       return { ok: true, skipped: true, reason: "internal_alerts_feature_off" };
     }
   }
-  const kind = data.kind === "subscription" ? "subscription" : "order";
+  const kind = ["subscription", "support"].includes(data.kind) ? data.kind : "order";
   const orderId = String(data.orderId || "").trim();
   const orderNumber = String(data.orderNumber || orderId);
   const idempotencyKey = String(
@@ -11464,11 +11588,13 @@ async function dispatchInternalAlert(env, projectId, actor, data, opts = {}) {
     results.push({ logId, status: outcome.status, provider: logDoc.provider, error: logDoc.error, recipientMasked: logDoc.recipientMasked });
   }
 
+  const pushSummary = await pushInternalAlertToDevices(env, projectId, event, kind, content, idempotencyKey, opts)
+    .catch(() => ({ sent: 0, failed: 0, duplicate: 0, devices: 0, removed: 0 }));
   if (alertDoc) {
-    alertDoc = { ...alertDoc, emailSummary: summary, updatedAt: new Date().toISOString() };
+    alertDoc = { ...alertDoc, emailSummary: summary, pushSummary, updatedAt: new Date().toISOString() };
     await putR2Json(env, `${INTERNAL_ALERTS_R2_PREFIX}${alertId}.json`, alertDoc);
   }
-  return { ok: true, event, kind, orderId, alertId, summary, results };
+  return { ok: true, event, kind, orderId, alertId, summary, pushSummary, results };
 }
 
 async function retryInternalAlertLog(env, projectId, actor, logId) {
@@ -13056,6 +13182,10 @@ async function handleLaunchGates(request, env, projectId, bucket, url, pathname,
         lastError: gateClean(d.lastError, 500) },
       replies: [], createdAt: new Date().toISOString() };
     await r2PutJson(bucket, `${SUPPORT_PREFIX}${id}.json`, ticket);
+    await dispatchInternalAlert(env, projectId, user || { email, uid: "" }, {
+      event: "support_ticket", kind: "support", orderId: id, orderNumber: id,
+      subject: ticket.subject, status: "open"
+    }).catch(() => null);
     return json({ ok: true, id, status: "open" }, 201);
   }
   if (pathname === "/admin/support/tickets" && method === "GET") {
@@ -13436,6 +13566,8 @@ export const __test = {
   emailEnvConfig, emailEnabledEffective, emailUsageState, recordEmailSent,
   sanitizeInternalAlertRecipients, loadInternalAlertRecipients, dispatchInternalAlert,
   retryInternalAlertLog, internalAlertContent, kontrolOrderUrl, recordInvoiceDelivery,
+  registerKontrolDevice, unregisterKontrolDevice, deviceMayReceiveAlert,
+  internalAlertPermission, sendFcmToToken, INTERNAL_ALERT_EVENTS,
   dispatchNotificationWhatsApp, providerConfigSummary, PROVIDER_SECRET_FIELDS,
   buildMerchantXml, buildCatalogCsv, feedItemFromBook, sanitizePreviewSettings, buildSeoPage,
   singleCouponCode, couponEligibleAmount, couponDiscountAmount, couponPerCustomerLimit, shippingConfig,

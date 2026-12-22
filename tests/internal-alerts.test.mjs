@@ -100,10 +100,10 @@ test("مستلمو التنبيهات: تنقية وتكرار وأحداث، و
   assert.equal(dropped, 2);
   assert.equal(recipients[0].email, "staff@example.com");
   assert.deepEqual(recipients[0].events,
-    { new_order: true, payment_confirmed: false, new_subscription: false });
+    { new_order: true, payment_confirmed: false, new_subscription: false, support_ticket: false });
   assert.equal(recipients[1].enabled, false);
   assert.deepEqual(recipients[1].events,
-    { new_order: true, payment_confirmed: true, new_subscription: true });
+    { new_order: true, payment_confirmed: true, new_subscription: true, support_ticket: true });
 
   const bucket = fakeBucket();
   const loaded = await __test.loadInternalAlertRecipients({ SAFAQAT_BUCKET: bucket });
