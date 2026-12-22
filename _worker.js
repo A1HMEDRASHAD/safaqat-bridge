@@ -3634,7 +3634,7 @@ function buildCorsHeaders(request) {
   const allowed = isAllowedOrigin(origin);
   const headers = {
     "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS, HEAD",
-    "Access-Control-Allow-Headers": "Authorization, Content-Type, Range, If-Range, X-Requested-With, Cache-Control, X-Device-Id, X-Device-Platform, Idempotency-Key, X-Session-Id, X-Totp-Session",
+    "Access-Control-Allow-Headers": "Authorization, Content-Type, Range, If-Range, If-None-Match, X-Requested-With, Cache-Control, X-Device-Id, X-Device-Platform, Idempotency-Key, X-Session-Id, X-Totp-Session",
     "Access-Control-Expose-Headers":
       "Content-Length, Content-Range, Accept-Ranges, Content-Type, ETag, Last-Modified, X-Access-Mode, X-Preview-Percent, X-Preview-Bytes, X-Final-Audio-Url, X-Device-Count, X-Max-Devices, X-Edge-Cache, Retry-After",
     Vary: "Origin"
@@ -3643,6 +3643,13 @@ function buildCorsHeaders(request) {
   if (allowed) {
     headers["Access-Control-Allow-Origin"] = origin;
     headers["Access-Control-Allow-Credentials"] = "true";
+  } else if (origin === "https://raw.githack.com" && ["GET", "HEAD", "OPTIONS"].includes(request.method)) {
+    // معاينة المستودع فقط: مسارات عامة للقراءة (كتالوج/بودكاست) بلا اعتماديات إطلاقاً
+    let pathname = "";
+    try { pathname = new URL(request.url).pathname; } catch (_) {}
+    if (pathname.startsWith("/catalog/") || pathname.startsWith("/podcast/") || pathname === "/app/update") {
+      headers["Access-Control-Allow-Origin"] = origin;
+    }
   }
   return headers;
 }
