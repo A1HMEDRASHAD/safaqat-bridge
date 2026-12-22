@@ -13196,7 +13196,7 @@ async function handlePasskeyLoginRoute(request,env,pathname,corsHeaders){
     const challenge=b64uEncode(crypto.getRandomValues(new Uint8Array(32)));
     const challengeId=b64uEncode(crypto.getRandomValues(new Uint8Array(18)));
     await bucket.put(`private/passkey-login/${challengeId}.json`,JSON.stringify({challenge,exp:Date.now()+5*60*1000}),{httpMetadata:{contentType:"application/json"}});
-    return jsonResponse({ok:true,challenge,challengeId,rpId:PASSKEY_RP_ID},{...corsHeaders,"Cache-Control":"no-store"});
+    return jsonResponse({ok:true,challenge,challengeId,rpId:PASSKEY_RP_ID},200,{...corsHeaders,"Cache-Control":"no-store"});
   }
   if(pathname==="/passkey/login/verify"&&request.method==="POST"){
     const fail=(m)=>jsonResponse({ok:false,message:m},401,corsHeaders);
@@ -13223,7 +13223,7 @@ async function handlePasskeyLoginRoute(request,env,pathname,corsHeaders){
     }catch(_){return fail("فشل تحقق مفتاح المرور.");}
     const customToken=await firebaseCustomToken(env,index.uid);
     if(!customToken)return jsonResponse({ok:false,message:"تعذر إتمام الدخول حالياً."},503,corsHeaders);
-    return jsonResponse({ok:true,customToken},{...corsHeaders,"Cache-Control":"no-store"});
+    return jsonResponse({ok:true,customToken},200,{...corsHeaders,"Cache-Control":"no-store"});
   }
   return jsonResponse({ok:false,message:"المسار غير موجود."},404,corsHeaders);
 }
