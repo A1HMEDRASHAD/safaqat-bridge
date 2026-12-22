@@ -553,7 +553,7 @@ export default {
       /* =====================================================================
        * 1ج. إشعارات تطبيق SAAD FCM + فحص تحديث التطبيق (v3.11)
        * =================================================================== */
-      if (pathname === "/app/update" || pathname === "/app/releases" || pathname.startsWith("/app/notifications")) {
+      if (pathname === "/app/update" || pathname === "/kontrol/update" || pathname === "/app/releases" || pathname.startsWith("/app/notifications")) {
         const appRes = await handleAppRoute(request, env, projectId, bucket, url, pathname, corsHeaders, ctx);
         if (appRes) return appRes;
       }
@@ -3669,7 +3669,7 @@ function buildCorsHeaders(request) {
     // معاينة المستودع فقط: مسارات عامة للقراءة (كتالوج/بودكاست) بلا اعتماديات إطلاقاً
     let pathname = "";
     try { pathname = new URL(request.url).pathname; } catch (_) {}
-    if (pathname.startsWith("/catalog/") || pathname.startsWith("/podcast/") || pathname === "/app/update") {
+    if (pathname.startsWith("/catalog/") || pathname.startsWith("/podcast/") || pathname === "/app/update" || pathname === "/kontrol/update") {
       headers["Access-Control-Allow-Origin"] = origin;
     }
   }
@@ -6020,17 +6020,27 @@ async function handleAppRoute(request, env, projectId, bucket, url, pathname, co
 
   /* فحص تحديث التطبيق: عام، من app_releases (الأحدث النشط برقم البناء).
    * مدخل كاش حافة موحّد (/app/update) بصرف النظر عن versionCode لتعظيم نسبة الإصابة. */
-  if (pathname === "/app/update" && (method === "GET" || method === "HEAD")) {
+  if ((pathname === "/app/update" || pathname === "/kontrol/update") && (method === "GET" || method === "HEAD")) {
+    const isKontrol = pathname === "/kontrol/update";
     const updRl = publicRateLimit("app_update", request, 120, 60000);
     if (updRl > 0) return rateLimitResponse(corsHeaders, updRl);
     const currentRaw = url.searchParams.get("versionCode") || url.searchParams.get("currentVersionCode") ||
       url.searchParams.get("vc") || "";
     const currentVersionCode = /^\d+$/.test(currentRaw) ? Number(currentRaw) : null;
     const baseRes = await respondWithEdgeCache(
-      request, ctx, corsHeaders, "/app/update",
+      request, ctx, corsHeaders, pathname,
       "public, max-age=60, s-maxage=60, stale-while-revalidate=300",
       async () => {
-        const releases = await loadAppReleases(env, projectId);
+        const releases = isKontrol ? [] : await loadAppReleases(env, projectId);
+        if (isKontrol) {
+          // بذرة تطبيق الكنترول: يُبنى من مستودع الكنترول ويُحمَّل من Control Web نفسه
+          releases.push({
+            id: "seed-kontrol-1.0.0-b1", versionName: "1.0.0", versionCode: 1, active: true,
+            apkUrl: "https://github.com/A1HMEDRASHAD/sfaqaat-kontrol/releases/download/kontrol-v1.0.0-b1/KONTROL-v1.0.0.apk",
+            changelog: "تطبيق الكنترول للموظفين: قفل بالسمات الحيوية، تحديث داخلي، وكبسولة الذهاب للموقع.",
+            mandatory: false, createdAt: "2026-12-23T00:00:00+03:00"
+          });
+        } else {
         // بذرة إصدار منشورة بالكود (آخر مستقرة مبنية SAAD 1.5.4): تعمل حتى لو فرغت app_releases
         releases.push({
           id: "seed-saad-1.5.4-b24", versionName: "1.5.4", versionCode: 24, active: true,
@@ -6038,6 +6048,7 @@ async function handleAppRoute(request, env, projectId, bucket, url, pathname, co
           changelog: "النسخة المستقرة: خروج يمسح بيانات الحساب المحلية، تأكيد البريد، دخول بمفتاح مرور، بطاقة باقتي واكتشف مختلط.",
           mandatory: false, createdAt: "2026-12-22T00:00:00+03:00"
         });
+        }
         const valid = releases
           .filter((r) => r.active !== false && Number.isInteger(Number(r.versionCode)) && Number(r.versionCode) > 0 &&
             httpsUrlOrEmpty(r.apkUrl || r.downloadUrl || r.url))
