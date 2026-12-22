@@ -8658,6 +8658,20 @@ async function deterministicOrderId(user, idempotencyKey, fallbackPrefix) {
   return `${fallbackPrefix}_${hex.slice(0, 32)}`;
 }
 
+/* بند «خدمة توقيع الدار» في فاتورة الطلب الورقي: يُضبط من الكنترول
+ * (الإعدادات والعبارات) في settings/public.invoiceSignatureService،
+ * ويقرأه الجسر خادمياً عند إنشاء الطلب فيحفظه لقطةً فيه ويضيف قيمته
+ * للإجمالي. مطفأ أو بلا قيمة = لا بند ولا أثر. القديم لا يتغير. */
+async function readInvoiceSignatureService(env, projectId, readToken) {
+  try {
+    const pub = await fetchFirestoreDoc("settings/public", readToken, projectId);
+    const svc = pub?.invoiceSignatureService || {};
+    const amount = money(Math.max(0, Number(svc.amount) || 0));
+    if (svc.enabled !== true || !(amount > 0)) return null;
+    return { name: String(svc.name || "خدمة توقيع الدار").trim().slice(0, 60) || "خدمة توقيع الدار", amount };
+  } catch (_) { return null; }
+}
+
 async function createBookOrder(env, projectId, user, body, idempotencyKey) {
   const couponPick = singleCouponCode(body);
   if (couponPick.error) return couponPick.error;
@@ -8804,7 +8818,8 @@ async function createBookOrder(env, projectId, user, body, idempotencyKey) {
     shipping = legacy.flat;
     shippingStatus = legacy.configured ? "legacy_flat" : "unconfigured_zero";
   }
-  const total = money(Math.max(0, subtotal - couponInfo.discount) + shipping);
+  const signatureService = await readInvoiceSignatureService(env, projectId, readToken);
+  const total = money(Math.max(0, subtotal - couponInfo.discount) + shipping + (signatureService?.amount || 0));
   const payMode = await resolvePaymentMode(env, projectId, user, body.paymentMode);
   if (!payMode.ok) return payMode;
   const orderId = await deterministicOrderId(user, idempotencyKey || body.idempotencyKey, "ord");
@@ -8816,6 +8831,7 @@ async function createBookOrder(env, projectId, user, body, idempotencyKey) {
     paymentMode: payMode.mode,
     paymentStatus: "unpaid",
     items, subtotal, discount: couponInfo.discount, shipping, shippingZone, shippingStatus,
+    signatureService,
     shippingPriced, shippingAddress: shipAddr,
     couponCode: couponInfo.discount > 0 ? couponInfo.coupon.code : "",
     total, currency: currencyCfg.baseCurrency, currencySymbol: currencyCfg.baseSymbol,
@@ -8839,7 +8855,7 @@ async function createBookOrder(env, projectId, user, body, idempotencyKey) {
   await writeAuditLog(env, projectId, user, "orders.create",
     { orderId, subtotal, discount: couponInfo.discount, shipping, total, couponCode: payload.couponCode }).catch(() => {});
   return { ok: true, orderId, orderNumber: payload.orderNumber, items, subtotal,
-    discount: couponInfo.discount, shipping, shippingZone, shippingStatus, shippingPriced,
+    discount: couponInfo.discount, shipping, shippingZone, shippingStatus, shippingPriced, signatureService,
     total, currency: payload.currency, couponCode: payload.couponCode };
 }
 
@@ -9767,7 +9783,10 @@ function buildInvoiceData(kind, orderId, order, profile, customerEmail) {
   const subtotal = money(order.subtotal ?? items.reduce((s, i) => s + i.unitPrice * i.qty, 0));
   const discount = money(order.discount || 0);
   const shipping = money(order.shipping || 0);
-  const total = money(order.total ?? Math.max(0, subtotal - discount) + shipping);
+  const signatureService = Number(order.signatureService?.amount) > 0
+    ? { name: String(order.signatureService.name || "خدمة توقيع الدار").slice(0, 60), amount: money(order.signatureService.amount) }
+    : null;
+  const total = money(order.total ?? Math.max(0, subtotal - discount) + shipping + (signatureService?.amount || 0));
   return {
     kind, orderId,
     number: invoiceNumberOf(order, orderId),
@@ -9780,7 +9799,7 @@ function buildInvoiceData(kind, orderId, order, profile, customerEmail) {
     customerAddress: String(customer.address || order.location?.address || ""),
     registeredAt: isoDate(profile?.createdAt) || "",
     accountUid: String(order.userId || profile?.uid || ""),
-    items, subtotal, discount, shipping, total,
+    items, subtotal, discount, shipping, signatureService, total,
     shippingZone: order.shippingZone || null, shippingStatus: order.shippingStatus || "",
     shippingPriced: order.shippingPriced !== false,
     couponCode: String(order.couponCode || ""),
@@ -12395,6 +12414,7 @@ function buildInvoicePdf(inv) {
   sectionTitle("ملخص الحساب والدفع");
   row(`المجموع الفرعي — ${currencyLabel(inv.currency)}`, inv.subtotal.toFixed(2));
   if (inv.discount > 0) row("الخصم", "-" + inv.discount.toFixed(2) + (inv.couponCode ? ` (${inv.couponCode})` : ""));
+  if (inv.signatureService) row(inv.signatureService.name, inv.signatureService.amount.toFixed(2));
   row(inv.shippingZone?.name ? `الشحن (${String(inv.shippingZone.name).slice(0, 60)})` : "الشحن",
     inv.shippingStatus === "price_to_confirm" || inv.shippingPriced === false
       ? "يُؤكَّد قبل الشحن" : money(inv.shipping || 0).toFixed(2));
