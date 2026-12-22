@@ -2362,6 +2362,13 @@ export default {
         const result = pathname === "/subscriptions/trial"
           ? await createTrialOrder(env, projectId, user, body)
           : await createCancelAutoRenewOrder(env, projectId, user);
+        // التجربة المجانية فاتورة صفرية PDF بالإيميل كأي اشتراك (أمر أحمد)
+        if (pathname === "/subscriptions/trial" && result.ok) {
+          const flags = await getFeatureFlags(projectId, user.token, false, env);
+          result.invoice = await issueInvoice(env, projectId, user, "subscription", result.orderId, bucket, {
+            sendEmail: body.sendInvoice !== false && flagOn(flags, "store.invoice_email")
+          }).catch(() => ({ status: "failed" }));
+        }
         return jsonResponse(result, result.ok ? 201 : result.status || 400, corsHeaders);
       }
 
@@ -9762,10 +9769,11 @@ function paymentInfoOf(order) {
   const isPaypal = mode.includes("paypal") || /paypal/i.test(name);
   const isCod = mode.includes("cod") || mode.includes("whatsapp") || /عند الاستلام/.test(name);
   const isBank = mode.includes("bank") || mode.includes("transfer") || (!isPaypal && !isCod && !!name);
-  const method = isPaypal ? "PayPal" : isCod ? "الدفع عند الاستلام" : isBank ? (name || "تحويل بنكي") : "غير مسجلة";
+  const method = order?.kind === "trial" ? "تجربة مجانية" : isPaypal ? "PayPal" : isCod ? "الدفع عند الاستلام" : isBank ? (name || "تحويل بنكي") : "غير مسجلة";
   const rawStatus = String(order?.paymentStatus || order?.payment?.status || order?.status || "").toLowerCase();
-  const paid = rawStatus === "paid" || rawStatus === "captured" || order?.status === "paid";
-  const status = paid ? "مدفوع" : isCod ? "يُدفع عند الاستلام" : "قيد الانتظار";
+  const isTrial = order?.kind === "trial" || Number(order?.total ?? -1) === 0;
+  const paid = rawStatus === "paid" || rawStatus === "captured" || ["paid","activated","active"].includes(String(order?.status||"").toLowerCase());
+  const status = isTrial ? "مجاني — لا مبلغ مستحق" : paid ? "مدفوع" : isCod ? "يُدفع عند الاستلام" : "قيد الانتظار";
   const txn = isPaypal ? String(order?.paypalCaptureId || order?.paymentId || order?.paypalOrderId || "").trim().slice(0, 64) : "";
   return { method, status, txn, mode };
 }
@@ -9866,6 +9874,9 @@ function buildBrandedEmailHtml(subject, bodyText, cta = null) {
     `</table></td></tr></table></body></html>`;
 }
 
+function orderAccountUrl(kind, orderId) {
+  return `https://safaqatkitabiya.com/?p=account&order=${encodeURIComponent(orderId || "")}&kind=${kind === "subscription" ? "subscription" : "order"}`;
+}
 async function sendInvoiceEmail(env, invoice, pdfBytes) {
   const subject = `فاتورة دار صفقات كتابية رقم ${invoice.number}`;
   const text = [
@@ -9876,6 +9887,7 @@ async function sendInvoiceEmail(env, invoice, pdfBytes) {
     `رقم الفاتورة: ${invoice.number} — الإجمالي: ${invoice.total.toFixed(2)} ${currencyLabel(invoice.currency)}.`,
     `طريقة الدفع: ${invoice.payment?.method || "غير مسجلة"} — حالة الدفع: ${invoice.payment?.status || "قيد الانتظار"}${invoice.payment?.txn ? ` — رقم عملية PayPal: ${invoice.payment.txn}` : ""}.`,
     `بيانات التسجيل: البريد ${invoice.customerEmail}${invoice.registeredAt ? ` — تاريخ إنشاء الحساب ${invoice.registeredAt}` : ""}.`,
+    `فاتورتكم وطلبكم داخل حسابكم في موقعنا: ${orderAccountUrl(invoice.kind, invoice.orderId)}`,
     `لأي استفسار عن طلبكم، راسلونا على ${OFFICIAL_SUPPORT_EMAIL} مع ذكر رقم الفاتورة.`,
     "",
     "شاكرين ثقتكم بالدار،",
@@ -9886,9 +9898,18 @@ async function sendInvoiceEmail(env, invoice, pdfBytes) {
     content: bytesToBase64(pdfBytes)
   };
   // كل مزودي البريد (Resend/Brevo/Mailjet/Webhook) عبر مسار واحد بحصة وطابور
-  const outcome = await dispatchNotificationEmail(env, null, {
+  let outcome = await dispatchNotificationEmail(env, null, {
     to: invoice.customerEmail, subject, body: text, attachment
   }).catch(() => ({ status: "failed", error: "email_provider_unreachable" }));
+  // إن رفض المزود المرفق: رسالة بلا PDF تحمل رابط الطلب داخل موقعنا
+  if (outcome.status === "failed") {
+    const retry = await dispatchNotificationEmail(env, null, {
+      to: invoice.customerEmail, subject,
+      body: text + "\n\nتعذر إرفاق ملف PDF بهذه الرسالة؛ فاتورتكم كاملة داخل حسابكم: " + orderAccountUrl(invoice.kind, invoice.orderId),
+      attachment: null
+    }).catch(() => ({ status: "failed" }));
+    if (retry.status === "sent") outcome = { ...retry, error: "sent_without_attachment_link_included" };
+  }
   if (outcome.status === "sent") return { status: "sent", provider: outcome.provider || "", providerMessageId: outcome.providerMessageId || "", message: "أُرسلت الفاتورة إلى بريد العميل." };
   if (outcome.status === "queued_provider") {
     return {
@@ -11022,7 +11043,7 @@ async function sendOrderNotification(env, projectId, user, bucket, origin, opts)
   const vars = notificationVars(order, kind, orderId, profile, settings, env);
   const tpl = templates[templateKey];
   const subject = renderNotificationTemplate(opts.customSubject || tpl.subject, vars).replace(/[\r\n]+/g, " ").slice(0, 300);
-  const body = renderNotificationTemplate(opts.customBody || tpl.body, vars).slice(0, 6000);
+  let body = renderNotificationTemplate(opts.customBody || tpl.body, vars).slice(0, 6000);
   const attachInvoice = opts.attachInvoice === true;
   const idempotencyKey = String(
     opts.idempotencyKey ||
@@ -11045,6 +11066,8 @@ async function sendOrderNotification(env, projectId, user, bucket, origin, opts)
     } catch (_) {
       invoiceWarning = "invoice_pdf_failed";
     }
+    // رابط الطلب داخل موقعنا دائمًا مع أحداث الفاتورة، وبديل كامل إن فشل PDF
+    body += `\n\n${attachment ? "فاتورتكم مرفقة PDF، و" : "تعذر إرفاق PDF؛ "}طلبكم وفاتورتكم داخل حسابكم في موقعنا: ${orderAccountUrl(kind, orderId)}`;
   }
 
   const results = [];
@@ -12018,7 +12041,7 @@ async function handleNotificationsRoute(request, env, projectId, bucket, url, pa
     if (!channels.length) return forbid("notifications.send_email / notifications.send_whatsapp");
     const result = await sendOrderNotification(env, projectId, user, bucket, url.origin, {
       kind: body.kind, orderId: body.orderId, templateKey, channels,
-      attachInvoice: body.attachInvoice === true || templateKey === "invoice_issued",
+      attachInvoice: body.attachInvoice === true || ["invoice_issued","subscription_activated","subscription_renewed","payment_received","order_confirmed"].includes(templateKey),
       event: String(body.event || templateKey), marketing: false
     });
     return jsonResponse(result, result.httpStatus || 200, corsHeaders);
@@ -13393,7 +13416,7 @@ export const __test = {
   totpCode, totpVerifyCode, totpBase32Encode, totpBase32Decode, handleTotpRoute, cborParse, passkeyVerifySignature,
   buildInvoicePdf, shapeArabic, visualSegments, hasPermission, flagOn, normalizePermissions,
   renderNotificationTemplate, normalizePhone, eventTemplateKey, adminDefaultPermissions,
-  sanitizeNotificationSettings, sanitizeNotificationTemplates, mergeNotificationTemplates, notificationVars, paymentInfoOf, invoiceNumberOf, subscriptionEndOf, currencyCodeOf, buildInvoiceData, OFFICIAL_SUPPORT_EMAIL,
+  sanitizeNotificationSettings, sanitizeNotificationTemplates, mergeNotificationTemplates, notificationVars, paymentInfoOf, invoiceNumberOf, subscriptionEndOf, currencyCodeOf, buildInvoiceData, OFFICIAL_SUPPORT_EMAIL, orderAccountUrl,
   DEFAULT_NOTIFICATION_TEMPLATES, NOTIFICATION_TEMPLATE_KEYS,
   createInvoiceLink, verifyInvoiceLinkToken,
   sanitizeProviderConfig, defaultProviderConfig, encryptProviderSecrets,
