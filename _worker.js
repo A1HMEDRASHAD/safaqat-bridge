@@ -37,6 +37,7 @@ import {
   INVOICE_GID_WIDTH
 } from "./invoice-font.js";
 import { EMAIL_LOGO_B64 } from "./email-logo.js";
+import { handleGlobalPodcasts } from "./podcast-index.mjs";
 
 const DEFAULT_FIREBASE_PROJECT_ID = "safaqat-kitabiya";
 const DEFAULT_STORE_ORIGIN = "https://safaqatkitabiya.com";
@@ -2631,6 +2632,12 @@ export default {
       /* =====================================================================
        * 8. بوابة البودكاست الموثوقة (RSS + Apple Podcasts + ممرّ الصوت السريع)
        * =================================================================== */
+      if (pathname.startsWith("/api/podcasts/global/") && (request.method === "GET" || request.method === "OPTIONS")) {
+        const gpRl = publicRateLimit("podcast_global", request, 60, 60000);
+        if (gpRl > 0) return rateLimitResponse(corsHeaders, gpRl);
+        return handleGlobalPodcasts(request, env, ctx, corsHeaders);
+      }
+
       if (pathname === "/podcast/rss" && request.method === "GET") {
         const ip = request.headers.get("CF-Connecting-IP") || "unknown";
         if (!gateRateOk("podcast_rss:" + ip, 60, 60000)) {
@@ -5992,12 +5999,12 @@ async function handleAppRoute(request, env, projectId, bucket, url, pathname, co
       "public, max-age=60, s-maxage=60, stale-while-revalidate=300",
       async () => {
         const releases = await loadAppReleases(env, projectId);
-        // بذرة إصدار منشورة بالكود (SAAD 1.1.1): تعمل حتى لو فرغت app_releases
+        // بذرة إصدار منشورة بالكود (آخر مستقرة مبنية SAAD 1.5.0): تعمل حتى لو فرغت app_releases
         releases.push({
-          id: "seed-saad-1.1.1-b3", versionName: "1.1.1", versionCode: 3, active: true,
-          apkUrl: "https://github.com/A1HMEDRASHAD/safaqat-app/releases/download/v1.1.1-b3/SAAD-v1.1.1.apk",
-          changelog: "حماية القراءة من التصوير والنسخ، إشعارات الكتب الجديدة، حد الأجهزة، مزامنة التقدم والمفضلة، وتحسين البحث والبودكاست.",
-          mandatory: false, createdAt: "2026-12-17T03:43:00+03:00"
+          id: "seed-saad-1.5.0-b20", versionName: "1.5.0", versionCode: 20, active: true,
+          apkUrl: "https://github.com/A1HMEDRASHAD/safaqat-app/releases/download/v1.5.0-b20/SAAD-v1.5.0.apk",
+          changelog: "النسخة المستقرة: بحث موحد، خمسة تبويبات، بودكاست وقراءة سحابية محسّنة.",
+          mandatory: false, createdAt: "2026-12-22T00:00:00+03:00"
         });
         const valid = releases
           .filter((r) => r.active !== false && Number.isInteger(Number(r.versionCode)) && Number(r.versionCode) > 0 &&
@@ -13192,7 +13199,9 @@ async function handleTotpRoute(request,env,projectId,pathname,corsHeaders){
     return jsonResponse({ok:true,enabled:true,verified:true,backupRemaining:(rec.backupHashes||[]).length,session:await totpSessionToken(env,user.uid,body.remember?24*30:12),trustedDays:body.remember?30:0},200,{...corsHeaders,"Cache-Control":"no-store"});
   }
   if(pathname==="/totp/disable"&&request.method==="POST"){
-    if(!rec?.enabled)return jsonResponse({ok:true,enabled:false},200,corsHeaders);
+    // Easy-default (Ahmed 2026-12-22): signed-in owner may disable freely.
+    if(body?.confirmDisable===true){await bucket.delete(key);return jsonResponse({ok:true,enabled:false},200,{...corsHeaders,"Cache-Control":"no-store"});}
+    if(!rec?.enabled&&!(rec?.passkeys||[]).length)return jsonResponse({ok:true,enabled:false},200,corsHeaders);
     if(!await checkCode(rec))return jsonResponse({ok:false,message:"يلزم رمز مصادقة أو كود احتياطي صحيح للتعطيل."},401,corsHeaders);
     await bucket.delete(key);
     return jsonResponse({ok:true,enabled:false},200,corsHeaders);
