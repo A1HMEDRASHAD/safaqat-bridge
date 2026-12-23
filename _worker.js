@@ -8985,7 +8985,10 @@ async function createBookOrder(env, projectId, user, body, idempotencyKey) {
   };
   const written = await writeOrderWithCoupon(env, projectId, user, "orders", orderId, payload, couponInfo, stockItems);
   if (!written.ok) {
-    if (written.exists) return { ok: true, orderId, duplicate: true, total, subtotal, discount: couponInfo.discount, shipping };
+    if (written.exists) {
+      const prev = await fetchFirestoreDoc(`orders/${encodeURIComponent(orderId)}`, (await getServiceAccountToken(env)) || user.token, projectId).catch(() => null);
+      return { ok: true, orderId, duplicate: true, orderNumber: prev?.orderNumber || "", invoiceNumber: prev ? invoiceNumberOf(prev, orderId) : "", total, subtotal, discount: couponInfo.discount, shipping };
+    }
     if (written.code === "OUT_OF_STOCK" || written.code === "COUPON_EXHAUSTED" || written.code === "COUPON_INACTIVE" || written.code === "COUPON_INVALID" || written.code === "ITEM_UNAVAILABLE") {
       return { ok: false, status: written.status || 409, code: written.code, message: written.message };
     }
@@ -8998,7 +9001,7 @@ async function createBookOrder(env, projectId, user, body, idempotencyKey) {
   }
   await writeAuditLog(env, projectId, user, "orders.create",
     { orderId, subtotal, discount: couponInfo.discount, shipping, total, couponCode: payload.couponCode }).catch(() => {});
-  return { ok: true, orderId, orderNumber: payload.orderNumber, items, subtotal,
+  return { ok: true, orderId, orderNumber: payload.orderNumber, invoiceNumber: payload.invoiceNumber, items, subtotal,
     discount: couponInfo.discount, shipping, shippingZone, shippingStatus, shippingPriced, signatureService,
     total, currency: payload.currency, couponCode: payload.couponCode };
 }
@@ -9011,7 +9014,7 @@ async function createSubscriptionOrder(env, projectId, user, body, idempotencyKe
     const readTok0 = (await getServiceAccountToken(env)) || user.token;
     const prev = await fetchFirestoreDoc(`subscription_orders/${encodeURIComponent(earlyOrderId)}`, readTok0, projectId);
     if (prev && (prev.userId === user.uid || String(prev.userEmail || "").toLowerCase() === user.email)) {
-      return { ok: true, orderId: earlyOrderId, ticketCode: prev.ticketCode || "", duplicate: true,
+      return { ok: true, orderId: earlyOrderId, ticketCode: prev.ticketCode || "", invoiceNumber: invoiceNumberOf(prev, earlyOrderId), duplicate: true,
         packageId: prev.packageId || "", durationDays: Number(prev.durationDays || 0),
         subtotal: money(prev.subtotal), discount: money(prev.discount),
         shipping: money(prev.shipping || 0), total: money(prev.total), currency: prev.currency || "EGP", couponCode: prev.couponCode || "" };
@@ -9073,7 +9076,10 @@ async function createSubscriptionOrder(env, projectId, user, body, idempotencyKe
   };
   const written = await writeOrderWithCoupon(env, projectId, user, "subscription_orders", orderId, payload, couponInfo);
   if (!written.ok) {
-    if (written.exists) return { ok: true, orderId, duplicate: true, total, subtotal: price, discount: couponInfo.discount, shipping };
+    if (written.exists) {
+      const prev = await fetchFirestoreDoc(`subscription_orders/${encodeURIComponent(orderId)}`, (await getServiceAccountToken(env)) || user.token, projectId).catch(() => null);
+      return { ok: true, orderId, duplicate: true, ticketCode: prev?.ticketCode || "", invoiceNumber: prev ? invoiceNumberOf(prev, orderId) : "", total, subtotal: price, discount: couponInfo.discount, shipping };
+    }
     if (written.code === "COUPON_EXHAUSTED" || written.code === "COUPON_INACTIVE" || written.code === "COUPON_INVALID") {
       return { ok: false, status: written.status || 409, code: written.code, message: written.message };
     }
@@ -9081,7 +9087,7 @@ async function createSubscriptionOrder(env, projectId, user, body, idempotencyKe
   }
   await writeAuditLog(env, projectId, user, "subscriptions.order",
     { orderId, packageId, subtotal: price, discount: couponInfo.discount, shipping, total, couponCode: payload.couponCode }).catch(() => {});
-  return { ok: true, orderId, ticketCode: payload.ticketCode, packageId, packageName: payload.packageName, durationDays, maxDevices: payload.maxDevices,
+  return { ok: true, orderId, ticketCode: payload.ticketCode, invoiceNumber: payload.invoiceNumber, packageId, packageName: payload.packageName, durationDays, maxDevices: payload.maxDevices,
     subtotal: price, discount: couponInfo.discount, shipping, total, currency: payload.currency, couponCode: payload.couponCode };
 }
 
@@ -9102,7 +9108,7 @@ async function createTrialOrder(env, projectId, user, body) {
   const orderId = `trial_${(await gateSha256Hex(`trial:${user.email}`)).slice(0, 28)}`;
   const now = new Date().toISOString();
   const payload = {
-    ticketCode: newOrderNumber("SFQ-TRIAL"), kind: "trial",
+    ticketCode: newOrderNumber("SFQ-TRIAL"), invoiceNumber: newOrderNumber("INV"), kind: "trial",
     userId: user.uid, userEmail: user.email, targetEmail: user.email,
     packageId, packageName: String(pkg.name || ""), durationDays: trialDays,
     maxDevices: validDeviceLimit(pkg.maxDevices) ?? DEVICE_LIMIT_DEFAULT,
