@@ -37,6 +37,7 @@ import {
   INVOICE_GID_WIDTH
 } from "./invoice-font.js";
 import { EMAIL_LOGO_B64 } from "./email-logo.js";
+import { INVOICE_HEADER_LOGO_B64, INVOICE_STAMP_B64 } from "./invoice-brand.js";
 import { handleGlobalPodcasts } from "./podcast-index.mjs";
 
 const DEFAULT_FIREBASE_PROJECT_ID = "safaqat-kitabiya";
@@ -455,9 +456,11 @@ export default {
       }
 
       /* شعار البريد الرسمي: صورة دائمة على نطاق الدار لعملاء البريد والأفاتار */
-      if ((pathname === "/email/safaqat-logo.jpg" || pathname === "/email/safaqat-avatar-512.jpg") &&
+      if ((pathname === "/email/safaqat-logo.jpg" || pathname === "/email/safaqat-avatar-512.jpg" ||
+           pathname === "/email/safaqat-full-logo.jpg" || pathname === "/email/safaqat-stamp.jpg") &&
           (request.method === "GET" || request.method === "HEAD")) {
-        const bin = atob(EMAIL_LOGO_B64);
+        const bin = atob(pathname.endsWith("full-logo.jpg") ? INVOICE_HEADER_LOGO_B64
+          : pathname.endsWith("stamp.jpg") ? INVOICE_STAMP_B64 : EMAIL_LOGO_B64);
         const bytes = new Uint8Array(bin.length);
         for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
         return new Response(request.method === "HEAD" ? null : bytes, {
@@ -9956,7 +9959,8 @@ const EMAIL_BRAND = {
   name: "دار صفقات كتابية للنشر والتوزيع",
   fromEmail: "info@safaqatkitabiya.com",
   // أصل دائم على نطاق الدار (المتجر)، الصورة الرسمية كما هي دون إعادة رسم
-  logoUrl: "https://api.safaqatkitabiya.com/email/safaqat-logo.jpg",
+  logoUrl: "https://api.safaqatkitabiya.com/email/safaqat-full-logo.jpg",
+  stampUrl: "https://api.safaqatkitabiya.com/email/safaqat-stamp.jpg",
   avatarUrl: "https://api.safaqatkitabiya.com/email/safaqat-avatar-512.jpg",
   storeUrl: "https://safaqatkitabiya.com/",
   accountUrl: "https://safaqatkitabiya.com/?p=account",
@@ -9992,6 +9996,11 @@ function buildBrandedEmailHtml(subject, bodyText, cta = null) {
     `<tr><td align="center" style="background:linear-gradient(135deg,#ffffff,#FEF2F4);border-bottom:1.5px solid rgba(200,16,46,0.45);padding:22px 20px 14px">` +
     `<img class="sf-logo" src="${EMAIL_BRAND.logoUrl}" width="220" alt="${EMAIL_BRAND.name}" style="display:block;width:220px;max-width:70%;height:auto;border:0;border-radius:14px">` +
     `<div style="margin-top:10px;font-family:Tahoma,Arial,sans-serif;font-size:19px;font-weight:bold;color:${EMAIL_BRAND.red}">${EMAIL_BRAND.name}</div>` +
+    `<div style="margin-top:8px;font-family:Tahoma,Arial,sans-serif;font-size:13px;color:${EMAIL_BRAND.muted}">` +
+    `<span style="display:inline-block;width:22px;height:22px;line-height:22px;border-radius:50%;background:${EMAIL_BRAND.red};color:#fff;font-size:12px;text-align:center;vertical-align:middle">&#9993;</span> ` +
+    `<a href="mailto:${EMAIL_BRAND.fromEmail}" style="color:${EMAIL_BRAND.muted};text-decoration:none;vertical-align:middle">${EMAIL_BRAND.fromEmail}</a>` +
+    ` &nbsp;&nbsp;<span style="display:inline-block;width:22px;height:22px;line-height:22px;border-radius:50%;background:${EMAIL_BRAND.red};color:#fff;font-size:12px;text-align:center;vertical-align:middle">&#127760;</span> ` +
+    `<a href="${EMAIL_BRAND.storeUrl}" style="color:${EMAIL_BRAND.muted};text-decoration:none;vertical-align:middle">safaqatkitabiya.com</a></div>` +
     `</td></tr>` +
     `<tr><td style="height:2px;background:rgba(200,16,46,0.45);font-size:0;line-height:0">&nbsp;</td></tr>` +
     `<tr><td class="sf-pad sf-card" style="padding:28px 32px;background:#ffffff">` +
@@ -10004,7 +10013,8 @@ function buildBrandedEmailHtml(subject, bodyText, cta = null) {
     `${EMAIL_BRAND.name}<br>` +
     `<a href="mailto:${EMAIL_BRAND.fromEmail}" style="color:${EMAIL_BRAND.red};text-decoration:none">${EMAIL_BRAND.fromEmail}</a>` +
     ` &nbsp;·&nbsp; <a href="${EMAIL_BRAND.storeUrl}" style="color:${EMAIL_BRAND.red};text-decoration:none">safaqatkitabiya.com</a>` +
-    `<br>رسالة مؤسسية من دار صفقات كتابية بخصوص حسابكم أو طلبكم.</td></tr>` +
+    `<br><img src="${EMAIL_BRAND.stampUrl}" width="260" alt="ختم دار صفقات كتابية — معتمد إلكترونيًا" style="display:block;margin:14px auto 4px;width:260px;max-width:80%;height:auto;border:0">` +
+    `رسالة مؤسسية من دار صفقات كتابية بخصوص حسابكم أو طلبكم.</td></tr>` +
     `</table></td></tr></table></body></html>`;
 }
 
@@ -12723,20 +12733,20 @@ function buildInvoicePdf(inv, signatureB64) {
 
   // شريط الهوية العلوي
   rect(M, H - 45, CW, 4.3, red, null);
-  // الترويسة: الشعار الرسمي كاملاً بلوحة الاسم (لا أيقونة صغيرة)
-  ops.push(`q 84 0 0 84 ${W - M - 84} ${y - 78} cm /Logo Do Q`);
-  text("دار صفقات كتابية", W - M - 96, y - 26, 22, "right", redDark);
-  text("للنشر والتوزيع", W - M - 96, y - 48, 13, "right", gray);
-  icon("globe", W - M - 102, y - 68, 10, faint);
-  text("safaqatkitabiya.com", W - M - 112, y - 72, 10.5, "right", faint);
-  icon("mail", W - M - 102, y - 86, 10, faint);
-  text(OFFICIAL_SUPPORT_EMAIL, W - M - 112, y - 90, 10.5, "right", faint);
+  // الترويسة (أمر أحمد 2026-12-23): الشعار الكامل نفسه لا الأيقونة،
+  // والاسم تحته مع أيقونات التواصل والموقع.
+  ops.push(`q 214 0 0 70.6 ${W - M - 214} ${y - 64} cm /FullLogo Do Q`);
+  text("دار صفقات كتابية للنشر والتوزيع", W - M, y - 80, 12.5, "right", redDark);
+  icon("globe", W - M - 6, y - 94, 10, faint);
+  text("safaqatkitabiya.com", W - M - 16, y - 98, 10.5, "right", faint);
+  icon("mail", W - M - 6, y - 108, 10, faint);
+  text(OFFICIAL_SUPPORT_EMAIL, W - M - 16, y - 112, 10.5, "right", faint);
   // كتلة الفاتورة يساراً
   text(inv.kind === "subscription" ? "فاتورة اشتراك" : "فاتورة شراء", M, y - 14, 24, "left", dark);
   text("INVOICE", M, y - 32, 10, "left", faint);
   text(inv.number, M, y - 54, 12, "left", redDark);
   text(inv.issuedAt, M, y - 74, 11, "left", gray);
-  y -= 112;
+  y -= 132;
   hline(y, line, 0.75);
   y -= 30;
 
@@ -12746,7 +12756,7 @@ function buildInvoicePdf(inv, signatureB64) {
     if (!value) return yy;
     text(label, xRight, yy, 10, "right", faint);
     text(String(value).slice(0, 52), xRight, yy - 17, 12, "right", dark);
-    return yy - 34;
+    return yy - 28;
   };
   text("فاتورة إلى", W - M, y, 11, "right", redDark);
   text("الدفع والطلب", M + colW, y, 11, "right", redDark);
@@ -12764,8 +12774,8 @@ function buildInvoicePdf(inv, signatureB64) {
     const label = statusLabel;
     const wBadge = Math.max(84, textWidth(label, 11) + 28);
     const bx = M + colW - wBadge;
-    rrect(bx, yL - 12, wBadge, 26, 13, paid ? greenTint : amberTint, null);
-    text(label, bx + wBadge - 14, yL - 3, 11, "right", paid ? green : amber);
+    rrect(bx, yL - 17, wBadge, 26, 13, paid ? greenTint : amberTint, null);
+    text(label, bx + wBadge - 14, yL - 8, 11, "right", paid ? green : amber);
     yL -= 34;
   }
   y = Math.min(yR, yL) - 6;
@@ -12782,7 +12792,7 @@ function buildInvoicePdf(inv, signatureB64) {
   y -= 22;
   inv.items.forEach((item, idx) => {
     newPageIfNeeded(44);
-    y -= 34;
+    y -= 28;
     const title = item.title.length > 48 ? item.title.slice(0, 48) + "..." : item.title;
     text(title, W - M - 6, y + 5, 12.5, "right", dark);
     text(String(item.qty), M + 196, y + 5, 12, "left", gray);
@@ -12793,7 +12803,7 @@ function buildInvoicePdf(inv, signatureB64) {
   y -= 22;
 
   // الملخص يساراً، ملاحظة الشحن يميناً
-  newPageIfNeeded(190);
+  newPageIfNeeded(165);
   const sumW = 238, sumX = M;
   const sumRow = (label, value, yy, bold = false, color = dark) => {
     text(label, sumX + sumW, yy, bold ? 12.5 : 11.5, "right", bold ? dark : gray);
@@ -12830,39 +12840,44 @@ function buildInvoicePdf(inv, signatureB64) {
   y = Math.min(sy - 34, ny) - 26;
 
   // الختم والتوقيع والشكر
-  newPageIfNeeded(150);
+  newPageIfNeeded(96);
   hline(y + 14);
   text("فاتورة إلكترونية معتمدة", W - M, y - 10, 12, "right", redDark);
   text("صادرة آلياً عن دار صفقات كتابية ومرسلة إلى بريدكم المسجل،", W - M, y - 32, 11, "right", gray);
   text("وتحتفظ الدار بسجلها الكامل برقم الفاتورة.", W - M, y - 50, 11, "right", gray);
   text("للاستفسار اذكروا رقم الفاتورة في مراسلتكم مع الدار.", W - M, y - 68, 11, "right", gray);
   text("شكراً لثقتكم بالدار", W - M, y - 100, 12.5, "right", dark);
-  // الختم الرقمي
+  // الختم الإلكتروني المعتمد كما أعطاه أحمد (2026-12-23): أسفل كل فاتورة
+  // في أي مكان، وبدونه لا تُعتمد. يُطبع شفافًا قليلًا ومائلًا متداخلًا مع
+  // نص الاعتماد والتذييل حتى لا يُقصّ ويُلصق على فاتورة مزوّرة.
   {
-    const cx = M + 62, cy = y - 44, r = 52;
-    const circle = (rr, wdt) => {
-      const k = 0.5523 * rr;
-      ops.push(`q ${red} RG ${wdt} w ${cx - rr} ${cy} m ` +
-        `${cx - rr} ${cy + k} ${cx - k} ${cy + rr} ${cx} ${cy + rr} c ` +
-        `${cx + k} ${cy + rr} ${cx + rr} ${cy + k} ${cx + rr} ${cy} c ` +
-        `${cx + rr} ${cy - k} ${cx + k} ${cy - rr} ${cx} ${cy - rr} c ` +
-        `${cx - k} ${cy - rr} ${cx - rr} ${cy - k} ${cx - rr} ${cy} c S Q`);
-    };
-    circle(r, 2); circle(r - 6, 0.8);
-    ops.push(`q 38 0 0 38 ${cx - 19} ${cy - 15} cm /Logo Do Q`);
-    text("دار صفقات كتابية", cx, cy + 30, 9, "center", red);
-    text("فاتورة إلكترونية معتمدة", cx, cy - 28, 7.5, "center", red);
-    text(inv.issuedAt, cx, cy - 39, 7, "center", red);
+    const sw = 196, sh = sw * 447 / 1000, sx = M - 4, sy2 = y - 96;
+    const ang = -4 * Math.PI / 180, cos = Math.cos(ang), sin = Math.sin(ang);
+    const cx = sx + sw / 2, cy = sy2 + sh / 2;
+    ops.push(`q /GSStamp gs ${cos.toFixed(4)} ${sin.toFixed(4)} ${(-sin).toFixed(4)} ${cos.toFixed(4)} ${cx.toFixed(1)} ${cy.toFixed(1)} cm ` +
+      `${sw} 0 0 ${sh.toFixed(1)} ${(-sw / 2).toFixed(1)} ${(-sh / 2).toFixed(1)} cm /Stamp Do Q`);
+    // رمز تحقق مشتق من بيانات الفاتورة نفسها، متداخل مع الختم
+    let vh = 2166136261;
+    for (const ch of `${inv.number}|${inv.total}|${inv.customerEmail}|${inv.issuedAt}`) {
+      vh ^= ch.codePointAt(0); vh = Math.imul(vh, 16777619) >>> 0;
+    }
+    const vcode = vh.toString(16).toUpperCase().padStart(8, "0");
+    text(`رمز التحقق: ${vcode.slice(0, 4)}-${vcode.slice(4)}`, sx + sw / 2, sy2 - 14, 9, "center", red);
   }
   if (signatureB64) {
-    ops.push(`q 140 0 0 48 ${M + 140} ${y - 78} cm /Sig Do Q`);
-    text("توقيع الدار", M + 210, y - 94, 10, "center", faint);
+    ops.push(`q 140 0 0 48 ${M + 232} ${y - 78} cm /Sig Do Q`);
+    text("توقيع الدار", M + 302, y - 94, 10, "center", faint);
   }
   // تذييل الصفحة
   hline(56);
   text("دار صفقات كتابية للنشر والتوزيع", W - M, 40, 10, "right", faint);
   text(inv.number, M, 40, 9.5, "left", faint);
 
+  // علامة مائية شفافة بالشعار الكامل متداخلة مع جسم الفاتورة في كل صفحة
+  // (حماية ضد التزوير بأمر أحمد 2026-12-23)
+  for (const pg of pages) {
+    pg.unshift(`q /GSWatermark gs 0.966 0.259 -0.259 0.966 297 421 cm 470 0 0 210 -235 -105 cm /Stamp Do Q`);
+  }
   return assemblePdf(pages, inv, signatureB64);
 }
 
@@ -12875,9 +12890,10 @@ function assemblePdf(pagesOps, inv, signatureB64) {
   const add = (body) => { objects.push(typeof body === "string" ? enc.encode(body) : body); return objects.length; };
 
   // أرقام ثابتة: 1 كتالوج، 2 صفحات، 3 خط Type0، 4 CIDFont، 5 واصف، 6 ملف خط، 7 ToUnicode، 8 Helvetica
-  const logoBytes = Uint8Array.from(atob(EMAIL_LOGO_B64), (c) => c.charCodeAt(0));
+  const logoBytes = Uint8Array.from(atob(INVOICE_HEADER_LOGO_B64), (c) => c.charCodeAt(0));
+  const stampBytes = Uint8Array.from(atob(INVOICE_STAMP_B64), (c) => c.charCodeAt(0));
   const sigBytes = signatureB64 ? Uint8Array.from(atob(signatureB64), (c) => c.charCodeAt(0)) : null;
-  const imgCount = sigBytes ? 2 : 1;
+  const imgCount = sigBytes ? 3 : 2;
   const pageObjNums = pagesOps.map((_, i) => 9 + imgCount + i * 2);
   const contentObjNums = pagesOps.map((_, i) => 10 + imgCount + i * 2);
   add(`<< /Type /Catalog /Pages 2 0 R /Lang (ar) >>`);
@@ -12921,9 +12937,10 @@ function assemblePdf(pagesOps, inv, signatureB64) {
     return add(body);
   };
   const logoObj = addJpeg(logoBytes);
+  const stampObj = addJpeg(stampBytes);
   const sigObj = sigBytes ? addJpeg(sigBytes) : null;
   pagesOps.forEach((ops, i) => {
-    add(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R /F2 8 0 R >> /XObject << /Logo ${logoObj} 0 R${sigObj ? ` /Sig ${sigObj} 0 R` : ""} >> >> /Contents ${contentObjNums[i]} 0 R >>`);
+    add(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R /F2 8 0 R >> /XObject << /FullLogo ${logoObj} 0 R /Stamp ${stampObj} 0 R${sigObj ? ` /Sig ${sigObj} 0 R` : ""} >> /ExtGState << /GSWatermark << /Type /ExtGState /ca 0.07 /CA 0.07 >> /GSStamp << /Type /ExtGState /ca 0.94 /CA 0.94 >> >> >> /Contents ${contentObjNums[i]} 0 R >>`);
     const content = ops.join("\n");
     add(`<< /Length ${enc.encode(content).length} >>\nstream\n${content}\nendstream`);
   });

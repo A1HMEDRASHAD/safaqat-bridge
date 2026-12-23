@@ -18,7 +18,9 @@ test("invoice PDF: Gemini Neon-high spec — navy/burgundy, light table, burgund
   const pdf = Buffer.from(__test.buildInvoicePdf(inv)).toString("latin1");
   assert.match(pdf, /^%PDF-1\.7/);
   assert.ok(pdf.includes("0.969 0.976 0.988 rg"), "light #F7F9FC fill present");
-  assert.ok(pdf.includes("0.549 0.176 0.220 RG"), "burgundy #8C2D38 stroke present");
+  assert.ok(pdf.includes("/Stamp") && pdf.includes("/FullLogo"), "full logo + approved stamp embedded");
+  assert.ok(pdf.includes("/GSWatermark") && pdf.includes("/GSStamp"), "transparent watermark + stamp layers (anti-forgery)");
+  assert.ok(src.includes("safaqat-full-logo.jpg") && src.includes("safaqat-stamp.jpg"), "email uses full logo + stamp");
   assert.ok(!pdf.includes("0.784 0.063 0.180 rg"), "no solid bright-red fill");
   assert.ok(!src.includes('ops.push(`${brand} rg'), "solid red banner removed");
 });
