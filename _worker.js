@@ -549,11 +549,29 @@ export default {
         if (!roleInfo.isStaff) return jsonResponse({ ok: false, code: "STAFF_ONLY" }, 403, corsHeaders);
         const all = await listR2JsonPrefix(env, INTERNAL_ALERTS_R2_PREFIX, 200);
         const mine = { isDeveloper: roleInfo.isDeveloper, isAdmin: roleInfo.isAdmin, permissions: roleInfo.permissions };
-        const alerts = all.filter((x) => !x.resolved && deviceMayReceiveAlert(mine, x.event, x.kind))
+        const dismissed = await kontrolAlertDismissedIds(env, bucket, user);
+        const alerts = all.filter((x) => !x.resolved && !dismissed.has(x.id) && deviceMayReceiveAlert(mine, x.event, x.kind))
+          .sort((a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")))
           .slice(0, 50)
           .map((x) => ({ id: x.id, event: x.event, kind: x.kind, orderNumber: x.orderNumber,
             title: x.title, kontrolUrl: x.kontrolUrl, createdAt: x.createdAt }));
         return jsonResponse({ ok: true, alerts, unread: alerts.length }, 200, { ...corsHeaders, "Cache-Control": "no-store" });
+      }
+      if (pathname === "/kontrol/alerts/dismiss" && request.method === "POST") {
+        const user = await requireFirebaseUser(request, projectId);
+        if (!user) return jsonResponse({ ok: false, code: "ACCOUNT_REQUIRED" }, 401, corsHeaders);
+        const roleInfo = await resolveUserRole(user, projectId);
+        if (!roleInfo.isStaff) return jsonResponse({ ok: false, code: "STAFF_ONLY" }, 403, corsHeaders);
+        const body = await request.json().catch(() => ({}));
+        const ids = (Array.isArray(body.ids) ? body.ids : [])
+          .map((x) => String(x || "").replace(/[^a-zA-Z0-9_-]/g, "")).filter(Boolean).slice(0, 200);
+        const dismissed = await kontrolAlertDismissedIds(env, bucket, user);
+        ids.forEach((id) => dismissed.add(id));
+        await putR2Json(env, kontrolAlertDismissKey(user), {
+          email: String(user.email || "").toLowerCase(),
+          ids: [...dismissed].slice(-500), updatedAt: new Date().toISOString()
+        });
+        return jsonResponse({ ok: true, dismissed: ids.length }, 200, { ...corsHeaders, "Cache-Control": "no-store" });
       }
       if (pathname === "/kontrol/devices" && (request.method === "POST" || request.method === "DELETE")) {
         const user = await requireFirebaseUser(request, projectId);
@@ -11323,6 +11341,14 @@ const INTERNAL_ALERT_EVENT_PERMISSION = {
 function internalAlertPermission(event, kind) {
   if (event === "payment_confirmed" && kind === "subscription") return "subscriptions.view";
   return INTERNAL_ALERT_EVENT_PERMISSION[event] || null;
+}
+function kontrolAlertDismissKey(user) {
+  const id = String(user?.uid || user?.email || "staff").replace(/[^a-zA-Z0-9_-]/g, "_");
+  return `private/kontrol-alert-dismissals/${id}.json`;
+}
+async function kontrolAlertDismissedIds(env, bucket, user) {
+  const doc = await readR2Json(bucket, kontrolAlertDismissKey(user)).catch(() => null);
+  return new Set(Array.isArray(doc?.ids) ? doc.ids.map(String) : []);
 }
 function deviceMayReceiveAlert(device, event, kind) {
   if (!device || device.enabled === false) return false;
