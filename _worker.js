@@ -2142,6 +2142,42 @@ export default {
         );
       }
 
+      // توقيع/ختم الدار للفاتورة: رفع وتحديث من الكنترول (مطور/إدارة)
+      if (pathname === "/admin/invoice-signature") {
+        const user = await requireFirebaseUser(request, projectId);
+        if (!user) return jsonResponse({ ok: false, message: "غير مصرح." }, 401, corsHeaders);
+        const roleInfo = await resolveUserRole(user, projectId);
+        if (!roleInfo.isDeveloper && !roleInfo.isAdmin) {
+          return jsonResponse({ ok: false, message: "توقيع الدار للإدارة فقط." }, 403, corsHeaders);
+        }
+        const bucket = env.BOOKS_BUCKET || env.BUCKET || env.R2;
+        if (!bucket) return jsonResponse({ ok: false, message: "التخزين غير مهيأ." }, 503, corsHeaders);
+        if (request.method === "GET") {
+          const doc = await r2ReadJson(bucket, INVOICE_SIGNATURE_KEY);
+          return jsonResponse({ ok: true, hasSignature: !!(doc && doc.jpegB64),
+            updatedBy: doc?.updatedBy || "", updatedAt: doc?.updatedAt || null },
+            200, { ...corsHeaders, "Cache-Control": "no-store" });
+        }
+        if (request.method === "DELETE") {
+          await bucket.delete(INVOICE_SIGNATURE_KEY);
+          return jsonResponse({ ok: true, hasSignature: false }, 200, corsHeaders);
+        }
+        if (request.method === "POST") {
+          const body = await request.json().catch(() => ({}));
+          const b64 = String(body.jpegB64 || "").replace(/^data:image\/jpeg;base64,/, "");
+          if (!b64 || b64.length > 900000 || !/^[A-Za-z0-9+/=]+$/.test(b64)) {
+            return jsonResponse({ ok: false, message: "صورة التوقيع غير صالحة أو كبيرة." }, 400, corsHeaders);
+          }
+          const bin = atob(b64);
+          if (!(bin.charCodeAt(0) === 0xFF && bin.charCodeAt(1) === 0xD8)) {
+            return jsonResponse({ ok: false, message: "التوقيع يجب أن يكون صورة JPEG." }, 400, corsHeaders);
+          }
+          await r2PutJson(bucket, INVOICE_SIGNATURE_KEY,
+            { jpegB64: b64, updatedBy: user.email, updatedAt: new Date().toISOString() });
+          return jsonResponse({ ok: true, hasSignature: true }, 200, corsHeaders);
+        }
+      }
+
       // قراءة كل مفاتيح الميزات للكنترول (مطور/إدارة/موظف): مصدرها R2 الخاص
       // بالجسر، فلا تحتاج قراءة settings/features التي تمنعها القواعد الحية.
       if (pathname === "/admin/features" && request.method === "GET") {
@@ -9750,7 +9786,7 @@ async function issueInvoice(env, projectId, user, kind, orderId, bucket, opts = 
   const profile = await fetchFirestoreDoc(`users/${encodeURIComponent(order.userId || user.uid)}`, user.token, projectId).catch(() => null);
   const customerEmail = String(order.userEmail || user.email).toLowerCase();
   const invoice = buildInvoiceData(kind, orderId, order, profile, customerEmail);
-  const pdfBytes = buildInvoicePdf(invoice);
+  const pdfBytes = buildInvoicePdf(invoice, await loadInvoiceSignature(env));
   const key = invoiceR2Key(order, orderId);
   if (bucket) {
     await bucket.put(key, pdfBytes, {
@@ -11047,7 +11083,7 @@ async function ensureInvoicePdf(env, projectId, user, kind, orderId, order, buck
     : null;
   const customerEmail = String(order.userEmail || order.customer?.email || profile?.email || user.email || "").toLowerCase();
   const invoice = buildInvoiceData(kind, orderId, order, profile, customerEmail);
-  const pdfBytes = buildInvoicePdf(invoice);
+  const pdfBytes = buildInvoicePdf(invoice, await loadInvoiceSignature(env));
   if (bucket) {
     await bucket.put(invoiceR2Key(order, orderId), pdfBytes, {
       httpMetadata: { contentType: "application/pdf" },
@@ -12491,7 +12527,28 @@ function pdfTextOp(text, x, y, size, align, color) {
   return ops.join("\n");
 }
 
-function buildInvoicePdf(inv) {
+const INVOICE_SIGNATURE_KEY = "private/settings/invoice-signature.json";
+async function loadInvoiceSignature(env) {
+  try {
+    const bucket = env && (env.BOOKS_BUCKET || env.BUCKET || env.R2);
+    if (!bucket) return null;
+    const doc = await r2ReadJson(bucket, INVOICE_SIGNATURE_KEY);
+    return doc && doc.jpegB64 ? doc.jpegB64 : null;
+  } catch (_) { return null; }
+}
+function jpegSize(bytes) {
+  let i = 2;
+  while (i + 9 < bytes.length) {
+    if (bytes[i] !== 0xFF) { i++; continue; }
+    const m = bytes[i+1];
+    if (m >= 0xC0 && m <= 0xCF && m !== 0xC4 && m !== 0xC8 && m !== 0xCC) {
+      return { h: (bytes[i+5]<<8)|bytes[i+6], w: (bytes[i+7]<<8)|bytes[i+8] };
+    }
+    i += 2 + ((bytes[i+2]<<8)|bytes[i+3]);
+  }
+  return { w: 512, h: 512 };
+}
+function buildInvoicePdf(inv, signatureB64) {
   // تصميم Gemini 2026-12-20: بانر شفاف فاتح بإطار أحمر أنيق يُظهر
   // اسم/شعار الدار الأحمر (لا بانر أحمر مصمت)، بطاقات وجدول وملخص
   // مؤطرة بالأحمر الخفيف، شارة حالة، شروط وتواصل وختم متقطع.
@@ -12532,10 +12589,12 @@ function buildInvoicePdf(inv) {
   // البانر الزجاجي الفاتح المؤطر
   rect(M + 6, y - 80, W - M * 2 - 12, 84, tint, red, 1.5);
   rect(M + 10, y - 76, W - M * 2 - 20, 76, white, null);
-  text("دار صفقات كتابية للنشر والتوزيع", W - M - 24, 19, "right", redDark, -16);
+  // شعار الدار المعتمد مضمّن في PDF نفسه (كان في HTML البريد فقط)
+  ops.push(`q 56 0 0 56 ${W - M - 76} ${y - 68} cm /Logo Do Q`);
+  text("دار صفقات كتابية للنشر والتوزيع", W - M - 84, 17, "right", redDark, -16);
   text(inv.kind === "subscription" ? "فاتورة اشتراك رقمي رسمية معتمدة" : "فاتورة شراء رسمية معتمدة",
-    W - M - 24, 12, "right", gray, -40);
-  text("safaqatkitabiya.com", W - M - 24, 10, "right", faint, -60);
+    W - M - 84, 12, "right", gray, -40);
+  text("safaqatkitabiya.com", W - M - 84, 10, "right", faint, -60);
   // بطاقة رقم الفاتورة
   rect(M + 20, y - 66, 168, 58, tint, red, 0.9);
   text("رقم الفاتورة", M + 176, 10, "right", faint, -18);
@@ -12608,15 +12667,38 @@ function buildInvoicePdf(inv) {
   y -= 19;
   text("safaqatkitabiya.com", W - M, 11, "right", gray);
   // ختم/توقيع بإطار متقطع
+  // ختم إلكتروني رقمي من شعار الدار (ابتكار أحمد 2026-12-23): حلقتان
+  // حمراوان، الشعار بالوسط، الاسم والاعتماد ورقم الفاتورة وتاريخها.
+  {
+    const cx = M + 260, cy = y - 44, r = 50;
+    const circle = (rr, wdt) => {
+      const k = 0.5523 * rr;
+      ops.push(`q ${red} RG ${wdt} w ${cx - rr} ${cy} m ` +
+        `${cx - rr} ${cy + k} ${cx - k} ${cy + rr} ${cx} ${cy + rr} c ` +
+        `${cx + k} ${cy + rr} ${cx + rr} ${cy + k} ${cx + rr} ${cy} c ` +
+        `${cx + rr} ${cy - k} ${cx + k} ${cy - rr} ${cx} ${cy - rr} c ` +
+        `${cx - k} ${cy - rr} ${cx - rr} ${cy - k} ${cx - rr} ${cy} c S Q`);
+    };
+    circle(r, 2); circle(r - 6, 0.8);
+    ops.push(`q 44 0 0 44 ${cx - 22} ${cy - 16} cm /Logo Do Q`);
+    const stampText = (t, dy, size) => ops.push(pdfTextOp(t, cx, cy + dy, size, "center", redDark));
+    stampText("دار صفقات كتابية", 30, 10);
+    stampText("فاتورة إلكترونية معتمدة", -30, 9);
+    stampText(inv.issuedAt, -42, 7);
+  }
   rect(M, y - 58, 168, 64, null, red, 1.1, "5 4");
-  text("ختم / توقيع الدار", M + 84, 11, "center", redDark, -22);
-  text("فاتورة إلكترونية معتمدة", M + 84, 9, "center", faint, -40);
+  if (signatureB64) {
+    ops.push(`q 150 0 0 52 ${M + 9} ${y - 52} cm /Sig Do Q`);
+  } else {
+    text("ختم / توقيع الدار", M + 84, 11, "center", redDark, -22);
+    text("فاتورة إلكترونية معتمدة", M + 84, 9, "center", faint, -40);
+  }
   y -= 78;
 
-  return assemblePdf(pages, inv);
+  return assemblePdf(pages, inv, signatureB64);
 }
 
-function assemblePdf(pagesOps, inv) {
+function assemblePdf(pagesOps, inv, signatureB64) {
   const fontBytes = decodeBase64UrlToBytes(
     INVOICE_FONT_B64.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")
   );
@@ -12625,8 +12707,11 @@ function assemblePdf(pagesOps, inv) {
   const add = (body) => { objects.push(typeof body === "string" ? enc.encode(body) : body); return objects.length; };
 
   // أرقام ثابتة: 1 كتالوج، 2 صفحات، 3 خط Type0، 4 CIDFont، 5 واصف، 6 ملف خط، 7 ToUnicode، 8 Helvetica
-  const pageObjNums = pagesOps.map((_, i) => 9 + i * 2);
-  const contentObjNums = pagesOps.map((_, i) => 10 + i * 2);
+  const logoBytes = Uint8Array.from(atob(EMAIL_LOGO_B64), (c) => c.charCodeAt(0));
+  const sigBytes = signatureB64 ? Uint8Array.from(atob(signatureB64), (c) => c.charCodeAt(0)) : null;
+  const imgCount = sigBytes ? 2 : 1;
+  const pageObjNums = pagesOps.map((_, i) => 9 + imgCount + i * 2);
+  const contentObjNums = pagesOps.map((_, i) => 10 + imgCount + i * 2);
   add(`<< /Type /Catalog /Pages 2 0 R /Lang (ar) >>`);
   add(`<< /Type /Pages /Kids [${pageObjNums.map((n) => n + " 0 R").join(" ")}] /Count ${pagesOps.length} >>`);
   add(`<< /Type /Font /Subtype /Type0 /BaseFont /NotoNaskhArabic /Encoding /Identity-H /DescendantFonts [4 0 R] /ToUnicode 7 0 R >>`);
@@ -12658,8 +12743,19 @@ function assemblePdf(pagesOps, inv) {
     add(`<< /Length ${enc.encode(cmap).length} >>\nstream\n${cmap}\nendstream`);
   }
   add(`<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>`);
+  const addJpeg = (bytes) => {
+    const { w, h } = jpegSize(bytes);
+    const head = enc.encode(`<< /Type /XObject /Subtype /Image /Width ${w} /Height ${h} ` +
+      `/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${bytes.length} >>\nstream\n`);
+    const tail = enc.encode(`\nendstream`);
+    const body = new Uint8Array(head.length + bytes.length + tail.length);
+    body.set(head, 0); body.set(bytes, head.length); body.set(tail, head.length + bytes.length);
+    return add(body);
+  };
+  const logoObj = addJpeg(logoBytes);
+  const sigObj = sigBytes ? addJpeg(sigBytes) : null;
   pagesOps.forEach((ops, i) => {
-    add(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R /F2 8 0 R >> >> /Contents ${contentObjNums[i]} 0 R >>`);
+    add(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R /F2 8 0 R >> /XObject << /Logo ${logoObj} 0 R${sigObj ? ` /Sig ${sigObj} 0 R` : ""} >> >> /Contents ${contentObjNums[i]} 0 R >>`);
     const content = ops.join("\n");
     add(`<< /Length ${enc.encode(content).length} >>\nstream\n${content}\nendstream`);
   });
