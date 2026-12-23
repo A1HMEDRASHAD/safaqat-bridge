@@ -6142,10 +6142,10 @@ async function handleAppRoute(request, env, projectId, bucket, url, pathname, co
         if (isKontrol) {
           // بذرة تطبيق الكنترول: يُبنى من مستودع الكنترول ويُحمَّل من Control Web نفسه
           releases.push({
-            id: "seed-kontrol-1.0.2-b3", versionName: "1.0.2", versionCode: 3, active: true,
-            apkUrl: "https://github.com/A1HMEDRASHAD/sfaqaat-kontrol/releases/download/kontrol-v1.0.2-b3/KONTROL-v1.0.2.apk",
-            changelog: "إصلاح إشعارات الطلبات مع حالة تسجيل الجهاز وزر اختبار، عرض وتصدير فاتورة PDF بالشعار والختم، وإصلاحات الواجهة والصلاحيات.",
-            mandatory: false, createdAt: "2026-12-23T13:39:00+03:00"
+            id: "seed-kontrol-1.0.3-b4", versionName: "1.0.3", versionCode: 4, active: true,
+            apkUrl: "https://github.com/A1HMEDRASHAD/sfaqaat-kontrol/releases/download/kontrol-v1.0.3-b4/KONTROL-v1.0.3.apk",
+            changelog: "إشعارات الطلبات بصوت مميز ونص نظيف أنيق، تحديث صلاحيات الجهاز تلقائيًا، وعرض ما يصلك فعلًا في لوحة التنبيهات.",
+            mandatory: false, createdAt: "2026-12-23T15:49:00+03:00"
           });
         } else {
         // بذرة إصدار منشورة بالكود (آخر مستقرة مبنية SAAD 1.5.4): تعمل حتى لو فرغت app_releases
