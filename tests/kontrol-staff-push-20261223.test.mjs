@@ -77,3 +77,11 @@ test("إلغاء التسجيل عند الخروج يحذف أجهزة المو
   assert.equal(r.removed, 1);
   assert.equal(bucket.store.has("private/kontrol-devices/b.json"), true);
 });
+
+test("نص إشعار أنيق وقناة الجهاز وصوته", async () => {
+  const src = await import("node:fs").then((fs) => fs.readFileSync(new URL("../_worker.js", import.meta.url), "utf8"));
+  assert.match(src, /pushTitle: label/);
+  assert.match(src, /channelId === "kontrol_alerts_v2" \? \{ sound: "kontrol_chime" \}/);
+  assert.match(src, /alertPermissions:/);
+  assert.match(src, /notification_priority: "PRIORITY_MAX"/);
+});

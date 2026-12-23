@@ -595,7 +595,8 @@ export default {
         if (!roleInfo.isStaff) return jsonResponse({ ok: false, code: "STAFF_ONLY", message: "إشعارات الكنترول للموظفين فقط." }, 403, corsHeaders);
         const content = { subject: "اختبار إشعارات صفقات كنترول",
           body: "إن وصلك هذا الإشعار فإشعارات الطلبات تعمل على هذا الجهاز.",
-          kontrolUrl: kontrolOrderUrl(env, "order", "") };
+          kontrolUrl: kontrolOrderUrl(env, "order", ""),
+          pushTitle: "إشعارات الكنترول تعمل", pushBody: "إن وصلك هذا فإشعار الطلب الجديد سيصلك هنا بصوته المميز." };
         const pushSummary = await pushInternalAlertToDevices(env, projectId, "test", "order", content,
           `kontrol-device-test:${user.email}:${Date.now()}`, { onlyEmail: user.email, forceRetry: true });
         return jsonResponse({ ok: true, email: user.email, pushSummary },
@@ -5973,14 +5974,16 @@ function sanitizeFcmData(raw, base = {}) {
   return out;
 }
 
-function buildFcmMessage({ title, body, imageUrl, data, token, channelId }) {
+function buildFcmMessage({ title, body, imageUrl, data, token, channelId, sound }) {
   const notification = { title, body };
   if (imageUrl) notification.image = imageUrl;
   const message = {
     ...(token ? { token } : { topic: APP_NOTIFY_TOPIC }),
     notification,
     data: sanitizeFcmData(data),
-    android: { priority: "HIGH", notification: { channel_id: channelId || "saad_general_updates", ...(imageUrl ? { image: imageUrl } : {}) } },
+    android: { priority: "HIGH", notification: { channel_id: channelId || "saad_general_updates",
+      ...(imageUrl ? { image: imageUrl } : {}),
+      ...(sound ? { sound, color: "#A3243A", visibility: "PUBLIC", notification_priority: "PRIORITY_MAX" } : {}) } },
     apns: {
       payload: { aps: { "mutable-content": 1, sound: "default" } },
       ...(imageUrl ? { fcm_options: { image: imageUrl } } : {})
@@ -5990,7 +5993,7 @@ function buildFcmMessage({ title, body, imageUrl, data, token, channelId }) {
 }
 
 async function sendFcmToToken(env, projectId, token, payload) {
-  return sendFcm(env, projectId, { ...payload, token, channelId: payload.channelId || "kontrol_alerts" });
+  return sendFcm(env, projectId, { ...payload, token, channelId: payload.channelId || "kontrol_alerts_v2" });
 }
 async function sendFcmToTopic(env, projectId, payload) {
   return sendFcm(env, projectId, payload);
@@ -11482,7 +11485,9 @@ function internalAlertContent(env, event, data) {
         "",
         "دار صفقات كتابية للنشر والتوزيع"
       ].join("\n"),
-      kontrolUrl
+      kontrolUrl,
+      pushTitle: "اختبار إشعارات الكنترول",
+      pushBody: "إن وصلك هذا فإشعارات الطلبات تعمل على هذا الجهاز."
     };
   }
   const lines = [
@@ -11499,10 +11504,19 @@ function internalAlertContent(env, event, data) {
     "",
     "تنبيه داخلي آلي — لا يُرسل للعميل."
   ].filter(Boolean);
+  const pushBits = [
+    orderNumber ? `رقم ${data.kind === "subscription" ? "الاشتراك" : data.kind === "support" ? "التذكرة" : "الطلب"} ${orderNumber}` : "",
+    data.total !== undefined && data.total !== null && data.total !== ""
+      ? `الإجمالي ${money(data.total).toFixed(2)} ${currencyLabel(data.currency || "EGP")}` : "",
+    data.packageName ? `باقة ${data.packageName}` : ""
+  ].filter(Boolean);
   return {
     subject: `${label} ${orderNumber} — دار صفقات كتابية`,
     body: lines.join("\n"),
-    kontrolUrl
+    kontrolUrl,
+    // نص إشعار الهاتف: نظيف وأنيق وقصير، لا نص البريد الطويل.
+    pushTitle: label,
+    pushBody: pushBits.join(" · ") || "افتح الكنترول للتفاصيل."
   };
 }
 
@@ -11522,11 +11536,19 @@ async function registerKontrolDevice(env, projectId, user, body) {
     isDeveloper: Boolean(roleInfo.isDeveloper), isAdmin: Boolean(roleInfo.isAdmin),
     permissions: roleInfo.permissions || {},
     platform: String(body?.platform || "android").slice(0, 30),
+    channelId: ["kontrol_alerts", "kontrol_alerts_v2"].includes(body?.channelId) ? body.channelId : "kontrol_alerts",
     appVersion: String(body?.appVersion || "").slice(0, 30),
     enabled: true, createdAt: existing?.createdAt || nowIso, updatedAt: nowIso
   };
   if (!await putR2Json(env, key, doc)) return { ok: false, status: 503, code: "R2_UNAVAILABLE", message: "تعذر حفظ تسجيل الجهاز." };
-  return { ok: true, registered: true, email: user.email, isAdmin: Boolean(roleInfo.isAdmin), isDeveloper: Boolean(roleInfo.isDeveloper) };
+  const all = Boolean(roleInfo.isDeveloper || roleInfo.isAdmin);
+  return { ok: true, registered: true, email: user.email, isAdmin: Boolean(roleInfo.isAdmin),
+    isDeveloper: Boolean(roleInfo.isDeveloper),
+    alertPermissions: {
+      orders: all || hasPermission(roleInfo, "orders.view"),
+      subscriptions: all || hasPermission(roleInfo, "subscriptions.view"),
+      support: all || hasPermission(roleInfo, "support.reply")
+    } };
 }
 async function unregisterKontrolDevice(env, user, body) {
   const token = String(body?.token || "").trim();
@@ -11557,9 +11579,12 @@ async function pushInternalAlertToDevices(env, projectId, event, kind, content, 
     if (existing && !opts.forceRetry && ["sent", "failed"].includes(existing.status)) {
       summary.duplicate++; continue;
     }
+    const channelId = device.channelId === "kontrol_alerts_v2" ? "kontrol_alerts_v2" : "kontrol_alerts";
     const outcome = await sendFcmToToken(env, projectId, device.token, {
-      title: content.subject,
-      body: content.body.split("\n").filter(Boolean).slice(0, 3).join(" — ").slice(0, 300),
+      title: content.pushTitle || content.subject,
+      body: (content.pushBody || content.body.split("\n").filter(Boolean).slice(0, 3).join(" — ")).slice(0, 300),
+      channelId,
+      ...(channelId === "kontrol_alerts_v2" ? { sound: "kontrol_chime" } : {}),
       data: { type: "kontrol_alert", event, kind, url: content.kontrolUrl }
     }).catch(() => ({ ok: false, code: "FCM_SEND_FAILED" }));
     if (outcome.unregistered && device._r2Key) {
