@@ -12613,20 +12613,20 @@ function buildInvoicePdf(inv, signatureB64) {
   // تصميم Gemini Neon مرتفع): شعار الدار الرسمي كاملاً بلوحة الاسم،
   // أيقونات خطية احترافية مرسومة متجهياً، مساحات سخية، بيانات مصيرية
   // فقط — لا إطارات مزدحمة ولا بنود بلا لزوم.
-  const W = 595, H = 842, M = 48, CW = W - M * 2;
-  const red = "0.784 0.063 0.180";        // #C8102E
-  const redDark = "0.600 0.051 0.141";    // #990D24
-  const tint = "0.996 0.949 0.957";       // #FEF2F4
-  const line = "0.910 0.878 0.886";       // حد فاصل هادئ
+  const W = 595, H = 842, M = 43, CW = W - M * 2; // هوامش 15مم
+  const red = "0.549 0.176 0.220";        // عنابي #8C2D38 (مواصفة Gemini)
+  const redDark = "0.086 0.141 0.243";    // كحلي #16243E
+  const tint = "0.969 0.976 0.988";       // #F7F9FC
+  const line = "0.851 0.886 0.925";       // #D9E2EC
   const alt = "0.984 0.976 0.976";
-  const dark = "0.094 0.094 0.106";       // #18181B
-  const gray = "0.294 0.333 0.388";       // #4B5563
-  const faint = "0.510 0.533 0.580";
+  const dark = "0.122 0.161 0.216";       // #1F2937
+  const gray = "0.322 0.376 0.427";       // #52606D
+  const faint = "0.322 0.376 0.427";
   const white = "1 1 1";
-  const green = "0.086 0.478 0.290";
-  const greenTint = "0.906 0.965 0.929";
-  const amber = "0.659 0.396 0.020";
-  const amberTint = "0.992 0.953 0.871";
+  const green = "0.086 0.357 0.200"; // #165B33
+  const greenTint = "0.925 0.992 0.953"; // #ECFDF3
+  const amber = "0.086 0.141 0.243"; // غير مدفوعة: كحلي
+  const amberTint = "0.941 0.957 0.973"; // #F0F4F8
   const pages = [[]];
   let ops = pages[0];
   let y = H - 56;
@@ -12697,35 +12697,34 @@ function buildInvoicePdf(inv, signatureB64) {
   const statusLabel = inv.payment?.status || "قيد الانتظار";
 
   // شريط الهوية العلوي
-  rect(0, H - 8, W, 8, red, null);
+  rect(M, H - 45, CW, 4.3, red, null);
   // الترويسة: الشعار الرسمي كاملاً بلوحة الاسم (لا أيقونة صغيرة)
   ops.push(`q 84 0 0 84 ${W - M - 84} ${y - 78} cm /Logo Do Q`);
   text("دار صفقات كتابية", W - M - 96, y - 26, 22, "right", redDark);
   text("للنشر والتوزيع", W - M - 96, y - 48, 13, "right", gray);
-  icon("globe", W - M - 102, y - 68, 12, faint);
+  icon("globe", W - M - 102, y - 68, 10, faint);
   text("safaqatkitabiya.com", W - M - 112, y - 72, 10.5, "right", faint);
+  icon("mail", W - M - 102, y - 86, 10, faint);
+  text(OFFICIAL_SUPPORT_EMAIL, W - M - 112, y - 90, 10.5, "right", faint);
   // كتلة الفاتورة يساراً
   text(inv.kind === "subscription" ? "فاتورة اشتراك" : "فاتورة شراء", M, y - 14, 24, "left", dark);
   text("INVOICE", M, y - 32, 10, "left", faint);
-  icon("hash", M + 6, y - 50, 12, red);
-  text(inv.number, M + 16, y - 54, 12, "left", redDark);
-  icon("calendar", M + 6, y - 70, 12, red);
-  text(inv.issuedAt, M + 16, y - 74, 11, "left", gray);
-  y -= 104;
-  hline(y, red, 1.6);
+  text(inv.number, M, y - 54, 12, "left", redDark);
+  text(inv.issuedAt, M, y - 74, 11, "left", gray);
+  y -= 112;
+  hline(y, line, 0.75);
   y -= 30;
 
   // العميل والدفع جنباً إلى جنب
   const colW = (CW - 20) / 2;
   const infoRow = (ic, label, value, xRight, yy) => {
     if (!value) return yy;
-    icon(ic, xRight - 7, yy + 4, 13, red);
-    text(label, xRight - 20, yy, 10, "right", faint);
-    text(String(value).slice(0, 52), xRight - 20, yy - 17, 12, "right", dark);
-    return yy - 40;
+    text(label, xRight, yy, 10, "right", faint);
+    text(String(value).slice(0, 52), xRight, yy - 17, 12, "right", dark);
+    return yy - 34;
   };
-  text("فاتورة إلى", W - M, y, 11, "right", red);
-  text("الدفع والطلب", M + colW, y, 11, "right", red);
+  text("فاتورة إلى", W - M, y, 11, "right", redDark);
+  text("الدفع والطلب", M + colW, y, 11, "right", redDark);
   y -= 24;
   let yR = y, yL = y;
   yR = infoRow("user", "اسم العميل", inv.customerName || "—", W - M, yR);
@@ -12738,38 +12737,35 @@ function buildInvoicePdf(inv, signatureB64) {
   // شارة حالة الدفع
   {
     const label = statusLabel;
-    const wBadge = Math.max(96, textWidth(label, 11) + 44);
+    const wBadge = Math.max(84, textWidth(label, 11) + 28);
     const bx = M + colW - wBadge;
     rrect(bx, yL - 12, wBadge, 26, 13, paid ? greenTint : amberTint, null);
-    icon(paid ? "check" : "clock", bx + wBadge - 16, yL + 1, 12, paid ? green : amber);
-    text(label, bx + wBadge - 26, yL - 3, 11, "right", paid ? green : amber);
-    yL -= 40;
+    text(label, bx + wBadge - 14, yL - 3, 11, "right", paid ? green : amber);
+    yL -= 34;
   }
-  y = Math.min(yR, yL) - 14;
+  y = Math.min(yR, yL) - 6;
 
   // بنود الفاتورة
   newPageIfNeeded(90);
   text("بنود الفاتورة", W - M, y, 13, "right", redDark);
   y -= 16;
-  rect(M, y - 22, CW, 30, red, null);
-  text("البند", W - M - 14, y - 12, 11.5, "right", white);
-  text("الكمية", M + 196, y - 12, 11.5, "left", white);
-  text("سعر الوحدة", M + 108, y - 12, 11.5, "left", white);
-  text("الإجمالي", M + 14, y - 12, 11.5, "left", white);
+  rect(M, y - 22, CW, 30, tint, null); hline(y - 22, redDark, 1);
+  text("البند", W - M - 14, y - 12, 11.5, "right", redDark);
+  text("الكمية", M + 196, y - 12, 11.5, "left", redDark);
+  text("سعر الوحدة", M + 108, y - 12, 11.5, "left", redDark);
+  text("الإجمالي", M + 14, y - 12, 11.5, "left", redDark);
   y -= 22;
   inv.items.forEach((item, idx) => {
     newPageIfNeeded(44);
     y -= 34;
-    if (idx % 2 === 1) rect(M, y - 8, CW, 34, alt, null);
-    icon("book", W - M - 12, y + 9, 14, red);
-    const title = item.title.length > 44 ? item.title.slice(0, 44) + "..." : item.title;
-    text(title, W - M - 26, y + 5, 12.5, "right", dark);
+    const title = item.title.length > 48 ? item.title.slice(0, 48) + "..." : item.title;
+    text(title, W - M - 6, y + 5, 12.5, "right", dark);
     text(String(item.qty), M + 196, y + 5, 12, "left", gray);
     text(money2(item.unitPrice), M + 108, y + 5, 12, "left", gray);
     text(money2(item.unitPrice * item.qty), M + 14, y + 5, 12.5, "left", dark);
     hline(y - 8);
   });
-  y -= 30;
+  y -= 22;
 
   // الملخص يساراً، ملاحظة الشحن يميناً
   newPageIfNeeded(190);
@@ -12787,14 +12783,14 @@ function buildInvoicePdf(inv, signatureB64) {
   sy = sumRow(inv.shippingZone?.name ? `الشحن - ${String(inv.shippingZone.name).slice(0, 34)}` : "الشحن",
     shippingPending ? "يُؤكَّد قبل الشحن" : money2(inv.shipping || 0), sy);
   sy -= 6;
-  rrect(sumX, sy - 34, sumW, 46, 10, red, null);
-  text("الإجمالي المستحق", sumX + sumW - 14, sy - 6, 11.5, "right", white);
-  text(currencyLabel(inv.currency), sumX + sumW - 14, sy - 24, 10, "right", white);
-  text(money2(inv.total), sumX + 14, sy - 14, 19, "left", white);
+  ops.push(`q ${redDark} RG 1 w ${sumX} ${sy + 12} m ${sumX + sumW} ${sy + 12} l S Q`);
+  rrect(sumX, sy - 34, sumW, 46, 6, tint, null);
+  text("الإجمالي المستحق", sumX + sumW - 14, sy - 6, 11.5, "right", redDark);
+  text(currencyLabel(inv.currency), sumX + sumW - 14, sy - 24, 10, "right", gray);
+  text(money2(inv.total), sumX + 14, sy - 14, 19, "left", red);
   // ملاحظة يميناً
   const noteX = W - M;
-  icon("truck", noteX - 8, y + 4, 15, red);
-  text("ملاحظة الشحن", noteX - 22, y, 11.5, "right", redDark);
+  text("ملاحظة الشحن", noteX, y, 11.5, "right", redDark);
   const note = shippingPending
     ? "رسوم الشحن لا تدخل في هذا الإجمالي، وتُحسب حسب منطقتك وتُؤكَّد لك قبل إتمام الطلب."
     : "شمل هذا الإجمالي رسوم الشحن إلى منطقتك كما هو موضح في الملخص.";
@@ -12806,17 +12802,15 @@ function buildInvoicePdf(inv, signatureB64) {
     } else lineTxt = lineTxt ? lineTxt + " " + w : w;
   }
   if (lineTxt) text(lineTxt, noteX, ny, 11, "right", gray);
-  y = Math.min(sy - 34, ny) - 36;
+  y = Math.min(sy - 34, ny) - 26;
 
   // الختم والتوقيع والشكر
   newPageIfNeeded(150);
   hline(y + 14);
-  icon("shield", W - M - 8, y - 6, 15, red);
-  text("فاتورة إلكترونية معتمدة", W - M - 22, y - 10, 12, "right", redDark);
+  text("فاتورة إلكترونية معتمدة", W - M, y - 10, 12, "right", redDark);
   text("صادرة آلياً عن دار صفقات كتابية ومرسلة إلى بريدكم المسجل،", W - M, y - 32, 11, "right", gray);
   text("وتحتفظ الدار بسجلها الكامل برقم الفاتورة.", W - M, y - 50, 11, "right", gray);
-  icon("mail", W - M - 8, y - 72, 13, red);
-  text(OFFICIAL_SUPPORT_EMAIL, W - M - 22, y - 76, 11, "right", gray);
+  text("للاستفسار اذكروا رقم الفاتورة في مراسلتكم مع الدار.", W - M, y - 68, 11, "right", gray);
   text("شكراً لثقتكم بالدار", W - M, y - 100, 12.5, "right", dark);
   // الختم الرقمي
   {
@@ -12830,10 +12824,10 @@ function buildInvoicePdf(inv, signatureB64) {
         `${cx - k} ${cy - rr} ${cx - rr} ${cy - k} ${cx - rr} ${cy} c S Q`);
     };
     circle(r, 2); circle(r - 6, 0.8);
-    ops.push(`q 46 0 0 46 ${cx - 23} ${cy - 17} cm /Logo Do Q`);
-    text("دار صفقات كتابية", cx, cy + 32, 10, "center", redDark);
-    text("فاتورة إلكترونية معتمدة", cx, cy - 32, 8.5, "center", redDark);
-    text(inv.issuedAt, cx, cy - 44, 7.5, "center", redDark);
+    ops.push(`q 38 0 0 38 ${cx - 19} ${cy - 15} cm /Logo Do Q`);
+    text("دار صفقات كتابية", cx, cy + 30, 9, "center", red);
+    text("فاتورة إلكترونية معتمدة", cx, cy - 28, 7.5, "center", red);
+    text(inv.issuedAt, cx, cy - 39, 7, "center", red);
   }
   if (signatureB64) {
     ops.push(`q 140 0 0 48 ${M + 140} ${y - 78} cm /Sig Do Q`);

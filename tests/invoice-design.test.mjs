@@ -5,7 +5,7 @@ import { __test } from "../_worker.js";
 
 const src = readFileSync(new URL("../_worker.js", import.meta.url), "utf8");
 
-test("invoice PDF: glass-light banner, red frames, no solid red banner", () => {
+test("invoice PDF: Gemini Neon-high spec — navy/burgundy, light table, burgundy total", () => {
   const inv = __test.buildInvoiceData("order", "o1", {
     orderNumber: "SFQ-1", invoiceNumber: "INV-1", currency: "EGP",
     customer: { name: "عميل", phone: "0100", address: "القاهرة" },
@@ -17,9 +17,9 @@ test("invoice PDF: glass-light banner, red frames, no solid red banner", () => {
   assert.equal(inv.shippingPriced, false);
   const pdf = Buffer.from(__test.buildInvoicePdf(inv)).toString("latin1");
   assert.match(pdf, /^%PDF-1\.7/);
-  assert.ok(pdf.includes("0.996 0.949 0.957 rg"), "tint glass fill present");
-  assert.ok(pdf.includes("0.784 0.063 0.180 RG"), "red frame stroke present");
-  assert.ok(pdf.includes("[5 4] 0 d"), "dashed stamp frame present");
+  assert.ok(pdf.includes("0.969 0.976 0.988 rg"), "light #F7F9FC fill present");
+  assert.ok(pdf.includes("0.549 0.176 0.220 RG"), "burgundy #8C2D38 stroke present");
+  assert.ok(!pdf.includes("0.784 0.063 0.180 rg"), "no solid bright-red fill");
   assert.ok(!src.includes('ops.push(`${brand} rg'), "solid red banner removed");
 });
 
