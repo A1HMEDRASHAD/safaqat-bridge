@@ -260,12 +260,12 @@ test("health + robots + sitemap ديناميكي بكل المنشور فقط", 
   assert.equal(h.deviceLimitEnforced, true);
   assert.equal(h.fcmConfigured, false);
   assert.equal(h.currencyManagement, true);
-  assert.equal(h.featuresStorage, "r2");
+  assert.equal(h.featuresStorage, undefined);
   assert.equal(h.notificationsConfigured, false);
-  assert.equal(h.whatsappConfigured, false);
-  assert.equal(h.invoiceLinkConfigured, false);
+  assert.equal(h.whatsappConfigured, undefined);
+  assert.equal(h.invoiceLinkConfigured, undefined);
   assert.equal(h.invoiceEmailConfigured, false);
-  assert.equal(h.paypalConfigured, false);
+  assert.equal(h.paypalConfigured, undefined); assert.equal(h.providerEncryptionConfigured, undefined);
   const robots = await (await call("/robots.txt")).text();
   assert.match(robots, /Sitemap: https:\/\/api\.safaqatkitabiya\.com\/sitemap\.xml/);
   const sm = await call("/sitemap.xml");

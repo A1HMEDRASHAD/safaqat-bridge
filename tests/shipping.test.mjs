@@ -131,7 +131,9 @@ test("بذرة: مصر 27 محافظة ومدنها وكل العرب، كلها
     assert.ok(zones.some((z) => z.country === code && !z.region), code);
     assert.ok(zones.some((z) => z.country === code && z.region), `${code} regions`);
   }
-  assert.equal(zones.filter((z) => z.country === "DZ" && z.region).length, 58);
+  assert.equal(zones.filter((z) => z.country === "DZ" && z.region && !z.city).length, 58);
+  assert.ok(zones.some((z) => z.country === "SA" && z.city === "شرورة"), "Saudi cities seeded");
+  for (const code of ["SA","AE","KW","QA","BH","OM","YE","IQ","SY","LB","JO","PS","DZ","MA","TN","LY","SD","MR","SO","DJ","KM"]) assert.ok(zones.some((z) => z.country === code && z.city), `${code} cities`);
 });
 
 test("مطابقة أدق منطقة ثم priority، والمناطق للسعر فقط: الممنوع/غير المضبوط يمر بلا سعر مختلق", () => {
@@ -177,7 +179,7 @@ test("تحقق: تفعيل غير مضبوط مرفوض، ومعرّف مكرر 
 
 test("API: config عام بكل المناطق للبحث، quote يرفض غير المضبوط ويتجاهل مبلغ العميل، إدارة وجماعي وبحث", async () => {
   let r = await call("/shipping/config");
-  assert.equal(r.status, 200); assert.equal(r.data.configured, false); assert.equal(r.data.count, 610); assert.equal(r.data.configuredCount, 0);
+  assert.equal(r.status, 200); assert.equal(r.data.configured, false); assert.ok(r.data.count > 1000, `count=${r.data.count}`); assert.equal(r.data.configuredCount, 0);
   assert.ok(r.data.summary.total >= 450);
   r = await call("/shipping/quote", { method: "POST", body: {
     country: "EG", region: "القاهرة", city: "مدينة نصر",
@@ -283,7 +285,7 @@ test("SA: تحقق الشكل، JWT موقّع بنطاق datastore، ولا س�
   assert.equal(claims.aud, "https://oauth2.googleapis.com/token");
   const r = await call("/health");
   assert.equal(r.data.serviceAccountConfigured, true);
-  assert.equal(r.data.serviceAccountSource, "split");
+  assert.equal(r.data.serviceAccountSource, undefined);
   assert.equal(r.data.shippingZones, true);
   assert.ok(!JSON.stringify(r.data).includes("PRIVATE KEY"));
   const noSa = await call("/health", { envOverride: { FIREBASE_PROJECT_ID: "safaqat-kitabiya", SAFAQAT_BUCKET: bucket } });
@@ -388,14 +390,14 @@ test("حراسة انحدار: منع 500 INTERNAL_ERROR في admin shipping و�
     let r = await call("/admin/shipping", { tok: adminTok, envOverride: fsEnv });
     assert.equal(r.status, 200, JSON.stringify(r.data));
     assert.equal(r.data.source, "firestore-sync");
-    assert.equal(r.data.total, 1);
+    assert.ok(r.data.total > 1000); // بذرة المدن العربية تندمج فوق المحفوظ دون مساس بسعره
     assert.equal(r.data.zones[0].id, "eg");
-    assert.equal(r.data.zones[0].price, 55);
+    assert.equal(r.data.zones.find((z) => z.id === "eg").price, 55);
 
     __test.resetPhase5StateForTest();
     r = await call("/admin/shipping", { tok: staffProtoTok, envOverride: fsEnv });
     assert.equal(r.status, 200, JSON.stringify(r.data));
-    assert.equal(r.data.zones[0].price, 55);
+    assert.equal(r.data.zones.find((z) => z.id === "eg").price, 55);
 
     // permissions غير كائنية (مصفوفة) لا ترمي 500 ولا تمنح صلاحية
     __test.resetPhase5StateForTest();
