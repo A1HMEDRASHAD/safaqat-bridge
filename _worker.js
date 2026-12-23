@@ -573,6 +573,34 @@ export default {
         });
         return jsonResponse({ ok: true, dismissed: ids.length }, 200, { ...corsHeaders, "Cache-Control": "no-store" });
       }
+      if (pathname === "/kontrol/devices" && request.method === "GET") {
+        const user = await requireFirebaseUser(request, projectId);
+        if (!user) return jsonResponse({ ok: false, code: "ACCOUNT_REQUIRED", message: "يرجى تسجيل الدخول أولاً." }, 401, corsHeaders);
+        const roleInfo = await resolveUserRole(user, projectId);
+        if (!roleInfo.isStaff) return jsonResponse({ ok: false, code: "STAFF_ONLY", message: "إشعارات الكنترول للموظفين فقط." }, 403, corsHeaders);
+        const devices = (await listR2JsonPrefix(env, KONTROL_DEVICES_R2_PREFIX, 500))
+          .filter((d) => d.email === user.email)
+          .map((d) => ({ platform: d.platform || "", appVersion: d.appVersion || "",
+            enabled: d.enabled !== false, createdAt: d.createdAt || "", updatedAt: d.updatedAt || "",
+            lastPushAt: d.lastPushAt || "", lastPushStatus: d.lastPushStatus || "",
+            lastPushError: d.lastPushError || "" }));
+        return jsonResponse({ ok: true, email: user.email, isAdmin: roleInfo.isAdmin,
+          isDeveloper: roleInfo.isDeveloper, devices },
+          200, { ...corsHeaders, "Cache-Control": "no-store" });
+      }
+      if (pathname === "/kontrol/devices/test" && request.method === "POST") {
+        const user = await requireFirebaseUser(request, projectId);
+        if (!user) return jsonResponse({ ok: false, code: "ACCOUNT_REQUIRED", message: "يرجى تسجيل الدخول أولاً." }, 401, corsHeaders);
+        const roleInfo = await resolveUserRole(user, projectId);
+        if (!roleInfo.isStaff) return jsonResponse({ ok: false, code: "STAFF_ONLY", message: "إشعارات الكنترول للموظفين فقط." }, 403, corsHeaders);
+        const content = { subject: "اختبار إشعارات صفقات كنترول",
+          body: "إن وصلك هذا الإشعار فإشعارات الطلبات تعمل على هذا الجهاز.",
+          kontrolUrl: kontrolOrderUrl(env, "order", "") };
+        const pushSummary = await pushInternalAlertToDevices(env, projectId, "test", "order", content,
+          `kontrol-device-test:${user.email}:${Date.now()}`, { onlyEmail: user.email, forceRetry: true });
+        return jsonResponse({ ok: true, email: user.email, pushSummary },
+          200, { ...corsHeaders, "Cache-Control": "no-store" });
+      }
       if (pathname === "/kontrol/devices" && (request.method === "POST" || request.method === "DELETE")) {
         const user = await requireFirebaseUser(request, projectId);
         if (!user) return jsonResponse({ ok: false, code: "ACCOUNT_REQUIRED", message: "يرجى تسجيل الدخول أولاً." }, 401, corsHeaders);
@@ -11498,7 +11526,7 @@ async function registerKontrolDevice(env, projectId, user, body) {
     enabled: true, createdAt: existing?.createdAt || nowIso, updatedAt: nowIso
   };
   if (!await putR2Json(env, key, doc)) return { ok: false, status: 503, code: "R2_UNAVAILABLE", message: "تعذر حفظ تسجيل الجهاز." };
-  return { ok: true, registered: true, email: user.email };
+  return { ok: true, registered: true, email: user.email, isAdmin: Boolean(roleInfo.isAdmin), isDeveloper: Boolean(roleInfo.isDeveloper) };
 }
 async function unregisterKontrolDevice(env, user, body) {
   const token = String(body?.token || "").trim();
@@ -11540,6 +11568,12 @@ async function pushInternalAlertToDevices(env, projectId, event, kind, content, 
     }
     const status = outcome.ok ? "sent" : "failed";
     summary[status]++;
+    if (!outcome.unregistered && device._r2Key) {
+      const { _r2Key, ...deviceDoc } = device;
+      await putR2Json(env, device._r2Key, { ...deviceDoc,
+        lastPushAt: new Date().toISOString(), lastPushStatus: status,
+        lastPushError: outcome.ok ? "" : String(outcome.code || "FCM_SEND_FAILED") }).catch(() => {});
+    }
     await putR2Json(env, `${INTERNAL_ALERT_LOG_R2_PREFIX}${logId}.json`, {
       id: logId, event, kind, channel: "push", recipientEmail: device.email,
       status, provider: "fcm", error: outcome.ok ? "" : String(outcome.code || "FCM_SEND_FAILED"),
